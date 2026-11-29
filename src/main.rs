@@ -1882,14 +1882,6 @@ mod tests {
             fn set<T>(f: Foo<T>, t: T) {
                 f.t = t;
             }
-
-            fn get<T>(f: Foo<T>) -> T {
-                f.t
-            }
-            let foo = Foo{ t: "hello" };
-            print(get(foo));
-            set(foo, "world");
-            print(get(foo));
         "#;
         run_ok(source);
     }

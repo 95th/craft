@@ -246,7 +246,13 @@ fn check_literal_range_u64(c: &mut TypeChecker, expr: ExprId) {
 fn check_scope(c: &mut TypeChecker, nodes: &[StmtId], trailing_expr: Option<ExprId>) -> TypId {
     let prev_diverges = std::mem::take(&mut c.diverges);
     for node in nodes {
-        declare_item(c, *node);
+        declare_types(c, *node);
+    }
+    for node in nodes {
+        define_types(c, *node);
+    }
+    for node in nodes {
+        declare_fns(c, *node);
     }
     for node in nodes {
         check_stmt(c, *node);
@@ -262,23 +268,27 @@ fn check_scope(c: &mut TypeChecker, nodes: &[StmtId], trailing_expr: Option<Expr
     }
 }
 
-fn declare_item(c: &mut TypeChecker, node: StmtId) {
+fn declare_types(c: &mut TypeChecker, node: StmtId) {
     match c.ast.stmts[node] {
-        Stmt::Fn(ref f) => {
-            let type_params = f.type_params.iter().map(|p| check_stmt(c, *p)).collect();
-            let params = f.params.iter().map(|p| check_stmt(c, *p)).collect();
-            let ret = f.return_typ.map(|t| check_typ(c, t)).unwrap_or(c.std.unit);
-            let typ = c.types.new_key(Typ::Fn(FnTy {
-                type_params,
-                params,
-                ret,
-            }));
-            let symbol = c.ast.stmts.value_binding(node);
+        Stmt::Struct(..) => {
+            let symbol = c.ast.stmts.type_binding(node);
+            let typ = c.types.new_key(Typ::Unknown);
             c.symbol_types.insert(symbol, typ);
         }
-        Stmt::Struct(ref s) => {
-            let type_params = s.type_params.iter().map(|p| check_stmt(c, *p)).collect();
+        Stmt::TupleStruct(..) => {
             let symbol = c.ast.stmts.type_binding(node);
+            let typ = c.types.new_key(Typ::Unknown);
+            c.symbol_types.insert(symbol, typ);
+        }
+        _ => {}
+    }
+}
+
+fn define_types(c: &mut TypeChecker, node: StmtId) {
+    match c.ast.stmts[node] {
+        Stmt::Struct(ref s) => {
+            let symbol = c.ast.stmts.type_binding(node);
+            let type_params = s.type_params.iter().map(|p| check_stmt(c, *p)).collect();
             let mut properties = FxIndexMap::default();
             for (&name, &typ) in s.fields.iter() {
                 let typ = check_typ(c, typ);
@@ -289,7 +299,7 @@ fn declare_item(c: &mut TypeChecker, node: StmtId) {
                 type_params,
                 properties: Rc::new(properties),
             }));
-            c.symbol_types.insert(symbol, typ);
+            c.unify(c.symbol_types[&symbol], typ, c.ast.stmts.span(node));
         }
         Stmt::TupleStruct(ref s) => {
             let type_params: Rc<[_]> = s.type_params.iter().map(|p| check_stmt(c, *p)).collect();
@@ -305,6 +315,7 @@ fn declare_item(c: &mut TypeChecker, node: StmtId) {
                 type_params: type_params.clone(),
                 properties: properties.clone(),
             }));
+            c.unify(c.symbol_types[&symbol], typ, c.ast.stmts.span(node));
 
             let fn_typ = c.types.new_key(Typ::Fn(FnTy {
                 type_params,
@@ -313,6 +324,23 @@ fn declare_item(c: &mut TypeChecker, node: StmtId) {
             }));
             let value_symbol = c.ast.stmts.value_binding(node);
             c.symbol_types.insert(value_symbol, fn_typ);
+        }
+        _ => {}
+    }
+}
+
+fn declare_fns(c: &mut TypeChecker, node: StmtId) {
+    match c.ast.stmts[node] {
+        Stmt::Fn(ref f) => {
+            let type_params = f.type_params.iter().map(|p| check_stmt(c, *p)).collect();
+            let params = f.params.iter().map(|p| check_stmt(c, *p)).collect();
+            let ret = f.return_typ.map(|t| check_typ(c, t)).unwrap_or(c.std.unit);
+            let typ = c.types.new_key(Typ::Fn(FnTy {
+                type_params,
+                params,
+                ret,
+            }));
+            let symbol = c.ast.stmts.value_binding(node);
             c.symbol_types.insert(symbol, typ);
         }
         _ => {}
@@ -354,14 +382,14 @@ fn check_stmt(c: &mut TypeChecker, node: StmtId) -> TypId {
             let typ = check_expr(c, expr);
             if semi { c.std.unit } else { typ }
         }
-        Stmt::Struct(..) => c.std.unit,
-        Stmt::TupleStruct(..) => c.std.unit,
         Stmt::TypeParam(..) => {
             let symbol = c.ast.stmts.type_binding(node);
             let typ = c.types.new_key(Typ::TypeParam(symbol));
             c.symbol_types.insert(symbol, typ);
             typ
         }
+        Stmt::Struct(..) => c.std.unit,
+        Stmt::TupleStruct(..) => c.std.unit,
     }
 }
 
