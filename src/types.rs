@@ -305,6 +305,16 @@ impl TypId {
                 }
                 lhs.ret.unify(rhs.ret, table);
             }
+            (Typ::NamedStruct(lhs), Typ::NamedStruct(rhs)) => {
+                for (lhs, rhs) in lhs.type_params.iter().zip(rhs.type_params.iter()) {
+                    lhs.unify(*rhs, table);
+                }
+            }
+            (Typ::NamedTuple(lhs), Typ::NamedTuple(rhs)) => {
+                for (lhs, rhs) in lhs.type_params.iter().zip(rhs.type_params.iter()) {
+                    lhs.unify(*rhs, table);
+                }
+            }
             (Typ::Array(lhs_element), Typ::Array(rhs_element)) => {
                 lhs_element.unify(rhs_element, table)
             }

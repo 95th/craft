@@ -1704,55 +1704,64 @@ mod tests {
     #[test]
     fn test_generic_growable_array() {
         let source = r#"
-            fn reserve<T>(arr: [T], len: u64, additional: u64, default: T) -> [T] {
-                let required = len + additional;
-                if arr.length >= required {
-                    return arr;
-                }
-                if arr.length * 2 > required {
-                    required = arr.length * 2;
-                }
-                let new_arr = [default; required];
-                for (let i = 0; i < arr.length; i = i + 1) {
-                    new_arr[i] = arr[i];
-                }
-                new_arr
+            struct Vec<T> {
+                arr: [T],
+                len: u64,
+                default: T
             }
 
-            {
-                let a = [0; 0];
-                let len = 0;
-
-                for (let i = 0; i < 100; i = i + 1) {
-                    a = reserve(a, len, 1, 0);
-                    len = len + 1;
-                    a[i] = i;
-                }
-
-                print(len);
-                print(a.length);
-                for (let i = 0; i < len; i = i + 1) {
-                    print(a[i]);
+            fn new_vec<T>(default: T) -> Vec<T> {
+                Vec {
+                    arr: [],
+                    len: 0,
+                    default: default
                 }
             }
 
+            fn push<T>(vec: Vec<T>, value: T) {
+                reserve(vec, 1);
+                vec.arr[vec.len] = value;
+                vec.len = vec.len + 1;
+            }
+
+            fn reserve<T>(vec: Vec<T>, additional: u64) {
+                let required = vec.len + additional;
+                if vec.arr.length >= required {
+                    return;
+                }
+                if vec.arr.length * 2 > required {
+                    required = vec.arr.length * 2;
+                }
+                let new_arr = [vec.default; required];
+                for (let i = 0; i < vec.arr.length; i = i + 1) {
+                    new_arr[i] = vec.arr[i];
+                }
+                vec.arr = new_arr;
+            }
+
+            fn get<T>(vec: Vec<T>, index: u64) -> T {
+                assert(index < vec.len);
+                vec.arr[index]
+            }
+
+            fn pop<T>(vec: Vec<T>) -> T {
+                assert(vec.len > 0);
+                let value = vec.arr[vec.len - 1];
+                vec.arr[vec.len - 1] = vec.default;
+                vec.len = vec.len - 1;
+                value
+            }
+
             {
-                struct Foo { a: u64, b: u64 }
-
-                let foo = Foo { a: 10, b: 20 };
-                let a = [foo; 0];
-                let len = 0;
-
+                let a = new_vec(0);
                 for (let i = 0; i < 100; i = i + 1) {
-                    a = reserve(a, len, 1, foo);
-                    len = len + 1;
-                    a[i] = foo;
+                    push(a, i);
                 }
 
-                print(len);
-                print(a.length);
-                for (let i = 0; i < len; i = i + 1) {
-                    print(a[i].a);
+                print(a.len);
+                print(a.arr.length);
+                while a.len > 0 {
+                    print(pop(a));
                 }
             }
         "#;
@@ -1809,5 +1818,47 @@ mod tests {
             let foo = Foo { a: 10, b: 10 };
         "#;
         run_err(source, Error::TypeCheck);
+    }
+
+    #[test]
+    fn test_generic_struct_as_type_annotation() {
+        let source = r#"
+            struct Foo<T, U> {
+                a: T,
+                b: U
+            }
+
+            let f: Foo<u64, f64> = Foo { a: 1, b: 2.0 };
+            print(f.b);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_generic_struct_wrong_number_of_args() {
+        let source = r#"
+            struct Foo<T, U> {
+                a: T,
+                b: U
+            }
+
+            let f: Foo<u64> = Foo { a: 1, b: 2.0 };
+            print(f.b);
+        "#;
+        run_err(source, Error::TypeCheck);
+    }
+
+    #[test]
+    fn test_generic_struct_nested_type_args() {
+        let source = r#"
+            struct Foo<T, U> {
+                a: T,
+                b: U
+            }
+
+            let f: Foo<Foo<i64, i64>, Foo<u64, u64>> = Foo { a:  Foo { a: 1, b: 2 }, b:  Foo { a: 1, b: 2 } };
+            print(f.b);
+        "#;
+        run_ok(source);
     }
 }

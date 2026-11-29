@@ -144,7 +144,10 @@ pub struct FnDecl {
 
 #[derive(Debug)]
 pub enum Type {
-    Named(StrId),
+    Named {
+        name: StrId,
+        args: Box<[TypeId]>,
+    },
     FnType {
         params: Box<[TypeId]>,
         ret: Option<TypeId>,

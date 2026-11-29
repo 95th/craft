@@ -356,7 +356,25 @@ fn typ(p: &mut Parser) -> TypeId {
 fn named_typ(p: &mut Parser) -> TypeId {
     let name = p.token_text();
     p.advance();
-    p.ast.types.alloc(Type::Named(name), p.prev_span)
+    let start = p.prev_span;
+    let args = type_args(p);
+    p.ast
+        .types
+        .alloc(Type::Named { name, args }, start.to(p.prev_span))
+}
+
+fn type_args(p: &mut Parser) -> Box<[TypeId]> {
+    let mut args = Vec::new();
+    if p.eat(Less) {
+        loop {
+            args.push(typ(p));
+            if !p.eat(Comma) {
+                break;
+            }
+        }
+        p.consume(Greater, "Expect '>'");
+    }
+    args.into_boxed_slice()
 }
 
 fn fn_typ(p: &mut Parser) -> TypeId {

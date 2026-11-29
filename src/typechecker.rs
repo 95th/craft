@@ -132,6 +132,12 @@ impl<'a> TypeChecker<'a> {
             (Typ::Fn(a), Typ::Fn(b)) => {
                 self.can_unify_list(&a.params, &b.params) && self.can_unify(a.ret, b.ret)
             }
+            (Typ::NamedStruct(a), Typ::NamedStruct(b)) => {
+                self.can_unify_list(&a.type_params, &b.type_params)
+            }
+            (Typ::NamedTuple(a), Typ::NamedTuple(b)) => {
+                self.can_unify_list(&a.type_params, &b.type_params)
+            }
             (Typ::Array(a), Typ::Array(b)) => self.can_unify(a, b),
             (Typ::Unknown, _) | (_, Typ::Unknown) => true,
             (Typ::UnknownInt, Typ::UnknownInt) => true,
@@ -670,9 +676,34 @@ fn check_typ(c: &mut TypeChecker, node: TypeId) -> TypId {
             }))
         }
         Type::Unit => c.std.unit,
-        Type::Named(..) => {
+        Type::Named { ref args, .. } => {
             let symbol = c.ast.types.type_binding(node);
-            c.symbol_types[&symbol].instantiate(&mut c.types)
+            let typ = c.symbol_types[&symbol].instantiate(&mut c.types);
+            if !args.is_empty() {
+                match typ.type_params(&mut c.types) {
+                    Some(typ_params) => {
+                        if typ_params.len() != args.len() {
+                            c.error(
+                                format!(
+                                    "expected {} type params, found {}",
+                                    typ_params.len(),
+                                    args.len()
+                                ),
+                                c.ast.types.span(node),
+                            );
+                        } else {
+                            for (par, arg) in typ_params.iter().zip(args) {
+                                let arg = check_typ(c, *arg);
+                                c.unify(*par, arg, c.ast.types.span(node));
+                            }
+                        }
+                    }
+                    None => {
+                        c.error("unexpected type params", c.ast.types.span(node));
+                    }
+                }
+            }
+            typ
         }
         Type::Tuple(ref items) => {
             let types = items.iter().map(|t| check_typ(c, *t)).collect();

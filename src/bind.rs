@@ -494,9 +494,12 @@ fn bind_expr(b: &mut Binder, node: ExprId) {
 
 fn bind_typ(b: &mut Binder, node: TypeId) {
     match b.ast.types[node] {
-        Type::Named(name) => {
+        Type::Named { name, ref args } => {
             if let Some(symbol) = b.lookup_typ(name, b.ast.types.span(node)) {
                 b.ast.types.bind_typ(node, symbol);
+            }
+            for arg in args {
+                bind_typ(b, *arg);
             }
         }
         Type::FnType { ref params, ret } => {
