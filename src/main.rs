@@ -1873,4 +1873,24 @@ mod tests {
         "#;
         run_err(source, Error::TypeCheck);
     }
+
+    #[test]
+    fn test_generic_get_set() {
+        let source = r#"
+            struct Foo<T> { t: T }
+
+            fn set<T>(f: Foo<T>, t: T) {
+                f.t = t;
+            }
+
+            fn get<T>(f: Foo<T>) -> T {
+                f.t
+            }
+            let foo = Foo{ t: "hello" };
+            print(get(foo));
+            set(foo, "world");
+            print(get(foo));
+        "#;
+        run_ok(source);
+    }
 }

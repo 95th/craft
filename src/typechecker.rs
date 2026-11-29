@@ -333,7 +333,7 @@ fn check_stmt(c: &mut TypeChecker, node: StmtId) -> TypId {
         }
         Stmt::Fn(ref f) => {
             let fn_symbol = c.ast.stmts.value_binding(node);
-            let fn_typ = c.symbol_types[&fn_symbol].instantiate(&mut c.types);
+            let fn_typ = c.symbol_types[&fn_symbol];
             let Typ::Fn(fn_typ) = c.types.probe_value(fn_typ) else {
                 unreachable!();
             };
