@@ -55,7 +55,7 @@ pub struct Binder<'a> {
     type_scope: ScopeId,
     fn_scope: ScopeId,
     value_scope: ScopeId,
-    curr_ty_param_scope: ScopeId,
+    typ_param_scope: ScopeId,
     symbols: Arena<Symbol>,
     interner: &'a mut StrInterner,
     has_error: bool,
@@ -78,7 +78,7 @@ impl<'a> Binder<'a> {
             type_scope: ScopeId::MAX,
             fn_scope: ScopeId::MAX,
             value_scope: ScopeId::MAX,
-            curr_ty_param_scope: ScopeId::MAX,
+            typ_param_scope: ScopeId::MAX,
             symbols: Arena::new(),
             interner,
             has_error: false,
@@ -209,7 +209,7 @@ impl<'a> Binder<'a> {
             let scope = &self.scopes[scope_id];
             if let Some(&symbol) = scope.symbols.get(&name) {
                 if self.symbols[symbol].kind == SymbolKind::TypeParam
-                    && scope_id != self.curr_ty_param_scope
+                    && scope_id != self.typ_param_scope
                 {
                     self.diagnostics
                         .push("cannot use type parameter from parent scope here.", span);
@@ -322,8 +322,7 @@ fn bind_statement(b: &mut Binder, stmt: StmtId) {
             for t in f.type_params.iter() {
                 bind_statement(b, *t);
             }
-            let prev_curr_fn_type_scope =
-                std::mem::replace(&mut b.curr_ty_param_scope, b.type_scope);
+            let prev_typ_param_scope = std::mem::replace(&mut b.typ_param_scope, b.type_scope);
             b.with_value_scope(false, |b| {
                 let prev_local_count = std::mem::replace(&mut b.local_count, 0);
                 for param in f.params.iter() {
@@ -339,7 +338,7 @@ fn bind_statement(b: &mut Binder, stmt: StmtId) {
                 b.loop_depth = prev_loop_depth;
                 b.local_count = prev_local_count;
             });
-            b.curr_ty_param_scope = prev_curr_fn_type_scope;
+            b.typ_param_scope = prev_typ_param_scope;
         }),
         Stmt::Param { name, typ } => {
             bind_typ(b, typ);
@@ -350,14 +349,28 @@ fn bind_statement(b: &mut Binder, stmt: StmtId) {
         }
         Stmt::Expr { expr, .. } => bind_expr(b, expr),
         Stmt::Struct(ref s) => {
-            for typ in s.fields.values() {
-                bind_typ(b, *typ)
-            }
+            b.with_item_scope(|b| {
+                for t in s.type_params.iter() {
+                    bind_statement(b, *t);
+                }
+                let prev_typ_param_scope = std::mem::replace(&mut b.typ_param_scope, b.type_scope);
+                for typ in s.fields.values() {
+                    bind_typ(b, *typ)
+                }
+                b.typ_param_scope = prev_typ_param_scope;
+            });
         }
         Stmt::TupleStruct(ref s) => {
-            for typ in s.fields.iter() {
-                bind_typ(b, *typ)
-            }
+            b.with_item_scope(|b| {
+                for t in s.type_params.iter() {
+                    bind_statement(b, *t);
+                }
+                let prev_typ_param_scope = std::mem::replace(&mut b.typ_param_scope, b.type_scope);
+                for typ in s.fields.iter() {
+                    bind_typ(b, *typ)
+                }
+                b.typ_param_scope = prev_typ_param_scope;
+            });
         }
     }
 }

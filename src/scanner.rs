@@ -164,12 +164,8 @@ impl<'a> Scanner<'a> {
             self.current.next();
         }
 
-        if self.peek_char() == Some('.') {
+        if self.peek_char() == Some('.') && self.peek_nth(1).is_some_and(|d| d.is_ascii_digit()) {
             self.current.next();
-            if !self.peek_char().is_some_and(|d| d.is_ascii_digit()) {
-                self.error_message = "expect digit after '.'";
-                return Error;
-            }
             self.current.next();
             while let Some(c) = self.peek_char()
                 && c.is_ascii_digit()
@@ -225,5 +221,9 @@ impl<'a> Scanner<'a> {
 
     fn peek_char(&self) -> Option<char> {
         self.current.clone().next()
+    }
+
+    fn peek_nth(&self, n: usize) -> Option<char> {
+        self.current.clone().nth(n)
     }
 }

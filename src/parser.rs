@@ -279,6 +279,8 @@ fn struct_declaration(p: &mut Parser) -> StmtId {
     let name = p.token_text();
     p.consume(Identifier, "expect identifier");
 
+    let type_params = type_params(p);
+
     if p.eat(OpenParen) {
         let mut fields = Vec::new();
         if p.token != CloseParen {
@@ -294,6 +296,7 @@ fn struct_declaration(p: &mut Parser) -> StmtId {
         return p.ast.stmts.alloc(
             Stmt::TupleStruct(Box::new(TupleStructDecl {
                 name,
+                type_params,
                 fields: fields.into_boxed_slice(),
             })),
             start.to(p.prev_span),
@@ -319,7 +322,11 @@ fn struct_declaration(p: &mut Parser) -> StmtId {
     }
     p.consume(CloseBrace, "expect '}'");
     p.ast.stmts.alloc(
-        Stmt::Struct(Box::new(StructDecl { name, fields })),
+        Stmt::Struct(Box::new(StructDecl {
+            name,
+            type_params,
+            fields,
+        })),
         start.to(p.prev_span),
     )
 }

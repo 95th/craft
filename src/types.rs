@@ -3,7 +3,7 @@ use std::rc::Rc;
 use ena::unify::{InPlaceUnificationTable, NoError, UnifyKey, UnifyValue};
 use rustc_hash::FxHashMap;
 
-use crate::bind::SymbolId;
+use crate::{FxIndexMap, bind::SymbolId, interner::StrId};
 
 pub type TypTable = InPlaceUnificationTable<TypId>;
 
@@ -18,7 +18,8 @@ pub enum Typ {
     I64,
     U64,
     String,
-    Named(SymbolId),
+    NamedStruct(NamedStructTy),
+    NamedTuple(NamedTupleTy),
     TypeParam(SymbolId),
     Fn(FnTy),
     Tuple(Rc<[TypId]>),
@@ -30,6 +31,20 @@ pub struct FnTy {
     pub type_params: Rc<[TypId]>,
     pub params: Rc<[TypId]>,
     pub ret: TypId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedStructTy {
+    pub name: SymbolId,
+    pub type_params: Rc<[TypId]>,
+    pub properties: FxIndexMap<StrId, TypId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedTupleTy {
+    pub name: SymbolId,
+    pub type_params: Rc<[TypId]>,
+    pub properties: Rc<[TypId]>,
 }
 
 pub struct StdTypes {
@@ -96,7 +111,10 @@ pub enum CanonicalTy {
     I64,
     U64,
     String,
-    Named(SymbolId),
+    Named {
+        name: SymbolId,
+        fields: Vec<CanonicalTy>,
+    },
     Fn {
         params: Vec<CanonicalTy>,
         ret: Box<CanonicalTy>,
@@ -115,7 +133,42 @@ impl TypId {
             Typ::I64 => CanonicalTy::I64,
             Typ::U64 => CanonicalTy::U64,
             Typ::String => CanonicalTy::String,
-            Typ::Named(id) => CanonicalTy::Named(id),
+            Typ::NamedStruct(t) => {
+                if cfg!(debug_assertions) {
+                    // All type params must be fully resolved here.
+                    for p in t.type_params.iter() {
+                        assert!(!matches!(
+                            table.probe_value(*p),
+                            Typ::TypeParam(..) | Typ::Unknown | Typ::UnknownInt
+                        ));
+                    }
+                }
+                let fields = t
+                    .properties
+                    .values()
+                    .map(|t| t.canonicalize(table))
+                    .collect();
+                CanonicalTy::Named {
+                    name: t.name,
+                    fields,
+                }
+            }
+            Typ::NamedTuple(t) => {
+                if cfg!(debug_assertions) {
+                    // All type params must be fully resolved here.
+                    for p in t.type_params.iter() {
+                        assert!(!matches!(
+                            table.probe_value(*p),
+                            Typ::TypeParam(..) | Typ::Unknown | Typ::UnknownInt
+                        ));
+                    }
+                }
+                let fields = t.properties.iter().map(|t| t.canonicalize(table)).collect();
+                CanonicalTy::Named {
+                    name: t.name,
+                    fields,
+                }
+            }
             Typ::Fn(f) => {
                 if cfg!(debug_assertions) {
                     // All type params must be fully resolved here.
@@ -143,7 +196,9 @@ impl TypId {
 
     pub fn type_params(self, types: &mut TypTable) -> Option<Rc<[TypId]>> {
         match types.probe_value(self) {
-            Typ::Fn(f) if !f.type_params.is_empty() => Some(f.type_params.clone()),
+            Typ::Fn(t) if !t.type_params.is_empty() => Some(t.type_params.clone()),
+            Typ::NamedStruct(t) if !t.type_params.is_empty() => Some(t.type_params.clone()),
+            Typ::NamedTuple(t) if !t.type_params.is_empty() => Some(t.type_params.clone()),
             _ => None,
         }
     }
@@ -163,22 +218,56 @@ impl TypId {
     pub fn substitute(self, types: &mut TypTable, subst: &FxHashMap<TypId, TypId>) -> TypId {
         let t = types.find(self);
         match types.probe_value(t) {
-            Typ::Fn(f) => {
-                let type_params = f
+            Typ::Fn(t) => {
+                let type_params = t
                     .type_params
                     .iter()
                     .map(|p| p.substitute(types, subst))
                     .collect();
-                let params = f
+                let params = t
                     .params
                     .iter()
                     .map(|p| p.substitute(types, subst))
                     .collect();
-                let ret = f.ret.substitute(types, subst);
+                let ret = t.ret.substitute(types, subst);
                 types.new_key(Typ::Fn(FnTy {
                     type_params,
                     params,
                     ret,
+                }))
+            }
+            Typ::NamedStruct(t) => {
+                let type_params = t
+                    .type_params
+                    .iter()
+                    .map(|p| p.substitute(types, subst))
+                    .collect();
+                let fields = t
+                    .properties
+                    .iter()
+                    .map(|(name, ty)| (*name, ty.substitute(types, subst)))
+                    .collect();
+                types.new_key(Typ::NamedStruct(NamedStructTy {
+                    name: t.name,
+                    type_params,
+                    properties: fields,
+                }))
+            }
+            Typ::NamedTuple(t) => {
+                let type_params = t
+                    .type_params
+                    .iter()
+                    .map(|p| p.substitute(types, subst))
+                    .collect();
+                let properties = t
+                    .properties
+                    .iter()
+                    .map(|t| t.substitute(types, subst))
+                    .collect();
+                types.new_key(Typ::NamedTuple(NamedTupleTy {
+                    name: t.name,
+                    type_params,
+                    properties,
                 }))
             }
             Typ::Tuple(params) => {
@@ -234,8 +323,31 @@ fn write_typ(typ: TypId, table: &mut TypTable, buf: &mut String) {
     use std::fmt::Write;
 
     match table.probe_value(typ) {
-        Typ::Named(symbol) => {
-            write!(buf, "Named({symbol:?})").unwrap();
+        Typ::NamedStruct(t) => {
+            write!(buf, "Named({:?})", t.name).unwrap();
+            if !t.type_params.is_empty() {
+                buf.push_str("<");
+                let mut sep = "";
+                for p in t.type_params.iter() {
+                    buf.push_str(sep);
+                    write_typ(*p, table, buf);
+                    sep = ", ";
+                }
+                buf.push_str(">");
+            }
+        }
+        Typ::NamedTuple(t) => {
+            write!(buf, "Named({:?})", t.name).unwrap();
+            if !t.type_params.is_empty() {
+                buf.push_str("<");
+                let mut sep = "";
+                for p in t.type_params.iter() {
+                    buf.push_str(sep);
+                    write_typ(*p, table, buf);
+                    sep = ", ";
+                }
+                buf.push_str(">");
+            }
         }
         Typ::TypeParam(symbol) => {
             write!(buf, "TypeParam({symbol:?})").unwrap();

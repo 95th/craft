@@ -7,15 +7,13 @@ use crate::{
     ast::{AstNodes, BinaryOp, Expr, ExprId, Span, Stmt, StmtId, Type, TypeId},
     bind::{BindCtxt, SymbolId},
     diagnostics::Diagnostics,
-    interner::{StrId, StrInterner},
-    types::{FnTy, StdTypes, Typ, TypId, TypTable},
+    interner::StrInterner,
+    types::{FnTy, NamedStructTy, NamedTupleTy, StdTypes, Typ, TypId, TypTable},
 };
 
 pub struct TyCtxt {
     pub bcx: BindCtxt,
     pub types: TypTable,
-    pub struct_properties: FxHashMap<SymbolId, FxIndexMap<StrId, TypId>>,
-    pub tuple_struct_properties: FxHashMap<SymbolId, Rc<[TypId]>>,
     pub expr_types: FxHashMap<ExprId, TypId>,
     pub symbol_types: FxHashMap<SymbolId, TypId>,
 }
@@ -30,8 +28,6 @@ pub struct TypeChecker<'a> {
     has_error: bool,
     containing_return_typ: Option<TypId>,
     symbol_types: FxHashMap<SymbolId, TypId>,
-    struct_properties: FxHashMap<SymbolId, FxIndexMap<StrId, TypId>>,
-    tuple_struct_properties: FxHashMap<SymbolId, Rc<[TypId]>>,
     expr_types: FxHashMap<ExprId, TypId>,
     integer_literals: Vec<(ExprId, TypId)>,
     deferred_negation_checks: Vec<(ExprId, TypId)>,
@@ -57,8 +53,6 @@ impl<'a> TypeChecker<'a> {
             has_error: false,
             containing_return_typ: None,
             symbol_types: FxHashMap::default(),
-            struct_properties: FxHashMap::default(),
-            tuple_struct_properties: FxHashMap::default(),
             expr_types: FxHashMap::default(),
             integer_literals: Vec::new(),
             deferred_negation_checks: Vec::new(),
@@ -79,8 +73,6 @@ impl<'a> TypeChecker<'a> {
         Ok(TyCtxt {
             bcx: self.bcx,
             types: self.types,
-            struct_properties: self.struct_properties,
-            tuple_struct_properties: self.tuple_struct_properties,
             expr_types: self.expr_types,
             symbol_types: self.symbol_types,
         })
@@ -188,15 +180,22 @@ fn has_unknown_typ(types: &mut TypTable, typ: TypId) -> bool {
         | Typ::U64
         | Typ::String
         | Typ::Never
-        | Typ::Named(..)
         | Typ::TypeParam(..) => false,
-        Typ::Fn(f) => {
-            has_unknown_typ(types, f.ret)
-                || f.params.iter().any(|t| has_unknown_typ(types, *t))
-                || f.type_params.iter().any(|t| has_unknown_typ(types, *t))
+        Typ::Fn(t) => {
+            has_unknown_typ(types, t.ret)
+                || t.params.iter().any(|t| has_unknown_typ(types, *t))
+                || t.type_params.iter().any(|t| has_unknown_typ(types, *t))
+        }
+        Typ::NamedStruct(t) => {
+            t.type_params.iter().any(|t| has_unknown_typ(types, *t))
+                || t.properties.values().any(|t| has_unknown_typ(types, *t))
+        }
+        Typ::NamedTuple(t) => {
+            t.type_params.iter().any(|t| has_unknown_typ(types, *t))
+                || t.properties.iter().any(|t| has_unknown_typ(types, *t))
         }
         Typ::Tuple(params) => params.iter().any(|t| has_unknown_typ(types, *t)),
-        Typ::Array(element) => has_unknown_typ(types, element),
+        Typ::Array(t) => has_unknown_typ(types, t),
     }
 }
 
@@ -271,14 +270,43 @@ fn declare_item(c: &mut TypeChecker, node: StmtId) {
             let symbol = c.ast.stmts.value_binding(node);
             c.symbol_types.insert(symbol, typ);
         }
-        Stmt::Struct(..) => {
+        Stmt::Struct(ref s) => {
+            let type_params = s.type_params.iter().map(|p| check_stmt(c, *p)).collect();
             let symbol = c.ast.stmts.type_binding(node);
-            let typ = c.types.new_key(Typ::Named(symbol));
+            let mut properties = FxIndexMap::default();
+            for (&name, &typ) in s.fields.iter() {
+                let typ = check_typ(c, typ);
+                properties.insert(name, typ);
+            }
+            let typ = c.types.new_key(Typ::NamedStruct(NamedStructTy {
+                name: symbol,
+                type_params,
+                properties,
+            }));
             c.symbol_types.insert(symbol, typ);
         }
-        Stmt::TupleStruct { .. } => {
+        Stmt::TupleStruct(ref s) => {
+            let type_params: Rc<[_]> = s.type_params.iter().map(|p| check_stmt(c, *p)).collect();
             let symbol = c.ast.stmts.type_binding(node);
-            let typ = c.types.new_key(Typ::Named(symbol));
+            let mut properties = Vec::new();
+            for typ in s.fields.iter() {
+                let typ = check_typ(c, *typ);
+                properties.push(typ);
+            }
+            let properties: Rc<[_]> = properties.into();
+            let typ = c.types.new_key(Typ::NamedTuple(NamedTupleTy {
+                name: symbol,
+                type_params: type_params.clone(),
+                properties: properties.clone(),
+            }));
+
+            let fn_typ = c.types.new_key(Typ::Fn(FnTy {
+                type_params,
+                params: properties,
+                ret: typ,
+            }));
+            let value_symbol = c.ast.stmts.value_binding(node);
+            c.symbol_types.insert(value_symbol, fn_typ);
             c.symbol_types.insert(symbol, typ);
         }
         _ => {}
@@ -299,7 +327,7 @@ fn check_stmt(c: &mut TypeChecker, node: StmtId) -> TypId {
         }
         Stmt::Fn(ref f) => {
             let fn_symbol = c.ast.stmts.value_binding(node);
-            let fn_typ = c.symbol_types[&fn_symbol];
+            let fn_typ = c.symbol_types[&fn_symbol].instantiate(&mut c.types);
             let Typ::Fn(fn_typ) = c.types.probe_value(fn_typ) else {
                 unreachable!();
             };
@@ -320,37 +348,8 @@ fn check_stmt(c: &mut TypeChecker, node: StmtId) -> TypId {
             let typ = check_expr(c, expr);
             if semi { c.std.unit } else { typ }
         }
-        Stmt::Struct(ref s) => {
-            let symbol = c.ast.stmts.type_binding(node);
-            let mut properties = FxIndexMap::default();
-            for (&name, &typ) in s.fields.iter() {
-                let typ = check_typ(c, typ);
-                properties.insert(name, typ);
-            }
-            c.struct_properties.insert(symbol, properties);
-            c.std.unit
-        }
-        Stmt::TupleStruct(ref s) => {
-            let type_symbol = c.ast.stmts.type_binding(node);
-            let mut arg_tys = Vec::new();
-            for typ in s.fields.iter() {
-                let typ = check_typ(c, *typ);
-                arg_tys.push(typ);
-            }
-            let arg_tys: Rc<[TypId]> = arg_tys.into();
-            c.tuple_struct_properties
-                .insert(type_symbol, arg_tys.clone());
-
-            let struct_typ = c.symbol_types[&type_symbol];
-            let fn_typ = c.types.new_key(Typ::Fn(FnTy {
-                type_params: [].into(),
-                params: arg_tys,
-                ret: struct_typ,
-            }));
-            let value_symbol = c.ast.stmts.value_binding(node);
-            c.symbol_types.insert(value_symbol, fn_typ);
-            c.std.unit
-        }
+        Stmt::Struct(..) => c.std.unit,
+        Stmt::TupleStruct(..) => c.std.unit,
         Stmt::TypeParam(..) => {
             let symbol = c.ast.stmts.type_binding(node);
             let typ = c.types.new_key(Typ::TypeParam(symbol));
@@ -550,14 +549,7 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
             let expr_typ = check_expr(c, obj);
             let types = match c.types.probe_value(expr_typ) {
                 Typ::Tuple(types) => types,
-                Typ::Named(symbol) => {
-                    if let Some(fields) = c.tuple_struct_properties.get(&symbol) {
-                        fields.clone()
-                    } else {
-                        c.error("expect a tuple", c.ast.exprs.span(obj));
-                        return c.types.new_key(Typ::Unknown);
-                    }
-                }
+                Typ::NamedTuple(t) => t.properties,
                 _ => {
                     c.error("expect a tuple", c.ast.exprs.span(obj));
                     return c.types.new_key(Typ::Unknown);
@@ -571,10 +563,13 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
         }
         Expr::Struct(ref s) => {
             let symbol = c.ast.exprs.value_binding(node);
-            let declared = c.struct_properties[&symbol].clone();
+            let typ = c.symbol_types[&symbol].instantiate(&mut c.types);
+            let Typ::NamedStruct(t) = c.types.probe_value(typ) else {
+                unreachable!()
+            };
             for (name, &value) in s.fields.iter() {
                 let typ = check_expr(c, value);
-                if let Some(&declared_typ) = declared.get(name) {
+                if let Some(&declared_typ) = t.properties.get(name) {
                     c.unify(declared_typ, typ, c.ast.exprs.span(value));
                 } else {
                     c.error("unknown field", c.ast.exprs.span(value));
@@ -582,9 +577,9 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
             }
 
             let mut missing = Vec::new();
-            for (name, _) in declared {
-                if !s.fields.contains_key(&name) {
-                    missing.push(c.interner.lookup(name));
+            for (name, _) in t.properties.iter() {
+                if !s.fields.contains_key(name) {
+                    missing.push(c.interner.lookup(*name));
                 }
             }
             if !missing.is_empty() {
@@ -594,32 +589,19 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
                     c.ast.exprs.span(node),
                 );
             }
-
-            c.symbol_types[&symbol]
+            typ
         }
         Expr::StructField { obj, name } => {
             let expr_typ = check_expr(c, obj);
             match c.types.probe_value(expr_typ) {
-                Typ::Named(symbol) => {
-                    let Some(properties) = c.struct_properties.get(&symbol) else {
-                        c.error("expect a struct instance", c.ast.exprs.span(obj));
-                        return c.types.new_key(Typ::Unknown);
-                    };
-
-                    let Some(&typ) = properties.get(&name) else {
-                        c.error("unknown field", c.ast.exprs.span(obj));
-                        return c.types.new_key(Typ::Unknown);
-                    };
-                    typ
-                }
-                Typ::Array(..) => {
-                    if c.interner.lookup(name) == "length" {
-                        c.std.u64
-                    } else {
+                Typ::NamedStruct(t) => match t.properties.get(&name) {
+                    Some(&typ) => typ,
+                    _ => {
                         c.error("unknown field", c.ast.exprs.span(obj));
                         c.types.new_key(Typ::Unknown)
                     }
-                }
+                },
+                Typ::Array(..) if c.interner.lookup(name) == "length" => c.std.u64,
                 _ => {
                     c.error("unknown field", c.ast.exprs.span(node));
                     c.types.new_key(Typ::Unknown)
@@ -690,7 +672,7 @@ fn check_typ(c: &mut TypeChecker, node: TypeId) -> TypId {
         Type::Unit => c.std.unit,
         Type::Named(..) => {
             let symbol = c.ast.types.type_binding(node);
-            c.symbol_types[&symbol]
+            c.symbol_types[&symbol].instantiate(&mut c.types)
         }
         Type::Tuple(ref items) => {
             let types = items.iter().map(|t| check_typ(c, *t)).collect();
@@ -725,9 +707,33 @@ impl TypId {
 
 fn write_typ(typ: TypId, c: &mut TypeChecker, buf: &mut String) {
     match c.types.probe_value(typ) {
-        Typ::Named(symbol) | Typ::TypeParam(symbol) => {
-            buf.push_str(c.interner.lookup(c.bcx.symbols[symbol].name))
+        Typ::NamedStruct(t) => {
+            buf.push_str(c.interner.lookup(c.bcx.symbols[t.name].name));
+            if !t.type_params.is_empty() {
+                buf.push_str("<");
+                let mut sep = "";
+                for p in t.type_params.iter() {
+                    buf.push_str(sep);
+                    write_typ(*p, c, buf);
+                    sep = ", ";
+                }
+                buf.push_str(">");
+            }
         }
+        Typ::NamedTuple(t) => {
+            buf.push_str(c.interner.lookup(c.bcx.symbols[t.name].name));
+            if !t.type_params.is_empty() {
+                buf.push_str("<");
+                let mut sep = "";
+                for p in t.type_params.iter() {
+                    buf.push_str(sep);
+                    write_typ(*p, c, buf);
+                    sep = ", ";
+                }
+                buf.push_str(">");
+            }
+        }
+        Typ::TypeParam(symbol) => buf.push_str(c.interner.lookup(c.bcx.symbols[symbol].name)),
         Typ::Fn(f) => {
             buf.push_str("fn");
             if !f.type_params.is_empty() {

@@ -1758,4 +1758,56 @@ mod tests {
         "#;
         run_ok(source);
     }
+
+    #[test]
+    fn test_generic_struct_minimal() {
+        let source = r#"
+            struct Foo<T> {
+                a: T,
+                b: u64
+            }
+
+            let foo = Foo { a: 10.0, b: 1 };
+            print(foo.a);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_generic_struct() {
+        let source = r#"
+            struct Foo<T> {
+                a: T,
+                b: u64
+            }
+
+            struct Bar<T, U>(T, U);
+
+            let foo_f64 = Foo { a: 10.0, b: 1 };
+            let foo_string = Foo { a: "hello", b: 1 };
+            print(foo_f64.a);
+            print(foo_string.a);
+
+            let bar = Bar(10, 20.0);
+            print(bar.0);
+            print(bar.1);
+            let bar2 = Bar("hello", foo_f64);
+            print(bar2.0);
+            print(bar2.1.a);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_generic_struct_unbound_type_param() {
+        let source = r#"
+            struct Foo<T, U> {
+                a: T,
+                b: u64
+            }
+
+            let foo = Foo { a: 10, b: 10 };
+        "#;
+        run_err(source, Error::TypeCheck);
+    }
 }

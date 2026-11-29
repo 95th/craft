@@ -116,12 +116,14 @@ pub enum Stmt {
 #[derive(Debug)]
 pub struct StructDecl {
     pub name: StrId,
+    pub type_params: Box<[StmtId]>,
     pub fields: FxIndexMap<StrId, TypeId>,
 }
 
 #[derive(Debug)]
 pub struct TupleStructDecl {
     pub name: StrId,
+    pub type_params: Box<[StmtId]>,
     pub fields: Box<[TypeId]>,
 }
 

@@ -100,10 +100,13 @@ impl<'a> Lowering<'a> {
             }
             ast::Stmt::TupleStruct(..) => {
                 let symbol = self.ast.stmts.type_binding(function);
-                let typ = self.tcx.tuple_struct_properties[&symbol].clone();
-                let mut fields = Vec::with_capacity(typ.len());
-                let mut ref_map = BitVec::with_capacity(typ.len());
-                for &typ in typ.iter() {
+                let typ = self.tcx.symbol_types[&symbol].clone();
+                let Typ::NamedTuple(t) = self.tcx.types.probe_value(typ) else {
+                    unreachable!()
+                };
+                let mut fields = Vec::with_capacity(t.properties.len());
+                let mut ref_map = BitVec::with_capacity(t.properties.len());
+                for &typ in t.properties.iter() {
                     let reg = self.new_reg(typ);
                     self.push_stmt(Statement::Param { reg });
                     fields.push(reg);
@@ -338,13 +341,17 @@ impl<'a> Lowering<'a> {
             }
             ast::Expr::Struct(ref s) => {
                 let symbol = self.ast.exprs.value_binding(expr);
-                let declared = self.tcx.struct_properties[&symbol].clone();
-                let regs: Vec<_> = declared
+                let typ = self.tcx.symbol_types[&symbol];
+                let Typ::NamedStruct(t) = self.tcx.types.probe_value(typ) else {
+                    unreachable!();
+                };
+                let regs: Vec<_> = t
+                    .properties
                     .keys()
                     .map(|name| self.new_reg_for_expr(s.fields[name]))
                     .collect();
-                let mut ref_map = BitVec::with_capacity(declared.len());
-                for (i, name) in declared.keys().enumerate() {
+                let mut ref_map = BitVec::with_capacity(t.properties.len());
+                for (i, name) in t.properties.keys().enumerate() {
                     let field = s.fields[name];
                     self.lower_expr_into(regs[i], field);
                     ref_map.push(self.has_ref_typ(field));
@@ -361,9 +368,8 @@ impl<'a> Lowering<'a> {
                 let obj_typ = self.tcx.expr_types[&obj];
                 let reg = self.lower_expr(obj);
                 match self.resolve_typ(obj_typ) {
-                    Typ::Named(symbol) => {
-                        let properties = &self.tcx.struct_properties[&symbol];
-                        let index = properties.get_index_of(&name).unwrap();
+                    Typ::NamedStruct(t) => {
+                        let index = t.properties.get_index_of(&name).unwrap();
                         self.store_value(
                             dest,
                             RValue::Field {
@@ -481,11 +487,10 @@ impl<'a> Lowering<'a> {
                     }
                     ast::Expr::StructField { obj, name } => {
                         let typ = self.tcx.expr_types[&obj];
-                        let Typ::Named(symbol) = self.resolve_typ(typ) else {
+                        let Typ::NamedStruct(t) = self.resolve_typ(typ) else {
                             unreachable!();
                         };
-                        let properties = &self.tcx.struct_properties[&symbol];
-                        let index = properties.get_index_of(&name).unwrap() as u16;
+                        let index = t.properties.get_index_of(&name).unwrap() as u16;
 
                         let obj = self.lower_expr(obj);
                         let value = self.lower_expr(rhs);
@@ -640,7 +645,11 @@ impl<'a> Lowering<'a> {
             Typ::Unit | Typ::Bool | Typ::F64 | Typ::I64 | Typ::U64 | Typ::Fn(..) | Typ::Never => {
                 false
             }
-            Typ::String | Typ::Named(..) | Typ::Tuple(..) | Typ::Array(..) => true,
+            Typ::String
+            | Typ::NamedStruct(..)
+            | Typ::NamedTuple(..)
+            | Typ::Tuple(..)
+            | Typ::Array(..) => true,
             Typ::Unknown | Typ::UnknownInt | Typ::TypeParam(..) => unreachable!(),
         }
     }
