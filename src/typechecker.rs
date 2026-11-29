@@ -380,7 +380,7 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
         Expr::Assign { lhs, rhs } => {
             let lhs_typ = check_expr(c, lhs);
             let rhs_typ = check_expr(c, rhs);
-            check_assignable_expr(c, lhs, lhs_typ);
+            check_assignable_expr(c, lhs);
             c.unify(lhs_typ, rhs_typ, c.ast.exprs.span(rhs));
             c.std.unit
         }
@@ -703,7 +703,7 @@ fn check_typ(c: &mut TypeChecker, node: TypeId) -> TypId {
     }
 }
 
-fn check_assignable_expr(c: &mut TypeChecker, expr: ExprId, typ: TypId) {
+fn check_assignable_expr(c: &mut TypeChecker, expr: ExprId) {
     match c.ast.exprs[expr] {
         Expr::StructField { obj, .. } => {
             let obj_ty = c.expr_types[&obj];
