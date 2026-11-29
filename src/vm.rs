@@ -723,23 +723,18 @@ fn test_run() {
 
     let fib = code.start_function();
     code.write_u64_at(fib_ref, fib as u64);
-    code.op_const(2, 2);
-    code.op_binary(Opcode::U64Less, 3, 1, 2);
+    code.op_binary_imm(Opcode::U64LessI, 2, 1, 2);
 
-    let false_offset = code.op_jump_if_false(3);
+    let false_offset = code.op_jump_if_false(2);
     code.op_copy(0, 1);
     code.op_return();
 
     code.patch_jump(false_offset, code.len());
-    code.op_const(4, fib as u64);
-    code.op_const(5, 1);
-    code.op_binary(Opcode::U64Sub, 5, 1, 5);
-    code.op_call(4);
+    code.op_binary_imm(Opcode::U64SubI, 5, 1, 1);
+    code.op_call_imm(4, fib as u32);
 
-    code.op_const(5, fib as u64);
-    code.op_const(6, 2);
-    code.op_binary(Opcode::U64Sub, 6, 1, 6);
-    code.op_call(5);
+    code.op_binary_imm(Opcode::U64SubI, 6, 1, 2);
+    code.op_call_imm(5, fib as u32);
 
     code.op_binary(Opcode::U64Add, 0, 4, 5);
     code.op_return();
