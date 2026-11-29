@@ -1861,4 +1861,16 @@ mod tests {
         "#;
         run_ok(source);
     }
+
+    #[test]
+    fn test_fail_generic_method() {
+        let source = r#"
+            struct Foo<T> { t: T }
+
+            fn test<T>(f: Foo<T>, t: T) -> T {
+                f.t == t
+            }
+        "#;
+        run_err(source, Error::TypeCheck);
+    }
 }
