@@ -1,3 +1,5 @@
+use rustc_hash::FxHashSet;
+
 use crate::ast::Span;
 
 struct Diagnostic {
@@ -7,20 +9,24 @@ struct Diagnostic {
 
 pub struct Diagnostics {
     diagnostics: Vec<Diagnostic>,
+    spans: FxHashSet<Span>,
 }
 
 impl Diagnostics {
     pub fn new() -> Self {
         Self {
             diagnostics: Vec::new(),
+            spans: FxHashSet::default(),
         }
     }
 
     pub fn push(&mut self, message: impl Into<String>, span: Span) {
-        self.diagnostics.push(Diagnostic {
-            message: message.into(),
-            span,
-        })
+        if self.spans.insert(span) {
+            self.diagnostics.push(Diagnostic {
+                message: message.into(),
+                span,
+            })
+        }
     }
 
     pub fn print(&self, source: &str) {
