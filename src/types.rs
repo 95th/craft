@@ -37,7 +37,7 @@ pub struct FnTy {
 pub struct NamedStructTy {
     pub name: SymbolId,
     pub type_params: Rc<[TypId]>,
-    pub properties: FxIndexMap<StrId, TypId>,
+    pub properties: Rc<FxIndexMap<StrId, TypId>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,7 +250,7 @@ impl TypId {
                 types.new_key(Typ::NamedStruct(NamedStructTy {
                     name: t.name,
                     type_params,
-                    properties: fields,
+                    properties: Rc::new(fields),
                 }))
             }
             Typ::NamedTuple(t) => {

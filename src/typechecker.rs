@@ -287,7 +287,7 @@ fn declare_item(c: &mut TypeChecker, node: StmtId) {
             let typ = c.types.new_key(Typ::NamedStruct(NamedStructTy {
                 name: symbol,
                 type_params,
-                properties,
+                properties: Rc::new(properties),
             }));
             c.symbol_types.insert(symbol, typ);
         }
