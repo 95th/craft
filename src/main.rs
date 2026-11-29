@@ -1700,4 +1700,62 @@ mod tests {
         "#;
         run_ok(source);
     }
+
+    #[test]
+    fn test_generic_growable_array() {
+        let source = r#"
+            fn reserve<T>(arr: [T], len: u64, additional: u64, default: T) -> [T] {
+                let required = len + additional;
+                if arr.length >= required {
+                    return arr;
+                }
+                if arr.length * 2 > required {
+                    required = arr.length * 2;
+                }
+                let new_arr = [default; required];
+                for (let i = 0; i < arr.length; i = i + 1) {
+                    new_arr[i] = arr[i];
+                }
+                new_arr
+            }
+
+            {
+                let a = [0; 0];
+                let len = 0;
+
+                for (let i = 0; i < 100; i = i + 1) {
+                    a = reserve(a, len, 1, 0);
+                    len = len + 1;
+                    a[i] = i;
+                }
+
+                print(len);
+                print(a.length);
+                for (let i = 0; i < len; i = i + 1) {
+                    print(a[i]);
+                }
+            }
+
+            {
+                struct Foo { a: u64, b: u64 }
+
+                let foo = Foo { a: 10, b: 20 };
+                let a = [foo; 0];
+                let len = 0;
+
+                for (let i = 0; i < 100; i = i + 1) {
+                    a = reserve(a, len, 1, foo);
+                    len = len + 1;
+                    a[i] = foo;
+                }
+
+                print(len);
+                print(a.length);
+                for (let i = 0; i < len; i = i + 1) {
+                    print(a[i].a);
+                }
+            }
+        "#;
+        run_ok(source);
+    }
 }
