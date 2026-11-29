@@ -351,6 +351,10 @@ impl<'a> Codegen<'a> {
                 let reg = self.gen_operand(base);
                 self.code.op_get_struct_property(dest, reg, index as u8);
             }
+            ir::RValue::ArrayLength { array } => {
+                let reg = self.gen_operand(array);
+                self.code.op_get_struct_len(dest, reg);
+            }
             ir::RValue::Index { base, index } => {
                 let reg = self.gen_operand(base);
                 let index = self.gen_operand(index);

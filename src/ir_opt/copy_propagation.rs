@@ -68,6 +68,9 @@ impl CopyPropagation {
             RValue::Field { base, .. } => {
                 self.rewrite_operand(base);
             }
+            RValue::ArrayLength { array } => {
+                self.rewrite_operand(array);
+            }
             RValue::Index { base, index } => {
                 self.rewrite_operand(base);
                 self.rewrite_operand(index);

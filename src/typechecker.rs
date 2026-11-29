@@ -380,6 +380,7 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
         Expr::Assign { lhs, rhs } => {
             let lhs_typ = check_expr(c, lhs);
             let rhs_typ = check_expr(c, rhs);
+            check_assignable_expr(c, lhs, lhs_typ);
             c.unify(lhs_typ, rhs_typ, c.ast.exprs.span(rhs));
             c.std.unit
         }
@@ -598,20 +599,32 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
         }
         Expr::StructField { obj, name } => {
             let expr_typ = check_expr(c, obj);
-            let Typ::Named(symbol) = c.types.probe_value(expr_typ) else {
-                c.error("expect a struct instance", c.ast.exprs.span(obj));
-                return c.types.new_key(Typ::Unknown);
-            };
-            let Some(properties) = c.struct_properties.get(&symbol) else {
-                c.error("expect a struct instance", c.ast.exprs.span(obj));
-                return c.types.new_key(Typ::Unknown);
-            };
+            match c.types.probe_value(expr_typ) {
+                Typ::Named(symbol) => {
+                    let Some(properties) = c.struct_properties.get(&symbol) else {
+                        c.error("expect a struct instance", c.ast.exprs.span(obj));
+                        return c.types.new_key(Typ::Unknown);
+                    };
 
-            let Some(&typ) = properties.get(&name) else {
-                c.error("unknown field", c.ast.exprs.span(obj));
-                return c.types.new_key(Typ::Unknown);
-            };
-            typ
+                    let Some(&typ) = properties.get(&name) else {
+                        c.error("unknown field", c.ast.exprs.span(obj));
+                        return c.types.new_key(Typ::Unknown);
+                    };
+                    typ
+                }
+                Typ::Array(..) => {
+                    if c.interner.lookup(name) == "length" {
+                        c.std.u64
+                    } else {
+                        c.error("unknown field", c.ast.exprs.span(obj));
+                        c.types.new_key(Typ::Unknown)
+                    }
+                }
+                _ => {
+                    c.error("unknown field", c.ast.exprs.span(node));
+                    c.types.new_key(Typ::Unknown)
+                }
+            }
         }
         Expr::For {
             init,
@@ -687,6 +700,18 @@ fn check_typ(c: &mut TypeChecker, node: TypeId) -> TypId {
             let typ = check_typ(c, element);
             c.types.new_key(Typ::Array(typ))
         }
+    }
+}
+
+fn check_assignable_expr(c: &mut TypeChecker, expr: ExprId, typ: TypId) {
+    match c.ast.exprs[expr] {
+        Expr::StructField { obj, .. } => {
+            let obj_ty = c.expr_types[&obj];
+            if let Typ::Array(..) = c.types.probe_value(obj_ty) {
+                c.error("invalid assignment target", c.ast.exprs.span(expr));
+            }
+        }
+        _ => (),
     }
 }
 

@@ -35,6 +35,9 @@ pub enum Opcode {
     // Operand_Obj + u8 Index + Operand_Value
     SetStructProperty,
 
+    // Operand_Dest + Operand_Array
+    GetStructLen,
+
     // Operand_Dest + Operand_Array + Operand_Index
     GetStructIndex,
 
@@ -257,6 +260,12 @@ impl Code {
         self.write_u16(obj);
         self.write_u8(index);
         self.write_u16(value);
+    }
+
+    pub fn op_get_struct_len(&mut self, dest: Reg, obj: Reg) {
+        self.op(GetStructLen);
+        self.write_u16(dest);
+        self.write_u16(obj);
     }
 
     pub fn op_get_struct_index(&mut self, dest: Reg, obj: Reg, index: Reg) {
@@ -493,6 +502,11 @@ impl<'a> Disassembler<'a> {
                     let index = self.read_u8();
                     let value = self.read_u16();
                     println!(" r{obj}.{index} = r{value}");
+                }
+                GetStructLen => {
+                    let dest = self.read_u16();
+                    let obj = self.read_u16();
+                    println!(" r{dest} = r{obj}.length");
                 }
                 GetStructIndex => {
                     let dest = self.read_u16();

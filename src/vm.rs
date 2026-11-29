@@ -198,6 +198,13 @@ impl VM {
                     let value = self.load(value);
                     self.heap.set_field(obj, index as usize, value);
                 }
+                Opcode::GetStructLen => {
+                    let dest = self.frame.read_u16();
+                    let obj = self.frame.read_u16();
+                    let obj = self.load(obj) as usize;
+                    let value = self.heap.get_len(obj) as u64;
+                    self.store(dest, value);
+                }
                 Opcode::GetStructIndex => {
                     let dest = self.frame.read_u16();
                     let obj = self.frame.read_u16();

@@ -59,6 +59,7 @@ fn is_pure(value: &ir::RValue) -> bool {
     match value {
         ir::RValue::Use(_)
         | ir::RValue::Field { .. }
+        | ir::RValue::ArrayLength { .. }
         | ir::RValue::Index { .. }
         | ir::RValue::Not(_)
         | ir::RValue::F64Neg(_)

@@ -151,6 +151,7 @@ impl ConstPropagation {
                 self.rewrite_operand(base);
                 self.rewrite_operand(index);
             }
+            ir::RValue::ArrayLength { array } => self.rewrite_operand(array),
             ir::RValue::Binary { lhs, rhs, .. } => {
                 self.rewrite_operand(lhs);
                 self.rewrite_operand(rhs);

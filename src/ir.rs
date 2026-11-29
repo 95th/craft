@@ -360,18 +360,23 @@ impl<'a> Lowering<'a> {
             ast::Expr::StructField { obj, name } => {
                 let obj_typ = self.tcx.expr_types[&obj];
                 let reg = self.lower_expr(obj);
-                let Typ::Named(symbol) = self.resolve_typ(obj_typ) else {
-                    unreachable!();
-                };
-                let properties = &self.tcx.struct_properties[&symbol];
-                let index = properties.get_index_of(&name).unwrap();
-                self.store_value(
-                    dest,
-                    RValue::Field {
-                        base: reg,
-                        index: index as u16,
-                    },
-                );
+                match self.resolve_typ(obj_typ) {
+                    Typ::Named(symbol) => {
+                        let properties = &self.tcx.struct_properties[&symbol];
+                        let index = properties.get_index_of(&name).unwrap();
+                        self.store_value(
+                            dest,
+                            RValue::Field {
+                                base: reg,
+                                index: index as u16,
+                            },
+                        );
+                    }
+                    Typ::Array(..) => {
+                        self.store_value(dest, RValue::ArrayLength { array: reg });
+                    }
+                    _ => unreachable!(),
+                }
             }
             ast::Expr::TupleField { obj, index } => {
                 let reg = self.lower_expr(obj);
@@ -838,6 +843,9 @@ pub enum RValue {
         base: Operand,
         index: u16,
     },
+    ArrayLength {
+        array: Operand,
+    },
     Index {
         base: Operand,
         index: Operand,
@@ -1100,6 +1108,9 @@ impl<'a> Regs<'a> {
         match *value {
             RValue::Use(operand) => self.visit_operand(operand, visitor),
             RValue::Field { base, .. } => self.visit_operand(base, visitor),
+            RValue::ArrayLength { array } => {
+                self.visit_operand(array, visitor);
+            }
             RValue::Index { base, index } => {
                 self.visit_operand(base, visitor);
                 self.visit_operand(index, visitor);

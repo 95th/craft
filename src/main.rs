@@ -1668,4 +1668,36 @@ mod tests {
         "#;
         run_ok(source);
     }
+
+    #[test]
+    fn test_array_length() {
+        let source = r#"
+            let a = [1,2,3];
+            assert(a.length == 3);
+            let b = [a; 20];
+            assert(b.length == 20);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_array_length_cannot_assign() {
+        let source = r#"
+            let a = [1,2,3];
+            a.length = 1;
+        "#;
+        run_err(source, Error::TypeCheck);
+    }
+
+    #[test]
+    fn test_struct_with_length_property() {
+        let source = r#"
+            struct Foo { length: u64 }
+            let foo = Foo { length: 1 };
+            assert(foo.length == 1);
+            foo.length = 2;
+            assert(foo.length == 2);
+        "#;
+        run_ok(source);
+    }
 }

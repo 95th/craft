@@ -44,6 +44,12 @@ impl Heap {
         &self.storage[i..i + len]
     }
 
+    pub fn get_len(&self, obj: usize) -> u32 {
+        let header = self.storage.header(obj);
+        debug_assert_matches!(self.layouts.of(header.layout), Layout::Array(..));
+        header.len_bytes / 8
+    }
+
     pub fn get_field(&self, obj: usize, field: usize) -> u64 {
         debug_assert_matches!(
             self.layouts.of(self.storage.header(obj).layout),
