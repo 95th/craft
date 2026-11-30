@@ -93,7 +93,7 @@ impl<'a> TypeChecker<'a> {
         {
             let fn_typ = self.types.new_key(Typ::Fn(FnTy {
                 type_params: [].into(),
-                params: [self.std.boolean].into(),
+                params: [self.std.bool].into(),
                 ret: self.std.unit,
             }));
             self.symbol_types.insert(self.bcx.std.assert, fn_typ);
@@ -106,8 +106,7 @@ impl<'a> TypeChecker<'a> {
         self.symbol_types.insert(self.bcx.std.u64, self.std.u64);
         self.symbol_types
             .insert(self.bcx.std.string, self.std.string);
-        self.symbol_types
-            .insert(self.bcx.std.bool, self.std.boolean);
+        self.symbol_types.insert(self.bcx.std.bool, self.std.bool);
     }
 
     fn unify(&mut self, expected: TypId, actual: TypId, span: Span) {
@@ -403,7 +402,7 @@ fn check_expr(c: &mut TypeChecker, node: ExprId) -> TypId {
 
 fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
     match c.ast.exprs[node] {
-        Expr::Bool(_) => c.std.boolean,
+        Expr::Bool(_) => c.std.bool,
         Expr::Int(_) => {
             let typ = c.types.new_key(Typ::UnknownInt);
             c.integer_literals.push((node, typ));
@@ -461,9 +460,9 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
                             c.error(message, c.ast.exprs.span(lhs));
                         }
                     }
-                    c.std.boolean
+                    c.std.bool
                 }
-                BinaryOp::Equal | BinaryOp::NotEqual => c.std.boolean,
+                BinaryOp::Equal | BinaryOp::NotEqual => c.std.bool,
             }
         }
         Expr::BinaryAssign { lhs, op, rhs } => {
@@ -499,17 +498,17 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
         }
         Expr::And { lhs, rhs } | Expr::Or { lhs, rhs } => {
             let lhs_typ = check_expr(c, lhs);
-            c.unify(c.std.boolean, lhs_typ, c.ast.exprs.span(lhs));
+            c.unify(c.std.bool, lhs_typ, c.ast.exprs.span(lhs));
             let prev_diverges = std::mem::take(&mut c.diverges);
             let rhs_typ = check_expr(c, rhs);
-            c.unify(c.std.boolean, rhs_typ, c.ast.exprs.span(rhs));
+            c.unify(c.std.bool, rhs_typ, c.ast.exprs.span(rhs));
             c.diverges = prev_diverges;
-            c.std.boolean
+            c.std.bool
         }
         Expr::Not(expr) => {
             let typ = check_expr(c, expr);
-            c.unify(c.std.boolean, typ, c.ast.exprs.span(expr));
-            c.std.boolean
+            c.unify(c.std.bool, typ, c.ast.exprs.span(expr));
+            c.std.bool
         }
         Expr::Negate(expr) => {
             let typ = check_expr(c, expr);
@@ -540,7 +539,7 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
             else_clause,
         } => {
             let cond_typ = check_expr(c, cond);
-            c.unify(c.std.boolean, cond_typ, c.ast.exprs.span(cond));
+            c.unify(c.std.bool, cond_typ, c.ast.exprs.span(cond));
 
             let prev_diverges = std::mem::take(&mut c.diverges);
             let then_clause_typ = check_expr(c, then_clause);
@@ -573,7 +572,7 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
         Expr::Block { ref stmts, expr } => crate::stack_safe(|| check_scope(c, stmts, expr)),
         Expr::While { cond, body } => {
             let cond_typ = check_expr(c, cond);
-            c.unify(c.std.boolean, cond_typ, c.ast.exprs.span(cond));
+            c.unify(c.std.bool, cond_typ, c.ast.exprs.span(cond));
             let prev_diverges = c.diverges;
             let body_typ = check_expr(c, body);
             c.diverges = prev_diverges;
@@ -705,7 +704,7 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
             }
             if let Some(cond) = cond {
                 let typ = check_expr(c, cond);
-                c.unify(c.std.boolean, typ, c.ast.exprs.span(cond));
+                c.unify(c.std.bool, typ, c.ast.exprs.span(cond));
             }
             if let Some(incr) = incr {
                 let prev_diverges = c.diverges;

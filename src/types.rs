@@ -48,7 +48,7 @@ pub struct NamedTupleTy {
 }
 
 pub struct StdTypes {
-    pub boolean: TypId,
+    pub bool: TypId,
     pub f64: TypId,
     pub i64: TypId,
     pub u64: TypId,
@@ -59,7 +59,7 @@ pub struct StdTypes {
 impl StdTypes {
     pub fn new(table: &mut TypTable) -> Self {
         Self {
-            boolean: table.new_key(Typ::Bool),
+            bool: table.new_key(Typ::Bool),
             f64: table.new_key(Typ::F64),
             i64: table.new_key(Typ::I64),
             u64: table.new_key(Typ::U64),
