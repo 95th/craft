@@ -348,7 +348,7 @@ fn typ(p: &mut Parser) -> TypeId {
         OpenBracket => array_typ(p),
         _ => {
             p.error("unexpected token");
-            TypeId::MAX
+            p.ast.types.alloc(Type::Error, p.scanner.span())
         }
     }
 }
@@ -641,7 +641,7 @@ fn dot(p: &mut Parser, lhs: ExprId) -> ExprId {
         let start = p.ast.exprs.span(lhs);
         let Ok(index) = name.parse() else {
             p.error_at("literal out of range", p.prev_span);
-            return ExprId::MAX;
+            return p.ast.exprs.alloc(Expr::Error, p.prev_span);
         };
         p.ast
             .exprs
@@ -655,7 +655,7 @@ fn dot(p: &mut Parser, lhs: ExprId) -> ExprId {
         );
         let Ok(int_index) = int.parse() else {
             p.error_at("literal out of range", int_span);
-            return ExprId::MAX;
+            return p.ast.exprs.alloc(Expr::Error, int_span);
         };
         let expr = p.ast.exprs.alloc(
             Expr::TupleField {
@@ -666,11 +666,9 @@ fn dot(p: &mut Parser, lhs: ExprId) -> ExprId {
         );
 
         let Ok(fract_index) = fract.parse() else {
-            p.error_at(
-                "literal out of range",
-                Span::new(int_span.end as usize + 1, p.prev_span.end as usize),
-            );
-            return ExprId::MAX;
+            let span = Span::new(int_span.end as usize + 1, p.prev_span.end as usize);
+            p.error_at("literal out of range", span);
+            return p.ast.exprs.alloc(Expr::Error, span);
         };
 
         p.ast.exprs.alloc(
@@ -690,7 +688,7 @@ fn dot(p: &mut Parser, lhs: ExprId) -> ExprId {
         )
     } else {
         p.error("unexpected token");
-        ExprId::MAX
+        p.ast.exprs.alloc(Expr::Error, p.prev_span)
     }
 }
 
@@ -702,14 +700,12 @@ fn unary(p: &mut Parser) -> ExprId {
     match op {
         Bang => p.ast.exprs.alloc(Expr::Not(expr), start.to(p.prev_span)),
         Minus => {
-            if expr != ExprId::MAX {
-                match p.ast.exprs[expr] {
-                    Expr::Int(n) => return p.ast.exprs.alloc(Expr::Int(-n), start.to(p.prev_span)),
-                    Expr::Number(n) => {
-                        return p.ast.exprs.alloc(Expr::Number(-n), start.to(p.prev_span));
-                    }
-                    _ => {}
+            match p.ast.exprs[expr] {
+                Expr::Int(n) => return p.ast.exprs.alloc(Expr::Int(-n), start.to(p.prev_span)),
+                Expr::Number(n) => {
+                    return p.ast.exprs.alloc(Expr::Number(-n), start.to(p.prev_span));
                 }
+                _ => {}
             }
 
             p.ast.exprs.alloc(Expr::Negate(expr), start.to(p.prev_span))
@@ -723,7 +719,7 @@ fn integer(p: &mut Parser) -> ExprId {
     let Ok(n) = text.parse() else {
         p.error("literal out of range");
         p.advance();
-        return ExprId::MAX;
+        return p.ast.exprs.alloc(Expr::Error, p.prev_span);
     };
     p.advance();
     p.ast.exprs.alloc(Expr::Int(n), p.prev_span)
@@ -845,7 +841,7 @@ fn if_expr(p: &mut Parser) -> ExprId {
             If => if_expr(p),
             _ => {
                 p.error("unexpected token");
-                ExprId::MAX
+                p.ast.exprs.alloc(Expr::Error, p.prev_span)
             }
         })
     } else {
@@ -925,9 +921,7 @@ fn block_expr(p: &mut Parser) -> ExprId {
             loop {
                 let stmt = declaration(p);
                 if p.token == CloseBrace || p.token == Eof {
-                    if stmt != StmtId::MAX
-                        && let Stmt::Expr { expr, semi: false } = p.ast.stmts[stmt]
-                    {
+                    if let Stmt::Expr { expr, semi: false } = p.ast.stmts[stmt] {
                         trailing_expr = Some(expr);
                     } else {
                         stmts.push(stmt);
@@ -956,7 +950,7 @@ fn parse_precedence(p: &mut Parser, precedence: u8) -> ExprId {
         let Some(mut expr) = parse_prefix(p) else {
             p.error("unexpected token");
             p.advance();
-            return ExprId::MAX;
+            return p.ast.exprs.alloc(Expr::Error, p.prev_span);
         };
 
         while precedence <= p.token.precedence() as u8 {
@@ -1029,10 +1023,7 @@ impl Token {
 }
 
 fn expr_requires_semi(p: &Parser, stmt: StmtId) -> bool {
-    if stmt != StmtId::MAX
-        && let Stmt::Expr { expr, semi: false } = p.ast.stmts[stmt]
-        && expr != ExprId::MAX
-    {
+    if let Stmt::Expr { expr, semi: false } = p.ast.stmts[stmt] {
         !matches!(
             p.ast.exprs[expr],
             Expr::If { .. } | Expr::While { .. } | Expr::Block { .. } | Expr::For { .. }

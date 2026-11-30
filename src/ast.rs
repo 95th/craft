@@ -106,6 +106,7 @@ pub enum Expr {
         array: ExprId,
         index: ExprId,
     },
+    Error,
 }
 
 #[derive(Debug)]
@@ -172,6 +173,7 @@ pub enum Type {
     Unit,
     Tuple(Box<[TypeId]>),
     Array(TypeId),
+    Error,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

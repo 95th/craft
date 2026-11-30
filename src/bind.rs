@@ -500,6 +500,7 @@ fn bind_expr(b: &mut Binder, node: ExprId) {
             bind_expr(b, array);
             bind_expr(b, index);
         }
+        Expr::Error => unreachable!(),
     }
 }
 
@@ -530,5 +531,6 @@ fn bind_typ(b: &mut Binder, node: TypeId) {
             }
         }
         Type::Array(t) => bind_typ(b, t),
+        Type::Error => unreachable!(),
     }
 }

@@ -603,6 +603,7 @@ impl<'a> Lowering<'a> {
             ast::Expr::Unit => {
                 self.store_constant(dest, Constant::Unit);
             }
+            ast::Expr::Error => unreachable!(),
         }
     }
 

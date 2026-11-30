@@ -745,6 +745,7 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
                 }
             }
         }
+        Expr::Error => unreachable!(),
     }
 }
 
@@ -776,6 +777,7 @@ fn check_typ(c: &mut TypeChecker, node: TypeId) -> TypId {
             let typ = check_typ(c, element);
             c.types.new_key(Typ::Array(typ))
         }
+        Type::Error => unreachable!(),
     }
 }
 
