@@ -1970,4 +1970,127 @@ mod tests {
         "#;
         run_ok(source);
     }
+
+    #[test]
+    fn test_generic_struct_field_read() {
+        let source = r#"
+            struct Foo<T> { t: T }
+            fn get<T>(f: Foo<T>) -> T { f.t }
+            assert(get(Foo { t: 7 }) == 7);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_generic_struct_field_write() {
+        let source = r#"
+            struct Foo<T> { t: T }
+            fn set<T>(f: Foo<T>, v: T) { f.t = v; }
+            let foo = Foo { t: 1 };
+            set(foo, 5);
+            assert(foo.t == 5);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_fail_generic_param_mismatch() {
+        let source = r#"
+            fn bad<T>(x: T) -> T { x == x }
+        "#;
+        run_err(source, Error::TypeCheck);
+    }
+
+    #[test]
+    fn test_fail_outer_type_param_in_nested_fn() {
+        let source = r#"
+        fn outer<T>(x: T) {
+            fn inner(y: T) {}
+        }
+        "#;
+        run_err(source, Error::Bind);
+    }
+
+    #[test]
+    fn test_generic_chain_monomorphization() {
+        let source = r#"
+            fn baz<V>(x: V) { print(x); }
+            fn bar<U>(n: U) { baz(n); }
+            fn foo<T>(n: T) { bar(n); }
+            foo(1);
+            foo("hello");
+            foo(30.0);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_generic_same_instantiation_twice() {
+        let source = r#"
+            fn id<T>(x: T) -> T { x }
+            assert(id(1) == 1);
+            assert(id(2) == 2);
+            assert(id(true));
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_fail_unresolved_empty_array() {
+        let source = r#"
+            let a = [];
+        "#;
+        run_err(source, Error::TypeCheck);
+    }
+
+    #[test]
+    fn test_diverging_branch_in_let() {
+        let source = r#"
+            let total = 0;
+            for (let i = 0; i < 5; i = i + 1) {
+            let x = if i == 0 { continue; } else { 20 };
+            total = total + x;
+            }
+            assert(total == 80);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_return_in_nested_block_as_last_statement() {
+        let source = r#"
+            fn f() -> u64 { { return 10; }; }
+            assert(f() == 10);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_fail_missing_return() {
+        let source = r#"
+            fn f(c: bool) -> u64 { if c { return 1; } }
+        "#;
+        run_err(source, Error::TypeCheck);
+    }
+
+    #[test]
+    fn test_gc_churn_with_survivors() {
+        let source = r#"
+            struct Inner { text: string }
+            struct Outer { id: u64, inner: Inner }
+            struct Pair { a: u64, b: string }
+
+            fn make(i: u64) -> Pair { Pair { a: i, b: "tmp" } }
+
+            let keep = Outer { id: 7, inner: Inner { text: "deep survivor" } };
+            let total = 0;
+            for (let i = 0; i < 10000; i = i + 1) {
+                let p = make(i);
+                total = total + p.a;
+            }
+            assert(total == 49995000);
+            assert(keep.id == 7);
+        "#;
+        run_ok(source);
+    }
 }
