@@ -300,6 +300,9 @@ impl TypId {
                 }
             }
             (Typ::Fn(lhs), Typ::Fn(rhs)) => {
+                for (lhs, rhs) in lhs.type_params.iter().zip(rhs.type_params.iter()) {
+                    lhs.unify(*rhs, table);
+                }
                 for (lhs, rhs) in lhs.params.iter().zip(rhs.params.iter()) {
                     lhs.unify(*rhs, table);
                 }

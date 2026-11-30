@@ -17,6 +17,7 @@ pub enum Token {
     Star,
     Slash,
     Colon,
+    ColonColon,
     Semicolon,
     Comma,
     Dot,
@@ -101,7 +102,7 @@ impl<'a> Scanner<'a> {
                     Slash
                 }
             }
-            ':' => Colon,
+            ':' => self.try_eat(':', ColonColon, Colon),
             ';' => Semicolon,
             ',' => Comma,
             '.' => Dot,

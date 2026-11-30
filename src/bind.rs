@@ -377,9 +377,14 @@ fn bind_statement(b: &mut Binder, stmt: StmtId) {
 
 fn bind_expr(b: &mut Binder, node: ExprId) {
     match b.ast.exprs[node] {
-        Expr::Variable(name) => {
+        Expr::Variable { name, ref typ_args } => {
             if let Some(symbol) = b.lookup_value(name) {
                 b.ast.exprs.bind_value(node, symbol);
+                if let Some(typ_args) = typ_args {
+                    for t in typ_args {
+                        bind_typ(b, *t);
+                    }
+                }
             } else {
                 b.diagnostics
                     .push("not found in this scope.", b.ast.exprs.span(node));
@@ -450,6 +455,12 @@ fn bind_expr(b: &mut Binder, node: ExprId) {
                 b.ast.exprs.bind_value(node, symbol);
             }
 
+            if let Some(typ_args) = s.typ_args.as_deref() {
+                for t in typ_args {
+                    bind_typ(b, *t);
+                }
+            }
+
             for expr in s.fields.values() {
                 bind_expr(b, *expr);
             }
@@ -494,12 +505,14 @@ fn bind_expr(b: &mut Binder, node: ExprId) {
 
 fn bind_typ(b: &mut Binder, node: TypeId) {
     match b.ast.types[node] {
-        Type::Named { name, ref args } => {
+        Type::Named { name, ref typ_args } => {
             if let Some(symbol) = b.lookup_typ(name, b.ast.types.span(node)) {
                 b.ast.types.bind_typ(node, symbol);
             }
-            for arg in args {
-                bind_typ(b, *arg);
+            if let Some(typ_args) = typ_args {
+                for t in typ_args {
+                    bind_typ(b, *t);
+                }
             }
         }
         Type::FnType { ref params, ret } => {

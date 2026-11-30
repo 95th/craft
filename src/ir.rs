@@ -143,7 +143,7 @@ impl<'a> Lowering<'a> {
     fn lower_expr(&mut self, expr: ast::ExprId) -> Operand {
         let typ = self.tcx.expr_types[&expr];
         match self.ast.exprs[expr] {
-            ast::Expr::Variable(..) => {
+            ast::Expr::Variable { .. } => {
                 let symbol_id = self.ast.exprs.value_binding(expr);
                 let symbol = &self.tcx.bcx.symbols[symbol_id];
                 match symbol.kind {
@@ -409,7 +409,7 @@ impl<'a> Lowering<'a> {
                     self.store_constant(dest, Constant::Unit);
                 }
             }
-            ast::Expr::Variable(..) => {
+            ast::Expr::Variable { .. } => {
                 let symbol_id = self.ast.exprs.value_binding(expr);
                 let symbol = &self.tcx.bcx.symbols[symbol_id];
                 match symbol.kind {
@@ -471,7 +471,7 @@ impl<'a> Lowering<'a> {
             }
             ast::Expr::Assign { lhs, rhs } => {
                 match self.ast.exprs[lhs] {
-                    ast::Expr::Variable(_) => {
+                    ast::Expr::Variable { .. } => {
                         let symbol = self.ast.exprs.value_binding(lhs);
                         let place = self.symbol_registers[&symbol];
                         self.lower_expr_into(place, rhs);
@@ -758,7 +758,9 @@ impl FnRegistry {
         if cfg!(feature = "trace") {
             let declared = declared_typ.debug(&mut tcx.types);
             let actual = actual_typ.debug(&mut tcx.types);
-            println!("Computing the substitution map from {declared} to {actual}");
+            println!("Computing the substitution map");
+            println!("Declared: {declared}");
+            println!("Actual: {actual}");
         }
         let mut subst = FxHashMap::default();
         let type_params = if let Some(type_params) = declared_typ.type_params(&mut tcx.types) {

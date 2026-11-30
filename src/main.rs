@@ -1821,6 +1821,49 @@ mod tests {
     }
 
     #[test]
+    fn test_generic_struct_explicit_type_args() {
+        let source = r#"
+            struct Foo<T, U> {
+                a: T,
+                b: u64
+            }
+
+            let foo = Foo::<u64, ()> { a: 10, b: 10 };
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_generic_fn_explicit_type_args() {
+        let source = r#"
+            fn foo<T, U, V>(t: T) -> T { t }
+
+            let x = foo::<i64, (), ()>(1);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_generic_fn_explicit_type_args_fail_unify() {
+        let source = r#"
+            fn foo<T, U, V>(t: T) -> T { t }
+
+            let x = foo::<f64, (), ()>(1);
+        "#;
+        run_err(source, Error::TypeCheck);
+    }
+
+    #[test]
+    fn test_generic_fn_fail_without_explicit_type_args() {
+        let source = r#"
+            fn foo<T, U, V>(t: T) -> T { t }
+
+            let x = foo(1);
+        "#;
+        run_err(source, Error::TypeCheck);
+    }
+
+    #[test]
     fn test_generic_struct_as_type_annotation() {
         let source = r#"
             struct Foo<T, U> {

@@ -500,9 +500,13 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
                 }
             }
         }
-        Expr::Variable(..) => {
+        Expr::Variable { ref typ_args, .. } => {
             let symbol = c.ast.exprs.value_binding(node);
-            c.symbol_types[&symbol].instantiate(&mut c.types)
+            let typ = c.symbol_types[&symbol].instantiate(&mut c.types);
+            if let Some(typ_args) = typ_args {
+                unify_typ_args(c, typ, typ_args, c.ast.exprs.span(node));
+            }
+            typ
         }
         Expr::If {
             cond,
@@ -601,6 +605,11 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
             let Typ::NamedStruct(t) = c.types.probe_value(typ) else {
                 unreachable!()
             };
+
+            if let Some(typ_args) = s.typ_args.as_deref() {
+                unify_typ_args(c, typ, typ_args, c.ast.exprs.span(node));
+            }
+
             for (name, &value) in s.fields.iter() {
                 let typ = check_expr(c, value);
                 if let Some(&declared_typ) = t.properties.get(name) {
@@ -704,32 +713,11 @@ fn check_typ(c: &mut TypeChecker, node: TypeId) -> TypId {
             }))
         }
         Type::Unit => c.std.unit,
-        Type::Named { ref args, .. } => {
+        Type::Named { ref typ_args, .. } => {
             let symbol = c.ast.types.type_binding(node);
             let typ = c.symbol_types[&symbol].instantiate(&mut c.types);
-            if !args.is_empty() {
-                match typ.type_params(&mut c.types) {
-                    Some(typ_params) => {
-                        if typ_params.len() != args.len() {
-                            c.error(
-                                format!(
-                                    "expected {} type params, found {}",
-                                    typ_params.len(),
-                                    args.len()
-                                ),
-                                c.ast.types.span(node),
-                            );
-                        } else {
-                            for (par, arg) in typ_params.iter().zip(args) {
-                                let arg = check_typ(c, *arg);
-                                c.unify(*par, arg, c.ast.types.span(node));
-                            }
-                        }
-                    }
-                    None => {
-                        c.error("unexpected type params", c.ast.types.span(node));
-                    }
-                }
+            if let Some(typ_args) = typ_args {
+                unify_typ_args(c, typ, typ_args, c.ast.types.span(node));
             }
             typ
         }
@@ -741,6 +729,43 @@ fn check_typ(c: &mut TypeChecker, node: TypeId) -> TypId {
             let typ = check_typ(c, element);
             c.types.new_key(Typ::Array(typ))
         }
+    }
+}
+
+fn unify_typ_args(c: &mut TypeChecker, typ: TypId, typ_args: &[TypeId], span: Span) {
+    let Some(typ_params) = typ.type_params(&mut c.types) else {
+        c.error("unexpected type params", span);
+        return;
+    };
+
+    if typ_params.len() != typ_args.len() {
+        c.error(
+            format!(
+                "expected {} type params, found {}",
+                typ_params.len(),
+                typ_args.len()
+            ),
+            span,
+        );
+        return;
+    }
+
+    let typ_args: Vec<_> = typ_args.iter().map(|t| check_typ(c, *t)).collect();
+
+    for (par, arg) in typ_params.iter().zip(typ_args.iter()) {
+        if !c.can_unify(*par, *arg) {
+            let expected = par.display(c);
+            let actual = arg.display(c);
+            c.error(
+                format!("expect `{expected}` in type arguments, found `{actual}`"),
+                span,
+            );
+            return;
+        }
+    }
+
+    for (par, arg) in typ_params.iter().zip(typ_args) {
+        c.unify(*par, arg, span);
     }
 }
 

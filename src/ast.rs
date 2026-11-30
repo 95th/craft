@@ -39,7 +39,10 @@ pub enum Expr {
         op: BinaryOp,
         rhs: ExprId,
     },
-    Variable(StrId),
+    Variable {
+        name: StrId,
+        typ_args: Option<Box<[TypeId]>>,
+    },
     Assign {
         lhs: ExprId,
         rhs: ExprId,
@@ -130,6 +133,7 @@ pub struct TupleStructDecl {
 #[derive(Debug)]
 pub struct StructExpr {
     pub name: StrId,
+    pub typ_args: Option<Box<[TypeId]>>,
     pub fields: FxIndexMap<StrId, ExprId>,
 }
 
@@ -146,7 +150,7 @@ pub struct FnDecl {
 pub enum Type {
     Named {
         name: StrId,
-        args: Box<[TypeId]>,
+        typ_args: Option<Box<[TypeId]>>,
     },
     FnType {
         params: Box<[TypeId]>,

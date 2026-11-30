@@ -225,7 +225,7 @@ fn type_params(p: &mut Parser) -> Box<[StmtId]> {
         }
         p.consume(Greater, "Expect '>'");
     }
-    type_params.into_boxed_slice()
+    type_params.into()
 }
 
 fn fn_declaration(p: &mut Parser) -> StmtId {
@@ -265,7 +265,7 @@ fn fn_declaration(p: &mut Parser) -> StmtId {
         Stmt::Fn(Box::new(FnDecl {
             name,
             type_params,
-            params: params.into_boxed_slice(),
+            params: params.into(),
             return_typ: return_typ,
             body,
         })),
@@ -297,7 +297,7 @@ fn struct_declaration(p: &mut Parser) -> StmtId {
             Stmt::TupleStruct(Box::new(TupleStructDecl {
                 name,
                 type_params,
-                fields: fields.into_boxed_slice(),
+                fields: fields.into(),
             })),
             start.to(p.prev_span),
         );
@@ -357,24 +357,29 @@ fn named_typ(p: &mut Parser) -> TypeId {
     let name = p.token_text();
     p.advance();
     let start = p.prev_span;
-    let args = type_args(p);
-    p.ast
-        .types
-        .alloc(Type::Named { name, args }, start.to(p.prev_span))
+    let type_args = type_args(p);
+    p.ast.types.alloc(
+        Type::Named {
+            name,
+            typ_args: type_args,
+        },
+        start.to(p.prev_span),
+    )
 }
 
-fn type_args(p: &mut Parser) -> Box<[TypeId]> {
-    let mut args = Vec::new();
-    if p.eat(Less) {
-        loop {
-            args.push(typ(p));
-            if !p.eat(Comma) {
-                break;
-            }
-        }
-        p.consume(Greater, "Expect '>'");
+fn type_args(p: &mut Parser) -> Option<Box<[TypeId]>> {
+    if !p.eat(Less) {
+        return None;
     }
-    args.into_boxed_slice()
+    let mut args = Vec::new();
+    loop {
+        args.push(typ(p));
+        if !p.eat(Comma) {
+            break;
+        }
+    }
+    p.consume(Greater, "Expect '>'");
+    Some(args.into())
 }
 
 fn fn_typ(p: &mut Parser) -> TypeId {
@@ -398,7 +403,7 @@ fn fn_typ(p: &mut Parser) -> TypeId {
     };
     p.ast.types.alloc(
         Type::FnType {
-            params: params.into_boxed_slice(),
+            params: params.into(),
             ret,
         },
         start.to(p.prev_span),
@@ -429,7 +434,7 @@ fn tuple_typ(p: &mut Parser) -> TypeId {
     p.consume(CloseParen, "expect ')'");
     p.ast
         .types
-        .alloc(Type::Tuple(types.into_boxed_slice()), start.to(p.prev_span))
+        .alloc(Type::Tuple(types.into()), start.to(p.prev_span))
 }
 
 fn array_typ(p: &mut Parser) -> TypeId {
@@ -467,7 +472,7 @@ fn tuple(p: &mut Parser) -> ExprId {
             return p
                 .ast
                 .exprs
-                .alloc(Expr::Tuple(exprs.into_boxed_slice()), start.to(p.prev_span));
+                .alloc(Expr::Tuple(exprs.into()), start.to(p.prev_span));
         }
 
         p.consume(CloseParen, "expect ')'");
@@ -508,7 +513,7 @@ fn array(p: &mut Parser) -> ExprId {
     p.consume(CloseBracket, "expect ']'");
     p.ast
         .exprs
-        .alloc(Expr::Array(exprs.into_boxed_slice()), start.to(p.prev_span))
+        .alloc(Expr::Array(exprs.into()), start.to(p.prev_span))
 }
 
 fn binary(p: &mut Parser, lhs: ExprId) -> ExprId {
@@ -543,7 +548,7 @@ fn assignment(p: &mut Parser, lhs: ExprId) -> ExprId {
     let rhs = expression(p);
     let lhs_span = p.ast.exprs.span(lhs);
     match p.ast.exprs[lhs] {
-        Expr::Variable(..)
+        Expr::Variable { .. }
         | Expr::StructField { .. }
         | Expr::TupleField { .. }
         | Expr::ArrayIndex { .. } => p
@@ -572,7 +577,7 @@ fn call(p: &mut Parser, lhs: ExprId) -> ExprId {
     p.ast.exprs.alloc(
         Expr::Call {
             callee: lhs,
-            args: args.into_boxed_slice(),
+            args: args.into(),
         },
         p.ast.exprs.span(lhs).to(p.prev_span),
     )
@@ -728,6 +733,17 @@ fn return_expr(p: &mut Parser) -> ExprId {
 fn variable(p: &mut Parser) -> ExprId {
     let name = p.token_text();
     p.advance();
+    let start = p.prev_span;
+
+    let type_args = if p.eat(ColonColon) {
+        let type_args = type_args(p);
+        if type_args.is_none() {
+            p.error("expect '<'");
+        }
+        type_args
+    } else {
+        None
+    };
 
     if !p.restrictions.contains(Restrictions::DisallowStruct)
         && p.token == OpenBrace
@@ -736,7 +752,6 @@ fn variable(p: &mut Parser) -> ExprId {
             p.eat(CloseBrace) || p.eat(Identifier) && p.eat(Colon)
         })
     {
-        let start = p.prev_span;
         p.advance(); // eat the '{'
         let mut fields = FxIndexMap::default();
         if p.token != CloseBrace {
@@ -756,12 +771,22 @@ fn variable(p: &mut Parser) -> ExprId {
         }
         p.consume(CloseBrace, "expect '}'");
         return p.ast.exprs.alloc(
-            Expr::Struct(Box::new(StructExpr { name, fields })),
+            Expr::Struct(Box::new(StructExpr {
+                name,
+                typ_args: type_args,
+                fields,
+            })),
             start.to(p.prev_span),
         );
     }
 
-    p.ast.exprs.alloc(Expr::Variable(name), p.prev_span)
+    p.ast.exprs.alloc(
+        Expr::Variable {
+            name,
+            typ_args: type_args,
+        },
+        start.to(p.prev_span),
+    )
 }
 
 fn if_expr(p: &mut Parser) -> ExprId {
@@ -877,7 +902,7 @@ fn block_expr(p: &mut Parser) -> ExprId {
         p.consume(CloseBrace, "expect '}'");
         p.ast.exprs.alloc(
             Expr::Block {
-                stmts: stmts.into_boxed_slice(),
+                stmts: stmts.into(),
                 expr: trailing_expr,
             },
             start.to(p.prev_span),
