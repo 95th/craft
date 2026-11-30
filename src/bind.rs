@@ -391,11 +391,10 @@ fn bind_expr(b: &mut Binder, node: ExprId) {
                 b.has_error = true;
             }
         }
-        Expr::Assign { lhs, rhs } => {
-            bind_expr(b, lhs);
-            bind_expr(b, rhs);
-        }
-        Expr::Binary { lhs, rhs, .. } => {
+        Expr::Assign { lhs, rhs }
+        | Expr::And { lhs, rhs }
+        | Expr::Or { lhs, rhs }
+        | Expr::Binary { lhs, rhs, .. } => {
             bind_expr(b, lhs);
             bind_expr(b, rhs);
         }

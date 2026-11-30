@@ -203,11 +203,7 @@ impl<'a> Lowering<'a> {
             ast::Expr::String(s) => {
                 self.store_value(dest, RValue::String(s));
             }
-            ast::Expr::Binary {
-                lhs,
-                op: ast::BinaryOp::Or,
-                rhs,
-            } => {
+            ast::Expr::Or { lhs, rhs } => {
                 self.lower_expr_into(dest, lhs);
 
                 let merge_block = self.create_block();
@@ -226,11 +222,7 @@ impl<'a> Lowering<'a> {
 
                 self.current_block = merge_block;
             }
-            ast::Expr::Binary {
-                lhs,
-                op: ast::BinaryOp::And,
-                rhs,
-            } => {
+            ast::Expr::And { lhs, rhs } => {
                 self.lower_expr_into(dest, lhs);
                 let merge_block = self.create_block();
                 let true_block = self.create_block();
@@ -985,7 +977,6 @@ impl BinaryOp {
                 ast::BinaryOp::NotEqual => Self::NotEqual,
                 ast::BinaryOp::BitOr => Self::I64Or,
                 ast::BinaryOp::BitAnd => Self::I64And,
-                _ => unreachable!(),
             },
             Typ::U64 => match op {
                 ast::BinaryOp::Add => Self::U64Add,
@@ -1000,7 +991,6 @@ impl BinaryOp {
                 ast::BinaryOp::NotEqual => Self::NotEqual,
                 ast::BinaryOp::BitOr => Self::U64Or,
                 ast::BinaryOp::BitAnd => Self::U64And,
-                _ => unreachable!(),
             },
             _ => match op {
                 ast::BinaryOp::Equal => Self::Equal,

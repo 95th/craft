@@ -418,32 +418,27 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
             c.unify(lhs_typ, rhs_typ, c.ast.exprs.span(rhs));
             c.std.unit
         }
-        Expr::Binary { lhs, op, rhs } => match op {
-            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
-                let lhs_typ = check_expr(c, lhs);
-                let rhs_typ = check_expr(c, rhs);
-                let typ = c.types.new_key(Typ::Unknown);
-                c.unify(typ, lhs_typ, c.ast.exprs.span(lhs));
-                c.unify(typ, rhs_typ, c.ast.exprs.span(rhs));
-                match c.types.probe_value(typ) {
-                    Typ::I64 | Typ::U64 | Typ::F64 | Typ::UnknownInt | Typ::Unknown => typ,
-                    _ => {
-                        let message = format!(
-                            "expect `i64`, `u64` or `f64`, found `{}`",
-                            lhs_typ.display(c)
-                        );
-                        c.error(message, c.ast.exprs.span(lhs));
-                        c.types.new_key(Typ::Unknown)
+        Expr::Binary { lhs, op, rhs } => {
+            let lhs_typ = check_expr(c, lhs);
+            let rhs_typ = check_expr(c, rhs);
+            let typ = c.types.new_key(Typ::Unknown);
+            c.unify(typ, lhs_typ, c.ast.exprs.span(lhs));
+            c.unify(typ, rhs_typ, c.ast.exprs.span(rhs));
+            match op {
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
+                    match c.types.probe_value(typ) {
+                        Typ::I64 | Typ::U64 | Typ::F64 | Typ::UnknownInt | Typ::Unknown => typ,
+                        _ => {
+                            let message = format!(
+                                "expect `i64`, `u64` or `f64`, found `{}`",
+                                lhs_typ.display(c)
+                            );
+                            c.error(message, c.ast.exprs.span(lhs));
+                            c.types.new_key(Typ::Unknown)
+                        }
                     }
                 }
-            }
-            BinaryOp::BitOr | BinaryOp::BitAnd => {
-                let lhs_typ = check_expr(c, lhs);
-                let rhs_typ = check_expr(c, rhs);
-                let typ = c.types.new_key(Typ::Unknown);
-                c.unify(typ, lhs_typ, c.ast.exprs.span(lhs));
-                c.unify(typ, rhs_typ, c.ast.exprs.span(rhs));
-                match c.types.probe_value(typ) {
+                BinaryOp::BitOr | BinaryOp::BitAnd => match c.types.probe_value(typ) {
                     Typ::I64 | Typ::U64 | Typ::UnknownInt | Typ::Unknown => typ,
                     _ => {
                         let message =
@@ -451,44 +446,35 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
                         c.error(message, c.ast.exprs.span(lhs));
                         c.types.new_key(Typ::Unknown)
                     }
-                }
-            }
-            BinaryOp::Greater | BinaryOp::GreaterEqual | BinaryOp::Less | BinaryOp::LessEqual => {
-                let lhs_typ = check_expr(c, lhs);
-                let rhs_typ = check_expr(c, rhs);
-                let typ = c.types.new_key(Typ::Unknown);
-                c.unify(typ, lhs_typ, c.ast.exprs.span(lhs));
-                c.unify(typ, rhs_typ, c.ast.exprs.span(rhs));
-                match c.types.probe_value(typ) {
-                    Typ::I64 | Typ::U64 | Typ::F64 | Typ::UnknownInt | Typ::Unknown => {}
-                    _ => {
-                        let message = format!(
-                            "expect `i64`, `u64` or `f64`, found `{}`",
-                            lhs_typ.display(c)
-                        );
-                        c.error(message, c.ast.exprs.span(lhs));
+                },
+                BinaryOp::Greater
+                | BinaryOp::GreaterEqual
+                | BinaryOp::Less
+                | BinaryOp::LessEqual => {
+                    match c.types.probe_value(typ) {
+                        Typ::I64 | Typ::U64 | Typ::F64 | Typ::UnknownInt | Typ::Unknown => {}
+                        _ => {
+                            let message = format!(
+                                "expect `i64`, `u64` or `f64`, found `{}`",
+                                lhs_typ.display(c)
+                            );
+                            c.error(message, c.ast.exprs.span(lhs));
+                        }
                     }
+                    c.std.boolean
                 }
-                c.std.boolean
+                BinaryOp::Equal | BinaryOp::NotEqual => c.std.boolean,
             }
-            BinaryOp::Equal | BinaryOp::NotEqual => {
-                let lhs_typ = check_expr(c, lhs);
-                let rhs_typ = check_expr(c, rhs);
-                let typ = c.types.new_key(Typ::Unknown);
-                c.unify(typ, lhs_typ, c.ast.exprs.span(lhs));
-                c.unify(typ, rhs_typ, c.ast.exprs.span(rhs));
-                c.std.boolean
-            }
-            BinaryOp::Or | BinaryOp::And => {
-                let lhs_typ = check_expr(c, lhs);
-                c.unify(c.std.boolean, lhs_typ, c.ast.exprs.span(lhs));
-                let prev_diverges = std::mem::take(&mut c.diverges);
-                let rhs_typ = check_expr(c, rhs);
-                c.unify(c.std.boolean, rhs_typ, c.ast.exprs.span(rhs));
-                c.diverges = prev_diverges;
-                c.std.boolean
-            }
-        },
+        }
+        Expr::And { lhs, rhs } | Expr::Or { lhs, rhs } => {
+            let lhs_typ = check_expr(c, lhs);
+            c.unify(c.std.boolean, lhs_typ, c.ast.exprs.span(lhs));
+            let prev_diverges = std::mem::take(&mut c.diverges);
+            let rhs_typ = check_expr(c, rhs);
+            c.unify(c.std.boolean, rhs_typ, c.ast.exprs.span(rhs));
+            c.diverges = prev_diverges;
+            c.std.boolean
+        }
         Expr::Not(expr) => {
             let typ = check_expr(c, expr);
             c.unify(c.std.boolean, typ, c.ast.exprs.span(expr));

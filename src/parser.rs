@@ -516,6 +516,25 @@ fn array(p: &mut Parser) -> ExprId {
         .alloc(Expr::Array(exprs.into()), start.to(p.prev_span))
 }
 
+fn logic_and(p: &mut Parser, lhs: ExprId) -> ExprId {
+    let precedence = p.token.precedence() as u8;
+    p.advance();
+    let rhs = parse_precedence(p, precedence + 1);
+    p.ast.exprs.alloc(
+        Expr::And { lhs, rhs },
+        p.ast.exprs.span(lhs).to(p.prev_span),
+    )
+}
+
+fn logic_or(p: &mut Parser, lhs: ExprId) -> ExprId {
+    let precedence = p.token.precedence() as u8;
+    p.advance();
+    let rhs = parse_precedence(p, precedence + 1);
+    p.ast
+        .exprs
+        .alloc(Expr::Or { lhs, rhs }, p.ast.exprs.span(lhs).to(p.prev_span))
+}
+
 fn binary(p: &mut Parser, lhs: ExprId) -> ExprId {
     let op = match p.token {
         Plus => BinaryOp::Add,
@@ -528,8 +547,6 @@ fn binary(p: &mut Parser, lhs: ExprId) -> ExprId {
         LessEqual => BinaryOp::LessEqual,
         EqualEqual => BinaryOp::Equal,
         BangEqual => BinaryOp::NotEqual,
-        BarBar => BinaryOp::Or,
-        AmpersandAmpersand => BinaryOp::And,
         Bar => BinaryOp::BitOr,
         Ampersand => BinaryOp::BitAnd,
         _ => unreachable!(),
@@ -953,7 +970,9 @@ fn parse_prefix(p: &mut Parser) -> Option<ExprId> {
 fn parse_infix(p: &mut Parser, lhs: ExprId) -> ExprId {
     match p.token {
         Plus | Minus | Star | Slash | Greater | GreaterEqual | Less | LessEqual | EqualEqual
-        | BangEqual | Bar | BarBar | Ampersand | AmpersandAmpersand => binary(p, lhs),
+        | BangEqual | Bar | Ampersand => binary(p, lhs),
+        BarBar => logic_or(p, lhs),
+        AmpersandAmpersand => logic_and(p, lhs),
         Equal => assignment(p, lhs),
         OpenParen => call(p, lhs),
         OpenBracket => index(p, lhs),

@@ -47,6 +47,14 @@ pub enum Expr {
         lhs: ExprId,
         rhs: ExprId,
     },
+    And {
+        lhs: ExprId,
+        rhs: ExprId,
+    },
+    Or {
+        lhs: ExprId,
+        rhs: ExprId,
+    },
     If {
         cond: ExprId,
         then_clause: ExprId,
@@ -173,8 +181,6 @@ pub enum BinaryOp {
     LessEqual,
     Equal,
     NotEqual,
-    Or,
-    And,
     BitOr,
     BitAnd,
 }
@@ -192,8 +198,6 @@ impl fmt::Display for BinaryOp {
             Self::LessEqual => write!(f, "<="),
             Self::Equal => write!(f, "=="),
             Self::NotEqual => write!(f, "!="),
-            Self::Or => write!(f, "||"),
-            Self::And => write!(f, "&&"),
             Self::BitOr => write!(f, "|"),
             Self::BitAnd => write!(f, "&"),
         }
