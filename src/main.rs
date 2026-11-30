@@ -1879,9 +1879,18 @@ mod tests {
         let source = r#"
             struct Foo<T> { t: T }
 
+            fn get<T>(f: Foo<T>) -> T {
+                f.t
+            }
+
             fn set<T>(f: Foo<T>, t: T) {
                 f.t = t;
             }
+
+            let f = Foo { t: 20 };
+            assert(get(f) == 20);
+            set(f, 40);
+            assert(get(f) == 40);
         "#;
         run_ok(source);
     }
