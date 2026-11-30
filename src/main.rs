@@ -434,7 +434,7 @@ mod tests {
     #[test]
     fn test_for() {
         let source = r#"
-            for (let i = 0; i < 10; i = i + 1) {
+            for (let i = 0; i < 10; i += 1) {
                 print(i);
             }
         "#;
@@ -445,7 +445,7 @@ mod tests {
     fn test_for_without_init() {
         let source = r#"
             let i = 0;
-            for (; i < 10; i = i + 1) {
+            for (; i < 10; i += 1) {
                 print(i);
             }
         "#;
@@ -458,7 +458,7 @@ mod tests {
             let i = 0;
             for (; i < 10;) {
                 print(i);
-                i = i + 1;
+                i += 1;
             }
         "#;
         run_ok(source);
@@ -470,7 +470,7 @@ mod tests {
             let i = 0;
             while i < 10 {
                 print(i);
-                i = i + 1;
+                i += 1;
             }
         "#;
         run_ok(source);
@@ -482,7 +482,7 @@ mod tests {
             let i = 0;
             for (;;) {
                 print(i);
-                i = i + 1;
+                i += 1;
                 if i >= 10 {
                     break;
                 }
@@ -494,7 +494,7 @@ mod tests {
     #[test]
     fn test_for_break_and_continue() {
         let source = r#"
-            for (let i = 0; i < 10; i = i + 1) {
+            for (let i = 0; i < 10; i += 1) {
                 if i == 1 {
                     break;
                 }
@@ -510,7 +510,7 @@ mod tests {
     #[test]
     fn test_for_init_var_outside() {
         let source = r#"
-            for (let i = 0; i < 10; i = i + 1) {
+            for (let i = 0; i < 10; i += 1) {
             }
             i;
         "#;
@@ -520,7 +520,7 @@ mod tests {
     #[test]
     fn test_for_missing_first_semicolon() {
         let source = r#"
-            for (i = 0 i < 10; i = i + 1) {
+            for (i = 0 i < 10; i += 1) {
             }
         "#;
         run_err(source, Error::Parse);
@@ -617,7 +617,7 @@ mod tests {
             let i = 0;
             while true {
                 print(i);
-                i = i + 1;
+                i += 1;
                 if i == 10 {
                     break;
                 }
@@ -632,7 +632,7 @@ mod tests {
             let i = 0;
             while true {
                 print(i);
-                i = i + 1;
+                i += 1;
                 if i < 10 {
                     continue;
                 }
@@ -1126,7 +1126,7 @@ mod tests {
     #[test]
     fn test_lower_unreachable_in_loop() {
         let source = r#"
-            for(let i = 0; i < 10; i = i + 1) {
+            for(let i = 0; i < 10; i += 1) {
                 print(i);
                 continue;
                 print(i + 1);
@@ -1177,7 +1177,7 @@ mod tests {
     #[test]
     fn test_lower_for_loop() {
         let source = r#"
-            for (let i = 0; i < 10; i = i + 1) {
+            for (let i = 0; i < 10; i += 1) {
                 print(i);
             }
         "#;
@@ -1187,7 +1187,7 @@ mod tests {
     #[test]
     fn test_lower_for_loop_with_continue() {
         let source = r#"
-            for (let i = 0; i < 10; i = i + 1) {
+            for (let i = 0; i < 10; i += 1) {
                 if i == 5 {
                     continue;
                 }
@@ -1200,7 +1200,7 @@ mod tests {
     #[test]
     fn test_lower_for_loop_with_unconditional_continue() {
         let source = r#"
-            for (let i = 0; i < 10; i = i + 1) {
+            for (let i = 0; i < 10; i += 1) {
                 print(i);
                 continue;
                 print(20);
@@ -1212,7 +1212,7 @@ mod tests {
     #[test]
     fn test_lower_for_loop_with_break() {
         let source = r#"
-            for (let i = 0; i < 10; i = i + 1) {
+            for (let i = 0; i < 10; i += 1) {
                 if i == 5 {
                     break;
                 }
@@ -1226,7 +1226,7 @@ mod tests {
     fn test_lower_for_loop_with_unconditional_break() {
         let source = r#"
             let x = 0;
-            for (let i = 0; i < 10; i = i + 1) {
+            for (let i = 0; i < 10; i += 1) {
                 print(i);
                 break;
                 print(20);
@@ -1243,7 +1243,7 @@ mod tests {
             let i = 0;
             while i < 10 {
                 print(i);
-                i = i + 1;
+                i += 1;
             }
             assert(i == 10);
         "#;
@@ -1255,7 +1255,7 @@ mod tests {
         let source = r#"
             let i = 0;
             while i < 10 {
-                i = i + 1;
+                i += 1;
                 if i == 5 {
                     continue;
                 }
@@ -1271,7 +1271,7 @@ mod tests {
         let source = r#"
             let i = 0;
             while i < 10 {
-                i = i + 1;
+                i += 1;
                 continue;
                 print(i);
             }
@@ -1289,7 +1289,7 @@ mod tests {
                     break;
                 }
                 print(i);
-                i = i + 1;
+                i += 1;
             }
             assert(i == 5);
         "#;
@@ -1301,7 +1301,7 @@ mod tests {
         let source = r#"
             let i = 0;
             while i < 10 {
-                i = i + 1;
+                i += 1;
                 break;
                 print(i);
             }
@@ -1313,7 +1313,7 @@ mod tests {
     fn test_dse_assign() {
         let source = r#"
             let i = 1;
-            i = i + 1;
+            i += 1;
             i = 3;
             print(i);
         "#;
@@ -1549,7 +1549,7 @@ mod tests {
     #[test]
     fn break_continue_diverges() {
         let source = r#"
-            for (let i = 0; i < 10; i = i + 1) {
+            for (let i = 0; i < 10; i += 1) {
                 let x = if i == 0 {
                     break;
                 } else if i == 1 {
@@ -1618,7 +1618,7 @@ mod tests {
             let keep_str = "survivor";
 
             let total = 0;
-            for (let i = 0; i < 10000; i = i + 1) {
+            for (let i = 0; i < 10000; i += 1) {
                 let p = make(i);
                 total = total + p.a;
             }
@@ -1646,7 +1646,7 @@ mod tests {
             let keep_str = "survivor";
 
             let total = 0;
-            for (let i = 0; i < 10000; i = i + 1) {
+            for (let i = 0; i < 10000; i += 1) {
                 let p = make(i);
                 total = total + p.a;
             }
@@ -1662,7 +1662,7 @@ mod tests {
     #[test]
     fn test_huge_arrays() {
         let source = r#"
-            for (let i = 0; i < 100000; i = i + 1) {
+            for (let i = 0; i < 100000; i += 1) {
                 let a = [0; i];
             }
         "#;
@@ -1733,7 +1733,7 @@ mod tests {
                     required = vec.arr.length * 2;
                 }
                 let new_arr = [vec.default; required];
-                for (let i = 0; i < vec.arr.length; i = i + 1) {
+                for (let i = 0; i < vec.arr.length; i += 1) {
                     new_arr[i] = vec.arr[i];
                 }
                 vec.arr = new_arr;
@@ -1754,7 +1754,7 @@ mod tests {
 
             {
                 let a = new_vec(0);
-                for (let i = 0; i < 100; i = i + 1) {
+                for (let i = 0; i < 100; i += 1) {
                     push(a, i);
                 }
 
@@ -2047,7 +2047,7 @@ mod tests {
     fn test_diverging_branch_in_let() {
         let source = r#"
             let total = 0;
-            for (let i = 0; i < 5; i = i + 1) {
+            for (let i = 0; i < 5; i += 1) {
             let x = if i == 0 { continue; } else { 20 };
             total = total + x;
             }
@@ -2084,7 +2084,7 @@ mod tests {
 
             let keep = Outer { id: 7, inner: Inner { text: "deep survivor" } };
             let total = 0;
-            for (let i = 0; i < 10000; i = i + 1) {
+            for (let i = 0; i < 10000; i += 1) {
                 let p = make(i);
                 total = total + p.a;
             }
