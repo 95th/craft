@@ -1803,6 +1803,11 @@ mod tests {
             let bar2 = Bar("hello", foo_f64);
             print(bar2.0);
             print(bar2.1.a);
+
+            let b = Bar;
+            let x = b(5, 6);
+            print(x.0);
+            print(x.1);
         "#;
         run_ok(source);
     }
