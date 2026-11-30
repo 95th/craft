@@ -422,9 +422,11 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
                 let lhs_typ = check_expr(c, lhs);
                 let rhs_typ = check_expr(c, rhs);
-                c.unify(lhs_typ, rhs_typ, c.ast.exprs.span(rhs));
-                match c.types.probe_value(lhs_typ) {
-                    Typ::I64 | Typ::U64 | Typ::F64 | Typ::UnknownInt => lhs_typ,
+                let typ = c.types.new_key(Typ::Unknown);
+                c.unify(typ, lhs_typ, c.ast.exprs.span(lhs));
+                c.unify(typ, rhs_typ, c.ast.exprs.span(rhs));
+                match c.types.probe_value(typ) {
+                    Typ::I64 | Typ::U64 | Typ::F64 | Typ::UnknownInt | Typ::Unknown => typ,
                     _ => {
                         let message = format!(
                             "expect `i64`, `u64` or `f64`, found `{}`",
@@ -438,9 +440,11 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
             BinaryOp::BitOr | BinaryOp::BitAnd => {
                 let lhs_typ = check_expr(c, lhs);
                 let rhs_typ = check_expr(c, rhs);
-                c.unify(lhs_typ, rhs_typ, c.ast.exprs.span(rhs));
-                match c.types.probe_value(lhs_typ) {
-                    Typ::I64 | Typ::U64 | Typ::UnknownInt => lhs_typ,
+                let typ = c.types.new_key(Typ::Unknown);
+                c.unify(typ, lhs_typ, c.ast.exprs.span(lhs));
+                c.unify(typ, rhs_typ, c.ast.exprs.span(rhs));
+                match c.types.probe_value(typ) {
+                    Typ::I64 | Typ::U64 | Typ::UnknownInt | Typ::Unknown => typ,
                     _ => {
                         let message =
                             format!("expect `i64` or `u64`, found `{}`", lhs_typ.display(c));
@@ -452,9 +456,11 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
             BinaryOp::Greater | BinaryOp::GreaterEqual | BinaryOp::Less | BinaryOp::LessEqual => {
                 let lhs_typ = check_expr(c, lhs);
                 let rhs_typ = check_expr(c, rhs);
-                c.unify(lhs_typ, rhs_typ, c.ast.exprs.span(rhs));
-                match c.types.probe_value(lhs_typ) {
-                    Typ::I64 | Typ::U64 | Typ::F64 | Typ::UnknownInt => {}
+                let typ = c.types.new_key(Typ::Unknown);
+                c.unify(typ, lhs_typ, c.ast.exprs.span(lhs));
+                c.unify(typ, rhs_typ, c.ast.exprs.span(rhs));
+                match c.types.probe_value(typ) {
+                    Typ::I64 | Typ::U64 | Typ::F64 | Typ::UnknownInt | Typ::Unknown => {}
                     _ => {
                         let message = format!(
                             "expect `i64`, `u64` or `f64`, found `{}`",
@@ -468,7 +474,9 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
             BinaryOp::Equal | BinaryOp::NotEqual => {
                 let lhs_typ = check_expr(c, lhs);
                 let rhs_typ = check_expr(c, rhs);
-                c.unify(lhs_typ, rhs_typ, c.ast.exprs.span(rhs));
+                let typ = c.types.new_key(Typ::Unknown);
+                c.unify(typ, lhs_typ, c.ast.exprs.span(lhs));
+                c.unify(typ, rhs_typ, c.ast.exprs.span(rhs));
                 c.std.boolean
             }
             BinaryOp::Or | BinaryOp::And => {

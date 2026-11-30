@@ -299,6 +299,7 @@ impl ConstPropagation {
             ir::BinaryOp::U64And => ir::Constant::U64(cast!(lhs, U64) & cast!(rhs, U64)),
             ir::BinaryOp::Equal => ir::Constant::Bool(lhs == rhs),
             ir::BinaryOp::NotEqual => ir::Constant::Bool(lhs != rhs),
+            ir::BinaryOp::Unreachable => return None,
         })
     }
 }

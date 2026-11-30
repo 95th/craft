@@ -2155,7 +2155,107 @@ mod tests {
             fn f(c: bool) -> u64 {
                 if c { return 1; }
             }
+            f(true);
         "#;
         run_err(source, Error::TypeCheck);
+    }
+
+    #[test]
+    fn test_binary_never_in_comparison() {
+        let source = r#"
+            fn f(c: u64) -> bool {
+                (return false) > c
+            }
+            f(1);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_binary_never_in_equality() {
+        let source = r#"
+            fn f(c: bool) -> bool {
+                (return false) == c
+            }
+            f(true);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_binary_never_in_add() {
+        let source = r#"
+            fn f() -> f64 {
+                (return 1.0) + 2.0
+            }
+            f();
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_binary_never_in_add_u64() {
+        let source = r#"
+            fn f() -> u64 {
+                (return 1) + 2
+            }
+            f();
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_binary_never_in_bitwise() {
+        let source = r#"
+            fn f() -> u64 {
+                (return 1) | 2
+            }
+            f();
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_binary_both_never_in_comparison() {
+        let source = r#"
+            fn f(c: u64) -> bool {
+                (return false) > (return false)
+            }
+            f(1);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_binary_both_never_in_equality() {
+        let source = r#"
+            fn f(c: bool) -> bool {
+                (return false) == (return c)
+            }
+            f(false);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_binary_both_never_in_add() {
+        let source = r#"
+            fn f() -> u64 {
+                (return 1) + (return 1)
+            }
+            f();
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_binary_both_never_in_bitwise() {
+        let source = r#"
+            fn f() -> u64 {
+                (return 1) | (return 2)
+            }
+            f();
+        "#;
+        run_ok(source);
     }
 }

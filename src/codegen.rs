@@ -561,6 +561,7 @@ impl<'a> Codegen<'a> {
             ir::BinaryOp::U64And => self.code.op_binary(U64And, dest, lhs, rhs),
             ir::BinaryOp::Equal => self.code.op_binary(Equal, dest, lhs, rhs),
             ir::BinaryOp::NotEqual => self.code.op_binary(NotEqual, dest, lhs, rhs),
+            ir::BinaryOp::Unreachable => unreachable!(),
         }
     }
 

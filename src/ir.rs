@@ -952,6 +952,8 @@ pub enum BinaryOp {
 
     Equal,
     NotEqual,
+
+    Unreachable,
 }
 
 impl BinaryOp {
@@ -1003,7 +1005,7 @@ impl BinaryOp {
             _ => match op {
                 ast::BinaryOp::Equal => Self::Equal,
                 ast::BinaryOp::NotEqual => Self::NotEqual,
-                _ => unreachable!(),
+                _ => Self::Unreachable,
             },
         }
     }
