@@ -143,25 +143,7 @@ impl<'a> Lowering<'a> {
     fn lower_expr(&mut self, expr: ast::ExprId) -> Operand {
         let typ = self.tcx.expr_types[&expr];
         match self.ast.exprs[expr] {
-            ast::Expr::Variable { .. } => {
-                let symbol_id = self.ast.exprs.value_binding(expr);
-                let symbol = &self.tcx.bcx.symbols[symbol_id];
-                match symbol.kind {
-                    SymbolKind::Let | SymbolKind::Param => {
-                        Operand::Reg(self.symbol_registers[&symbol_id])
-                    }
-                    SymbolKind::Fn => {
-                        let typ = self.concrete_typ(typ);
-                        let declared_typ = self.tcx.symbol_types[&symbol_id];
-                        let function_id =
-                            self.fn_registry
-                                .create_mono_id(symbol_id, declared_typ, typ, self.tcx);
-                        self.function_worklist.push_back(function_id);
-                        Operand::Constant(Constant::Function(function_id))
-                    }
-                    _ => unreachable!(),
-                }
-            }
+            ast::Expr::Variable { .. } => self.lower_variable(expr, typ),
             ast::Expr::Bool(x) => Operand::Constant(Constant::Bool(x)),
             ast::Expr::Number(x) => Operand::Constant(Constant::F64(x)),
             ast::Expr::Int(x) => {
@@ -246,6 +228,64 @@ impl<'a> Lowering<'a> {
                 let lhs = self.lower_expr(lhs);
                 let rhs = self.lower_expr(rhs);
                 self.store_value(dest, RValue::Binary { op, lhs, rhs });
+            }
+            ast::Expr::BinaryAssign { lhs, op, rhs } => {
+                let lhs_typ = self.tcx.expr_types[&lhs];
+                let op = BinaryOp::from_ast_assign(op, self.resolve_typ(lhs_typ));
+                let place = self.lower_place(lhs);
+                let rhs = self.lower_expr(rhs);
+                match place {
+                    Place::Reg(lhs) => {
+                        self.store_value(
+                            lhs,
+                            RValue::Binary {
+                                op,
+                                lhs: Operand::Reg(lhs),
+                                rhs,
+                            },
+                        );
+                    }
+                    Place::Field(obj, index) => {
+                        let tmp = self.new_reg(lhs_typ);
+                        self.push_stmt(Statement::Assign {
+                            reg: tmp,
+                            value: RValue::Field { base: obj, index },
+                        });
+                        self.push_stmt(Statement::Assign {
+                            reg: tmp,
+                            value: RValue::Binary {
+                                op,
+                                lhs: Operand::Reg(tmp),
+                                rhs,
+                            },
+                        });
+                        self.push_stmt(Statement::SetField {
+                            base: obj,
+                            index,
+                            value: Operand::Reg(tmp),
+                        });
+                    }
+                    Place::Index(array, index) => {
+                        let tmp = self.new_reg(lhs_typ);
+                        self.push_stmt(Statement::Assign {
+                            reg: tmp,
+                            value: RValue::Index { base: array, index },
+                        });
+                        self.push_stmt(Statement::Assign {
+                            reg: tmp,
+                            value: RValue::Binary {
+                                op,
+                                lhs: Operand::Reg(tmp),
+                                rhs,
+                            },
+                        });
+                        self.push_stmt(Statement::SetIndex {
+                            base: array,
+                            index,
+                            value: Operand::Reg(tmp),
+                        });
+                    }
+                }
             }
             ast::Expr::Not(e) => {
                 let reg = self.lower_expr(e);
@@ -402,29 +442,8 @@ impl<'a> Lowering<'a> {
                 }
             }
             ast::Expr::Variable { .. } => {
-                let symbol_id = self.ast.exprs.value_binding(expr);
-                let symbol = &self.tcx.bcx.symbols[symbol_id];
-                match symbol.kind {
-                    SymbolKind::Let | SymbolKind::Param => {
-                        let reg = self.symbol_registers[&symbol_id];
-                        if reg != dest {
-                            self.push_stmt(Statement::Assign {
-                                reg: dest,
-                                value: RValue::Use(Operand::Reg(reg)),
-                            });
-                        }
-                    }
-                    SymbolKind::Fn => {
-                        let typ = self.concrete_typ(typ);
-                        let declared_typ = self.tcx.symbol_types[&symbol_id];
-                        let function_id =
-                            self.fn_registry
-                                .create_mono_id(symbol_id, declared_typ, typ, self.tcx);
-                        self.function_worklist.push_back(function_id);
-                        self.store_constant(dest, Constant::Function(function_id));
-                    }
-                    _ => unreachable!(),
-                };
+                let operand = self.lower_variable(expr, typ);
+                self.store_value(dest, RValue::Use(operand));
             }
             ast::Expr::If {
                 cond,
@@ -462,14 +481,10 @@ impl<'a> Lowering<'a> {
                 self.current_block = merge_block;
             }
             ast::Expr::Assign { lhs, rhs } => {
-                match self.ast.exprs[lhs] {
-                    ast::Expr::Variable { .. } => {
-                        let symbol = self.ast.exprs.value_binding(lhs);
-                        let place = self.symbol_registers[&symbol];
-                        self.lower_expr_into(place, rhs);
-                    }
-                    ast::Expr::TupleField { obj, index } => {
-                        let obj = self.lower_expr(obj);
+                let place = self.lower_place(lhs);
+                match place {
+                    Place::Reg(reg) => self.lower_expr_into(reg, rhs),
+                    Place::Field(obj, index) => {
                         let value = self.lower_expr(rhs);
                         self.push_stmt(Statement::SetField {
                             base: obj,
@@ -477,24 +492,7 @@ impl<'a> Lowering<'a> {
                             value,
                         });
                     }
-                    ast::Expr::StructField { obj, name } => {
-                        let typ = self.tcx.expr_types[&obj];
-                        let Typ::NamedStruct(t) = self.resolve_typ(typ) else {
-                            unreachable!();
-                        };
-                        let index = t.properties.get_index_of(&name).unwrap() as u16;
-
-                        let obj = self.lower_expr(obj);
-                        let value = self.lower_expr(rhs);
-                        self.push_stmt(Statement::SetField {
-                            base: obj,
-                            index,
-                            value,
-                        });
-                    }
-                    ast::Expr::ArrayIndex { array, index } => {
-                        let array = self.lower_expr(array);
-                        let index = self.lower_expr(index);
+                    Place::Index(array, index) => {
                         let value = self.lower_expr(rhs);
                         self.push_stmt(Statement::SetIndex {
                             base: array,
@@ -502,8 +500,7 @@ impl<'a> Lowering<'a> {
                             value,
                         });
                     }
-                    _ => unreachable!(),
-                };
+                }
             }
             ast::Expr::While { cond, body } => {
                 let body_block = self.create_block();
@@ -606,6 +603,53 @@ impl<'a> Lowering<'a> {
             ast::Expr::Unit => {
                 self.store_constant(dest, Constant::Unit);
             }
+        }
+    }
+
+    fn lower_variable(&mut self, expr: ast::ExprId, typ: TypId) -> Operand {
+        let symbol_id = self.ast.exprs.value_binding(expr);
+        let symbol = &self.tcx.bcx.symbols[symbol_id];
+        match symbol.kind {
+            SymbolKind::Let | SymbolKind::Param => Operand::Reg(self.symbol_registers[&symbol_id]),
+            SymbolKind::Fn => {
+                let typ = self.concrete_typ(typ);
+                let declared_typ = self.tcx.symbol_types[&symbol_id];
+                let function_id =
+                    self.fn_registry
+                        .create_mono_id(symbol_id, declared_typ, typ, self.tcx);
+                self.function_worklist.push_back(function_id);
+                Operand::Constant(Constant::Function(function_id))
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn lower_place(&mut self, expr: ast::ExprId) -> Place {
+        match self.ast.exprs[expr] {
+            ast::Expr::Variable { .. } => {
+                let symbol = self.ast.exprs.value_binding(expr);
+                let reg = self.symbol_registers[&symbol];
+                Place::Reg(reg)
+            }
+            ast::Expr::TupleField { obj, index } => {
+                let obj = self.lower_expr(obj);
+                Place::Field(obj, index)
+            }
+            ast::Expr::StructField { obj, name } => {
+                let typ = self.tcx.expr_types[&obj];
+                let Typ::NamedStruct(t) = self.resolve_typ(typ) else {
+                    unreachable!();
+                };
+                let index = t.properties.get_index_of(&name).unwrap() as u16;
+                let obj = self.lower_expr(obj);
+                Place::Field(obj, index)
+            }
+            ast::Expr::ArrayIndex { array, index } => {
+                let array = self.lower_expr(array);
+                let index = self.lower_expr(index);
+                Place::Index(array, index)
+            }
+            _ => unreachable!(),
         }
     }
 
@@ -796,6 +840,13 @@ pub struct Ir {
 pub struct BasicBlock {
     pub statements: Vec<Statement>,
     pub terminator: Terminator,
+}
+
+#[derive(Clone, Copy)]
+enum Place {
+    Reg(RegId),
+    Field(Operand, u16),
+    Index(Operand, Operand),
 }
 
 #[derive(Debug)]
@@ -997,6 +1048,35 @@ impl BinaryOp {
                 ast::BinaryOp::NotEqual => Self::NotEqual,
                 _ => Self::Unreachable,
             },
+        }
+    }
+
+    fn from_ast_assign(op: ast::BinaryAssignOp, typ: Typ) -> Self {
+        match typ {
+            Typ::F64 => match op {
+                ast::BinaryAssignOp::Add => Self::F64Add,
+                ast::BinaryAssignOp::Sub => Self::F64Sub,
+                ast::BinaryAssignOp::Mul => Self::F64Mul,
+                ast::BinaryAssignOp::Div => Self::F64Div,
+                _ => unreachable!(),
+            },
+            Typ::I64 => match op {
+                ast::BinaryAssignOp::Add => Self::I64Add,
+                ast::BinaryAssignOp::Sub => Self::I64Sub,
+                ast::BinaryAssignOp::Mul => Self::I64Mul,
+                ast::BinaryAssignOp::Div => Self::I64Div,
+                ast::BinaryAssignOp::BitOr => Self::I64Or,
+                ast::BinaryAssignOp::BitAnd => Self::I64And,
+            },
+            Typ::U64 => match op {
+                ast::BinaryAssignOp::Add => Self::U64Add,
+                ast::BinaryAssignOp::Sub => Self::U64Sub,
+                ast::BinaryAssignOp::Mul => Self::U64Mul,
+                ast::BinaryAssignOp::Div => Self::U64Div,
+                ast::BinaryAssignOp::BitOr => Self::U64Or,
+                ast::BinaryAssignOp::BitAnd => Self::U64And,
+            },
+            _ => Self::Unreachable,
         }
     }
 }

@@ -4,7 +4,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     Error, FxIndexMap,
-    ast::{AstNodes, BinaryOp, Expr, ExprId, Span, Stmt, StmtId, Type, TypeId},
+    ast::{AstNodes, BinaryAssignOp, BinaryOp, Expr, ExprId, Span, Stmt, StmtId, Type, TypeId},
     bind::{BindCtxt, SymbolId},
     diagnostics::Diagnostics,
     interner::StrInterner,
@@ -465,6 +465,37 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
                 }
                 BinaryOp::Equal | BinaryOp::NotEqual => c.std.boolean,
             }
+        }
+        Expr::BinaryAssign { lhs, op, rhs } => {
+            let lhs_typ = check_expr(c, lhs);
+            let rhs_typ = check_expr(c, rhs);
+            let typ = c.types.new_key(Typ::Unknown);
+            c.unify(typ, lhs_typ, c.ast.exprs.span(lhs));
+            c.unify(typ, rhs_typ, c.ast.exprs.span(rhs));
+            match op {
+                BinaryAssignOp::Add
+                | BinaryAssignOp::Sub
+                | BinaryAssignOp::Mul
+                | BinaryAssignOp::Div => match c.types.probe_value(typ) {
+                    Typ::I64 | Typ::U64 | Typ::F64 | Typ::UnknownInt | Typ::Unknown => {}
+                    _ => {
+                        let message = format!(
+                            "expect `i64`, `u64` or `f64`, found `{}`",
+                            lhs_typ.display(c)
+                        );
+                        c.error(message, c.ast.exprs.span(lhs));
+                    }
+                },
+                BinaryAssignOp::BitOr | BinaryAssignOp::BitAnd => match c.types.probe_value(typ) {
+                    Typ::I64 | Typ::U64 | Typ::UnknownInt | Typ::Unknown => {}
+                    _ => {
+                        let message =
+                            format!("expect `i64` or `u64`, found `{}`", lhs_typ.display(c));
+                        c.error(message, c.ast.exprs.span(lhs));
+                    }
+                },
+            }
+            c.std.unit
         }
         Expr::And { lhs, rhs } | Expr::Or { lhs, rhs } => {
             let lhs_typ = check_expr(c, lhs);

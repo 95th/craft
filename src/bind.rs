@@ -394,7 +394,8 @@ fn bind_expr(b: &mut Binder, node: ExprId) {
         Expr::Assign { lhs, rhs }
         | Expr::And { lhs, rhs }
         | Expr::Or { lhs, rhs }
-        | Expr::Binary { lhs, rhs, .. } => {
+        | Expr::Binary { lhs, rhs, .. }
+        | Expr::BinaryAssign { lhs, rhs, .. } => {
             bind_expr(b, lhs);
             bind_expr(b, rhs);
         }

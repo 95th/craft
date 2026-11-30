@@ -1,8 +1,8 @@
 use crate::{
     Error, FxIndexMap,
     ast::{
-        AstNodes, BinaryOp, Expr, ExprId, FnDecl, Span, Stmt, StmtId, StructDecl, StructExpr,
-        TupleStructDecl, Type, TypeId,
+        AstNodes, BinaryAssignOp, BinaryOp, Expr, ExprId, FnDecl, Span, Stmt, StmtId, StructDecl,
+        StructExpr, TupleStructDecl, Type, TypeId,
     },
     diagnostics::Diagnostics,
     interner::{StrId, StrInterner},
@@ -560,6 +560,25 @@ fn binary(p: &mut Parser, lhs: ExprId) -> ExprId {
     )
 }
 
+fn binary_assign(p: &mut Parser, lhs: ExprId) -> ExprId {
+    let op = match p.token {
+        PlusEqual => BinaryAssignOp::Add,
+        MinusEqual => BinaryAssignOp::Sub,
+        StarEqual => BinaryAssignOp::Mul,
+        SlashEqual => BinaryAssignOp::Div,
+        BarEqual => BinaryAssignOp::BitOr,
+        AmpersandEqual => BinaryAssignOp::BitAnd,
+        _ => unreachable!(),
+    };
+    let precedence = p.token.precedence() as u8;
+    p.advance();
+    let rhs = parse_precedence(p, precedence + 1);
+    p.ast.exprs.alloc(
+        Expr::BinaryAssign { lhs, op, rhs },
+        p.ast.exprs.span(lhs).to(p.prev_span),
+    )
+}
+
 fn assignment(p: &mut Parser, lhs: ExprId) -> ExprId {
     p.advance();
     let rhs = expression(p);
@@ -971,6 +990,9 @@ fn parse_infix(p: &mut Parser, lhs: ExprId) -> ExprId {
     match p.token {
         Plus | Minus | Star | Slash | Greater | GreaterEqual | Less | LessEqual | EqualEqual
         | BangEqual | Bar | Ampersand => binary(p, lhs),
+        PlusEqual | MinusEqual | StarEqual | SlashEqual | BarEqual | AmpersandEqual => {
+            binary_assign(p, lhs)
+        }
         BarBar => logic_or(p, lhs),
         AmpersandAmpersand => logic_and(p, lhs),
         Equal => assignment(p, lhs),
@@ -988,7 +1010,9 @@ impl Token {
             Star | Slash => Precedence::Factor,
             Greater | GreaterEqual | Less | LessEqual => Precedence::Comparison,
             EqualEqual | BangEqual => Precedence::Equality,
-            Equal => Precedence::Assignment,
+            Equal | PlusEqual | MinusEqual | StarEqual | SlashEqual | BarEqual | AmpersandEqual => {
+                Precedence::Assignment
+            }
             Bar => Precedence::BitOr,
             BarBar => Precedence::Or,
             Ampersand => Precedence::BitAnd,

@@ -39,6 +39,11 @@ pub enum Expr {
         op: BinaryOp,
         rhs: ExprId,
     },
+    BinaryAssign {
+        lhs: ExprId,
+        op: BinaryAssignOp,
+        rhs: ExprId,
+    },
     Variable {
         name: StrId,
         typ_args: Option<Box<[TypeId]>>,
@@ -202,6 +207,16 @@ impl fmt::Display for BinaryOp {
             Self::BitAnd => write!(f, "&"),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryAssignOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    BitOr,
+    BitAnd,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

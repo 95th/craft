@@ -2258,4 +2258,24 @@ mod tests {
         "#;
         run_ok(source);
     }
+
+    #[test]
+    fn test_binary_assign() {
+        let source = r#"
+            let a = 10;
+            a += 20;
+            assert(a == 30);
+            a -= 10;
+            assert(a == 20);
+            a *= 10;
+            assert(a == 200);
+            a /= 20;
+            assert(a == 10);
+            a |= 1;
+            assert(a == 11);
+            a &= 1;
+            assert(a == 1);
+        "#;
+        run_ok(source);
+    }
 }

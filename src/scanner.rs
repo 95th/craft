@@ -13,9 +13,13 @@ pub enum Token {
     Comment,
 
     Plus,
+    PlusEqual,
     Minus,
+    MinusEqual,
     Star,
+    StarEqual,
     Slash,
+    SlashEqual,
     Colon,
     ColonColon,
     Semicolon,
@@ -31,8 +35,10 @@ pub enum Token {
     EqualEqual,
     RightArrow,
     Bar,
-    BarBar,
+    BarEqual,
     Ampersand,
+    AmpersandEqual,
+    BarBar,
     AmpersandAmpersand,
     OpenParen,
     CloseParen,
@@ -87,9 +93,12 @@ impl<'a> Scanner<'a> {
             return Eof;
         };
         match c {
-            '+' => Plus,
-            '-' => self.try_eat('>', RightArrow, Minus),
-            '*' => Star,
+            '+' => self.eat('=', PlusEqual).unwrap_or(Plus),
+            '-' => self
+                .eat('=', MinusEqual)
+                .or_else(|| self.eat('>', RightArrow))
+                .unwrap_or(Minus),
+            '*' => self.eat('=', StarEqual).unwrap_or(Star),
             '/' => {
                 if let Some('/') = self.peek_char() {
                     while let Some(c) = self.current.next() {
@@ -99,19 +108,25 @@ impl<'a> Scanner<'a> {
                     }
                     Comment
                 } else {
-                    Slash
+                    self.eat('=', SlashEqual).unwrap_or(Slash)
                 }
             }
-            ':' => self.try_eat(':', ColonColon, Colon),
+            ':' => self.eat(':', ColonColon).unwrap_or(Colon),
             ';' => Semicolon,
             ',' => Comma,
             '.' => Dot,
-            '>' => self.try_eat('=', GreaterEqual, Greater),
-            '<' => self.try_eat('=', LessEqual, Less),
-            '!' => self.try_eat('=', BangEqual, Bang),
-            '=' => self.try_eat('=', EqualEqual, Equal),
-            '|' => self.try_eat('|', BarBar, Bar),
-            '&' => self.try_eat('&', AmpersandAmpersand, Ampersand),
+            '>' => self.eat('=', GreaterEqual).unwrap_or(Greater),
+            '<' => self.eat('=', LessEqual).unwrap_or(Less),
+            '!' => self.eat('=', BangEqual).unwrap_or(Bang),
+            '=' => self.eat('=', EqualEqual).unwrap_or(Equal),
+            '|' => self
+                .eat('=', BarEqual)
+                .or_else(|| self.eat('|', BarBar))
+                .unwrap_or(Bar),
+            '&' => self
+                .eat('=', AmpersandEqual)
+                .or_else(|| self.eat('&', AmpersandAmpersand))
+                .unwrap_or(Ampersand),
             '(' => OpenParen,
             ')' => CloseParen,
             '{' => OpenBrace,
@@ -205,12 +220,12 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    fn try_eat(&mut self, c: char, then_token: Token, else_token: Token) -> Token {
-        if self.peek_char() == Some(c) {
+    fn eat(&mut self, char: char, token: Token) -> Option<Token> {
+        if self.peek_char() == Some(char) {
             self.current.next();
-            then_token
+            Some(token)
         } else {
-            else_token
+            None
         }
     }
 
