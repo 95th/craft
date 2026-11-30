@@ -258,11 +258,12 @@ fn check_scope(c: &mut TypeChecker, nodes: &[StmtId], trailing_expr: Option<Expr
         check_stmt(c, *node);
     }
     let typ = trailing_expr.map(|expr| check_expr(c, expr));
-    let diverges = std::mem::replace(&mut c.diverges, prev_diverges);
+    let scope_diverges = c.diverges;
+    c.diverges |= prev_diverges;
     if let Some(typ) = typ {
         typ
-    } else if diverges {
-        c.types.new_key(Typ::Unknown)
+    } else if scope_diverges {
+        c.types.new_key(Typ::Never)
     } else {
         c.std.unit
     }
@@ -515,25 +516,42 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
         } => {
             let cond_typ = check_expr(c, cond);
             c.unify(c.std.boolean, cond_typ, c.ast.exprs.span(cond));
+
+            let prev_diverges = std::mem::take(&mut c.diverges);
             let then_clause_typ = check_expr(c, then_clause);
-            if let Some(else_clause) = else_clause {
+            let then_diverges = std::mem::take(&mut c.diverges);
+            let typ = if let Some(else_clause) = else_clause {
                 let else_clause_typ = check_expr(c, else_clause);
-                c.unify(
-                    then_clause_typ,
-                    else_clause_typ,
-                    c.ast.exprs.span(else_clause),
-                );
-                then_clause_typ
+                let else_diverges = c.diverges;
+                c.diverges = prev_diverges || (then_diverges && else_diverges);
+                if then_diverges && else_diverges {
+                    c.types.new_key(Typ::Never)
+                } else if then_diverges {
+                    else_clause_typ
+                } else if else_diverges {
+                    then_clause_typ
+                } else {
+                    c.unify(
+                        then_clause_typ,
+                        else_clause_typ,
+                        c.ast.exprs.span(else_clause),
+                    );
+                    then_clause_typ
+                }
             } else {
+                c.diverges = prev_diverges;
                 c.unify(c.std.unit, then_clause_typ, c.ast.exprs.span(then_clause));
-                then_clause_typ
-            }
+                c.std.unit
+            };
+            typ
         }
         Expr::Block { ref stmts, expr } => crate::stack_safe(|| check_scope(c, stmts, expr)),
         Expr::While { cond, body } => {
             let cond_typ = check_expr(c, cond);
             c.unify(c.std.boolean, cond_typ, c.ast.exprs.span(cond));
+            let prev_diverges = c.diverges;
             let body_typ = check_expr(c, body);
+            c.diverges = prev_diverges;
             c.unify(c.std.unit, body_typ, c.ast.exprs.span(body));
             c.std.unit
         }
@@ -665,9 +683,13 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
                 c.unify(c.std.boolean, typ, c.ast.exprs.span(cond));
             }
             if let Some(incr) = incr {
+                let prev_diverges = c.diverges;
                 check_expr(c, incr);
+                c.diverges = prev_diverges;
             }
+            let prev_diverges = c.diverges;
             let body_typ = check_expr(c, body);
+            c.diverges = prev_diverges;
             c.unify(c.std.unit, body_typ, c.ast.exprs.span(body));
             c.std.unit
         }

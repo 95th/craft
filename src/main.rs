@@ -2093,4 +2093,69 @@ mod tests {
         "#;
         run_ok(source);
     }
+
+    #[test]
+    fn test_if_else_both_branches_return() {
+        let source = r#"
+            fn f(c: bool) -> u64 {
+                if c { return 1; } else { return 2; }
+            }
+            assert(f(true) == 1);
+            assert(f(false) == 2);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_if_else_then_diverges() {
+        let source = r#"
+            fn f(c: bool) -> u64 {
+                let x = if c { return 1; } else { 20 };
+                x + 1
+            }
+            assert(f(true) == 1);
+            assert(f(false) == 21);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_if_else_else_diverges() {
+        let source = r#"
+            fn f(c: bool) -> u64 {
+                let x = if c { 20 } else { return 2; };
+                x + 1
+            }
+            assert(f(true) == 21);
+            assert(f(false) == 2);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_if_else_nested_diverging() {
+        let source = r#"
+            fn f(a: bool, b: bool) -> u64 {
+                if a {
+                    if b { return 1; } else { return 2; }
+                } else {
+                    return 3;
+                }
+            }
+            assert(f(true, true) == 1);
+            assert(f(true, false) == 2);
+            assert(f(false, true) == 3);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_fail_if_without_else_missing_return() {
+        let source = r#"
+            fn f(c: bool) -> u64 {
+                if c { return 1; }
+            }
+        "#;
+        run_err(source, Error::TypeCheck);
+    }
 }
