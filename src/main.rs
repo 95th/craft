@@ -1864,6 +1864,34 @@ mod tests {
     }
 
     #[test]
+    fn test_generic_fn_unify_with_non_generic() {
+        let source = r#"
+            fn foo<T>(t: T) -> T { t }
+
+            fn bar(n: u64) -> u64 { n + 1 }
+
+
+            let x = if 1 == 2 { foo } else { bar };
+            print(x(20));
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_generic_fn_with_extra_generics_unify_with_non_generic() {
+        let source = r#"
+            fn foo<T, U>(t: T) -> T { t }
+
+            fn bar(n: u64) -> u64 { n + 1 }
+
+
+            let x = if 1 == 2 { foo::<u64, ()> } else { bar };
+            print(x(20));
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
     fn test_generic_struct_as_type_annotation() {
         let source = r#"
             struct Foo<T, U> {
