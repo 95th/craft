@@ -2345,4 +2345,13 @@ mod tests {
         "#;
         run_ok(source);
     }
+
+    #[test]
+    fn test_binary_assign_invalid_assign_target() {
+        let source = r#"
+            let a = 1;
+            (a + 1) += 2;
+        "#;
+        run_err(source, Error::Parse);
+    }
 }

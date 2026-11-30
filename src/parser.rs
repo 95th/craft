@@ -572,6 +572,7 @@ fn binary_assign(p: &mut Parser, lhs: ExprId) -> ExprId {
     };
     let precedence = p.token.precedence() as u8;
     p.advance();
+    check_valid_assignment_target(p, lhs);
     let rhs = parse_precedence(p, precedence + 1);
     p.ast.exprs.alloc(
         Expr::BinaryAssign { lhs, op, rhs },
@@ -581,20 +582,24 @@ fn binary_assign(p: &mut Parser, lhs: ExprId) -> ExprId {
 
 fn assignment(p: &mut Parser, lhs: ExprId) -> ExprId {
     p.advance();
+    check_valid_assignment_target(p, lhs);
     let rhs = expression(p);
     let lhs_span = p.ast.exprs.span(lhs);
-    match p.ast.exprs[lhs] {
+    p.ast
+        .exprs
+        .alloc(Expr::Assign { lhs, rhs }, lhs_span.to(p.prev_span))
+}
+
+fn check_valid_assignment_target(p: &mut Parser, expr: ExprId) {
+    let span = p.ast.exprs.span(expr);
+    if !matches!(
+        p.ast.exprs[expr],
         Expr::Variable { .. }
-        | Expr::StructField { .. }
-        | Expr::TupleField { .. }
-        | Expr::ArrayIndex { .. } => p
-            .ast
-            .exprs
-            .alloc(Expr::Assign { lhs, rhs }, lhs_span.to(p.prev_span)),
-        _ => {
-            p.error_at("invalid assignment target", lhs_span);
-            ExprId::MAX
-        }
+            | Expr::StructField { .. }
+            | Expr::TupleField { .. }
+            | Expr::ArrayIndex { .. }
+    ) {
+        p.error_at("invalid assignment target", span);
     }
 }
 
