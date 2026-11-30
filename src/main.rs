@@ -2278,4 +2278,71 @@ mod tests {
         "#;
         run_ok(source);
     }
+
+    #[test]
+    fn test_binary_assign_obj() {
+        let source = r#"
+            struct Foo { a: u64 }
+
+            let a = Foo { a: 10 };
+            a.a += 20;
+            assert(a.a == 30);
+            a.a -= 10;
+            assert(a.a == 20);
+            a.a *= 10;
+            assert(a.a == 200);
+            a.a /= 20;
+            assert(a.a == 10);
+            a.a |= 1;
+            assert(a.a == 11);
+            a.a &= 1;
+            assert(a.a == 1);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_binary_assign_array() {
+        let source = r#"
+
+            let a = [10];
+            a[0] += 20;
+            assert(a[0] == 30);
+            a[0] -= 10;
+            assert(a[0] == 20);
+            a[0] *= 10;
+            assert(a[0] == 200);
+            a[0] /= 20;
+            assert(a[0] == 10);
+            a[0] |= 1;
+            assert(a[0] == 11);
+            a[0] &= 1;
+            assert(a[0] == 1);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_binary_assign_complex() {
+        let source = r#"
+            fn foo() -> u64 { 0 }
+
+            struct Foo { a: u64 }
+
+            let a = [Foo { a: 10 }];
+            a[foo()].a += 20;
+            assert(a[foo()].a == 30);
+            a[foo()].a -= 10;
+            assert(a[foo()].a == 20);
+            a[foo()].a *= 10;
+            assert(a[foo()].a == 200);
+            a[foo()].a /= 20;
+            assert(a[foo()].a == 10);
+            a[foo()].a |= 1;
+            assert(a[foo()].a == 11);
+            a[foo()].a &= 1;
+            assert(a[foo()].a == 1);
+        "#;
+        run_ok(source);
+    }
 }
