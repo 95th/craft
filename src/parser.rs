@@ -1,8 +1,8 @@
 use crate::{
     Error, FxIndexMap,
     ast::{
-        AstNodes, BinaryAssignOp, BinaryOp, Expr, ExprId, FnDecl, Span, Stmt, StmtId, StructDecl,
-        StructExpr, TupleStructDecl, Type, TypeId,
+        AstNodes, BinaryAssignOp, BinaryOp, Closure, Expr, ExprId, FnDecl, Span, Stmt, StmtId,
+        StructDecl, StructExpr, TupleStructDecl, Type, TypeId,
     },
     diagnostics::Diagnostics,
     interner::{StrId, StrInterner},
@@ -945,6 +945,46 @@ fn block_expr(p: &mut Parser) -> ExprId {
     })
 }
 
+fn closure(p: &mut Parser) -> ExprId {
+    let token = p.token;
+    p.advance();
+    let start = p.prev_span;
+    let mut params = Vec::new();
+    if token == Bar {
+        loop {
+            let name = p.token_text();
+            p.consume(Identifier, "expect identifier");
+            let param_span = p.prev_span;
+            p.consume(Colon, "expect ':'");
+            let typ = typ(p);
+            params.push(
+                p.ast
+                    .stmts
+                    .alloc(Stmt::Param { name, typ }, param_span.to(p.prev_span)),
+            );
+            if !p.eat(Comma) {
+                break;
+            }
+        }
+        p.consume(Bar, "expect '|'");
+    }
+    let return_typ = if p.eat(RightArrow) {
+        Some(typ(p))
+    } else {
+        None
+    };
+    p.consume(OpenBrace, "expect '{'");
+    let body = block_expr(p);
+    p.ast.exprs.alloc(
+        Expr::Closure(Box::new(Closure {
+            params: params.into(),
+            return_typ: return_typ,
+            body,
+        })),
+        start.to(p.prev_span),
+    )
+}
+
 fn parse_precedence(p: &mut Parser, precedence: u8) -> ExprId {
     crate::stack_safe(|| {
         let Some(mut expr) = parse_prefix(p) else {
@@ -981,6 +1021,7 @@ fn parse_prefix(p: &mut Parser) -> Option<ExprId> {
             p.advance();
             block_expr(p)
         }
+        Bar | BarBar => closure(p),
         _ => return None,
     })
 }

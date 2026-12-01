@@ -603,6 +603,9 @@ impl<'a> Lowering<'a> {
             ast::Expr::Unit => {
                 self.store_constant(dest, Constant::Unit);
             }
+            ast::Expr::Closure(_) => {
+                todo!()
+            }
             ast::Expr::Error => unreachable!(),
         }
     }

@@ -744,6 +744,22 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
                 }
             }
         }
+        Expr::Closure(ref f) => {
+            let params = f.params.iter().map(|p| check_stmt(c, *p)).collect();
+            let ret = f
+                .return_typ
+                .map(|t| check_typ(c, t))
+                .unwrap_or_else(|| c.types.new_key(Typ::Unknown));
+            let prev_containing_return_typ = c.containing_return_typ.replace(ret);
+            let body_typ = check_expr(c, f.body);
+            c.unify(ret, body_typ, c.ast.exprs.span(f.body));
+            c.containing_return_typ = prev_containing_return_typ;
+            c.types.new_key(Typ::Fn(FnTy {
+                type_params: [].into(),
+                params,
+                ret,
+            }))
+        }
         Expr::Error => unreachable!(),
     }
 }

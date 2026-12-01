@@ -2354,4 +2354,46 @@ mod tests {
         "#;
         run_err(source, Error::Parse);
     }
+
+    #[test]
+    #[should_panic(expected = "not yet implemented")]
+    fn test_closure_parsing() {
+        let source = r#"
+            let y = 20;
+            let s = |x: u64| {
+                print(x + y);
+            };
+            s(1);
+            y = 10;
+            s(2);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    #[should_panic(expected = "not yet implemented")]
+    fn test_closure_parsing_no_args() {
+        let source = r#"
+            let y = 20;
+            let s = || {
+                print(y);
+            };
+            s();
+            y = 10;
+            s();
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_closure_parsing_no_args_fail_typecheck() {
+        let source = r#"
+            let y = 20;
+            let s = || {
+                print(y);
+            };
+            s(11);
+        "#;
+        run_err(source, Error::TypeCheck);
+    }
 }

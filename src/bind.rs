@@ -324,14 +324,14 @@ fn bind_statement(b: &mut Binder, stmt: StmtId) {
             }
             let prev_typ_param_scope = std::mem::replace(&mut b.typ_param_scope, b.type_scope);
             b.with_value_scope(false, |b| {
-                let prev_local_count = std::mem::replace(&mut b.local_count, 0);
+                let prev_local_count = std::mem::take(&mut b.local_count);
                 for param in f.params.iter() {
                     bind_statement(b, *param);
                 }
                 if let Some(return_typ) = f.return_typ {
                     bind_typ(b, return_typ);
                 }
-                let prev_loop_depth = std::mem::replace(&mut b.loop_depth, 0);
+                let prev_loop_depth = std::mem::take(&mut b.loop_depth);
                 b.fn_depth += 1;
                 bind_expr(b, f.body);
                 b.fn_depth -= 1;
@@ -499,6 +499,23 @@ fn bind_expr(b: &mut Binder, node: ExprId) {
         Expr::ArrayIndex { array, index } => {
             bind_expr(b, array);
             bind_expr(b, index);
+        }
+        Expr::Closure(ref f) => {
+            b.with_value_scope(true, |b| {
+                let prev_local_count = std::mem::take(&mut b.local_count);
+                for param in f.params.iter() {
+                    bind_statement(b, *param);
+                }
+                if let Some(return_typ) = f.return_typ {
+                    bind_typ(b, return_typ);
+                }
+                let prev_loop_depth = std::mem::take(&mut b.loop_depth);
+                b.fn_depth += 1;
+                bind_expr(b, f.body);
+                b.fn_depth -= 1;
+                b.loop_depth = prev_loop_depth;
+                b.local_count = prev_local_count;
+            });
         }
         Expr::Error => unreachable!(),
     }

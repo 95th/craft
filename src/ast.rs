@@ -106,6 +106,7 @@ pub enum Expr {
         array: ExprId,
         index: ExprId,
     },
+    Closure(Box<Closure>),
     Error,
 }
 
@@ -149,6 +150,13 @@ pub struct StructExpr {
     pub name: StrId,
     pub typ_args: Option<Box<[TypeId]>>,
     pub fields: FxIndexMap<StrId, ExprId>,
+}
+
+#[derive(Debug)]
+pub struct Closure {
+    pub params: Vec<StmtId>,
+    pub return_typ: Option<TypeId>,
+    pub body: ExprId,
 }
 
 #[derive(Debug)]
