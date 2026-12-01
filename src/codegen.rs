@@ -306,7 +306,7 @@ impl<'a> Codegen<'a> {
             ir::Statement::Param { .. } => {}
             ir::Statement::Print(operand, typ) => {
                 let value = self.gen_operand(operand);
-                match self.tcx.types.probe_value(typ) {
+                match self.tcx.types.shallow_resolve(typ) {
                     Typ::F64 => self.code.op_print_f64(value),
                     Typ::I64 => self.code.op_print_i64(value),
                     Typ::U64 => self.code.op_print_u64(value),

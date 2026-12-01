@@ -9,7 +9,7 @@ use crate::{
     bind::{SymbolId, SymbolKind},
     interner::StrId,
     typechecker::TyCtxt,
-    types::{CanonicalTy, Typ, TypId},
+    types::{Typ, TypId},
 };
 
 #[derive(Clone, Copy)]
@@ -101,12 +101,13 @@ impl<'a> Lowering<'a> {
             ast::Stmt::TupleStruct(..) => {
                 let symbol = self.ast.stmts.type_binding(function);
                 let typ = self.tcx.symbol_types[&symbol].clone();
-                let Typ::NamedTuple(t) = self.tcx.types.probe_value(typ) else {
+                let Typ::Named(t) = self.tcx.types.shallow_resolve(typ) else {
                     unreachable!()
                 };
-                let mut fields = Vec::with_capacity(t.properties.len());
-                let mut ref_map = BitVec::with_capacity(t.properties.len());
-                for &typ in t.properties.iter() {
+                let properties = self.tcx.tuple_struct_properties[&t.name].clone();
+                let mut fields = Vec::with_capacity(properties.len());
+                let mut ref_map = BitVec::with_capacity(properties.len());
+                for &typ in properties.iter() {
                     let reg = self.new_reg(typ);
                     self.push_stmt(Statement::Param { reg });
                     fields.push(reg);
@@ -374,16 +375,16 @@ impl<'a> Lowering<'a> {
             ast::Expr::Struct(ref s) => {
                 let symbol = self.ast.exprs.value_binding(expr);
                 let typ = self.tcx.symbol_types[&symbol];
-                let Typ::NamedStruct(t) = self.tcx.types.probe_value(typ) else {
+                let Typ::Named(t) = self.tcx.types.shallow_resolve(typ) else {
                     unreachable!();
                 };
-                let regs: Vec<_> = t
-                    .properties
+                let properties = self.tcx.struct_properties[&t.name].clone();
+                let regs: Vec<_> = properties
                     .keys()
                     .map(|name| self.new_reg_for_expr(s.fields[name]))
                     .collect();
-                let mut ref_map = BitVec::with_capacity(t.properties.len());
-                for (i, name) in t.properties.keys().enumerate() {
+                let mut ref_map = BitVec::with_capacity(properties.len());
+                for (i, name) in properties.keys().enumerate() {
                     let field = s.fields[name];
                     self.lower_expr_into(regs[i], field);
                     ref_map.push(self.has_ref_typ(field));
@@ -400,8 +401,10 @@ impl<'a> Lowering<'a> {
                 let obj_typ = self.tcx.expr_types[&obj];
                 let reg = self.lower_expr(obj);
                 match self.resolve_typ(obj_typ) {
-                    Typ::NamedStruct(t) => {
-                        let index = t.properties.get_index_of(&name).unwrap();
+                    Typ::Named(t) => {
+                        let index = self.tcx.struct_properties[&t.name]
+                            .get_index_of(&name)
+                            .unwrap();
                         self.store_value(
                             dest,
                             RValue::Field {
@@ -641,10 +644,12 @@ impl<'a> Lowering<'a> {
             }
             ast::Expr::StructField { obj, name } => {
                 let typ = self.tcx.expr_types[&obj];
-                let Typ::NamedStruct(t) = self.resolve_typ(typ) else {
+                let Typ::Named(t) = self.resolve_typ(typ) else {
                     unreachable!();
                 };
-                let index = t.properties.get_index_of(&name).unwrap() as u16;
+                let index = self.tcx.struct_properties[&t.name]
+                    .get_index_of(&name)
+                    .unwrap() as u16;
                 let obj = self.lower_expr(obj);
                 Place::Field(obj, index)
             }
@@ -685,12 +690,8 @@ impl<'a> Lowering<'a> {
             Typ::Unit | Typ::Bool | Typ::F64 | Typ::I64 | Typ::U64 | Typ::Fn(..) | Typ::Never => {
                 false
             }
-            Typ::String
-            | Typ::NamedStruct(..)
-            | Typ::NamedTuple(..)
-            | Typ::Tuple(..)
-            | Typ::Array(..) => true,
-            Typ::Unknown | Typ::UnknownInt | Typ::TypeParam(..) => unreachable!(),
+            Typ::String | Typ::Named(..) | Typ::Tuple(..) | Typ::Array(..) => true,
+            Typ::Unknown(..) | Typ::TypeParam(..) => unreachable!(),
         }
     }
 
@@ -753,14 +754,14 @@ impl<'a> Lowering<'a> {
 
     fn resolve_typ(&mut self, typ: TypId) -> Typ {
         let typ = self.concrete_typ(typ);
-        self.tcx.types.probe_value(typ)
+        self.tcx.types.shallow_resolve(typ).clone()
     }
 
     fn concrete_typ(&mut self, typ: TypId) -> TypId {
         if self.subst.is_empty() {
             typ
         } else {
-            typ.substitute(&mut self.tcx.types, &self.subst)
+            self.tcx.types.substitute(typ, &self.subst)
         }
     }
 }
@@ -772,7 +773,7 @@ pub type FunctionId = u32;
 #[derive(PartialEq, Eq, Hash)]
 struct InstanceKey {
     symbol: SymbolId,
-    type_params: Vec<CanonicalTy>,
+    type_params: Vec<TypId>,
 }
 
 struct FnRegistry {
@@ -796,26 +797,26 @@ impl FnRegistry {
         tcx: &mut TyCtxt,
     ) -> FunctionId {
         if cfg!(feature = "trace") {
-            let declared = declared_typ.debug(&mut tcx.types);
-            let actual = actual_typ.debug(&mut tcx.types);
+            let declared = tcx.types.debug(declared_typ);
+            let actual = tcx.types.debug(actual_typ);
             println!("Computing the substitution map");
             println!("Declared: {declared}");
             println!("Actual: {actual}");
         }
         let mut subst = FxHashMap::default();
-        let type_params = if let Some(type_params) = declared_typ.type_params(&mut tcx.types) {
+        let type_params = if let Some(type_params) = tcx.types.get_type_params(declared_typ) {
             for &typ in type_params.iter() {
-                if let Typ::TypeParam(..) = tcx.types.probe_value(typ) {
-                    subst.insert(typ, tcx.types.new_key(Typ::Unknown));
+                if let Typ::TypeParam(..) = tcx.types.shallow_resolve(typ) {
+                    subst.insert(typ, tcx.types.fresh_var());
                 }
             }
             if !subst.is_empty() {
-                let subst_typ = declared_typ.substitute(&mut tcx.types, &subst);
-                subst_typ.unify(actual_typ, &mut tcx.types);
+                let subst_typ = tcx.types.substitute(declared_typ, &subst);
+                tcx.types.unify(subst_typ, actual_typ);
             }
             type_params
                 .iter()
-                .map(|t| subst.get(t).unwrap_or(t).canonicalize(&mut tcx.types))
+                .map(|t| tcx.types.normalize(*subst.get(t).unwrap_or(t)))
                 .collect()
         } else {
             Vec::new()
