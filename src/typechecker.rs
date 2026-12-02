@@ -139,7 +139,6 @@ fn check_unbound_types(c: &mut TypeChecker) {
 fn deferred_check_integers(c: &mut TypeChecker) {
     for (expr, typ) in std::mem::take(&mut c.integer_literals) {
         let t = c.types.shallow_resolve(typ);
-        println!("{typ:?} = {t:?}");
         match t {
             Typ::Unknown(_, InferConstraint::Int) => {
                 let default_typ = c.types.i64;
