@@ -101,7 +101,7 @@ impl<'a> Scanner<'a> {
             '*' => self.eat('=', StarEqual).unwrap_or(Star),
             '/' => {
                 if let Some('/') = self.peek_char() {
-                    while let Some(c) = self.current.next() {
+                    for c in self.current.by_ref() {
                         if c == '\n' {
                             break;
                         }

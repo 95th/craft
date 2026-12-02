@@ -100,7 +100,7 @@ impl<'a> Lowering<'a> {
             }
             ast::Stmt::TupleStruct(..) => {
                 let symbol = self.ast.stmts.type_binding(function);
-                let typ = self.tcx.symbol_types[&symbol].clone();
+                let typ = self.tcx.symbol_types[&symbol];
                 let properties = self.tcx.types.get_tuple_fields(typ);
                 let mut fields = Vec::with_capacity(properties.len());
                 let mut ref_map = BitVec::with_capacity(properties.len());
@@ -418,13 +418,7 @@ impl<'a> Lowering<'a> {
             }
             ast::Expr::TupleField { obj, index } => {
                 let reg = self.lower_expr(obj);
-                self.store_value(
-                    dest,
-                    RValue::Field {
-                        base: reg,
-                        index: index as u16,
-                    },
-                );
+                self.store_value(dest, RValue::Field { base: reg, index });
             }
             ast::Expr::ArrayIndex { array, index } => {
                 let array = self.lower_expr(array);

@@ -428,14 +428,14 @@ impl TypeContext {
             Typ::Named(t) => {
                 write!(buf, "Named({:?})", t.name).unwrap();
                 if !t.type_params.is_empty() {
-                    buf.push_str("<");
+                    buf.push('<');
                     let mut sep = "";
                     for p in t.type_params.iter() {
                         buf.push_str(sep);
                         self.write_typ(*p, buf);
                         sep = ", ";
                     }
-                    buf.push_str(">");
+                    buf.push('>');
                 }
             }
             Typ::TypeParam(symbol) => {
@@ -444,16 +444,16 @@ impl TypeContext {
             Typ::Fn(f) => {
                 buf.push_str("fn");
                 if !f.type_params.is_empty() {
-                    buf.push_str("<");
+                    buf.push('<');
                     let mut sep = "";
                     for p in f.type_params.iter() {
                         buf.push_str(sep);
                         self.write_typ(*p, buf);
                         sep = ", ";
                     }
-                    buf.push_str(">");
+                    buf.push('>');
                 }
-                buf.push_str("(");
+                buf.push('(');
                 let mut sep = "";
                 for p in f.params.iter() {
                     buf.push_str(sep);
@@ -473,19 +473,19 @@ impl TypeContext {
             Typ::Unknown(_, InferConstraint::Any) => buf.push_str("Unknown"),
             Typ::Never => buf.push_str("never"),
             Typ::Tuple(types) => {
-                buf.push_str("(");
+                buf.push('(');
                 let mut sep = "";
                 for t in types.iter() {
                     buf.push_str(sep);
                     self.write_typ(*t, buf);
                     sep = ", ";
                 }
-                buf.push_str(")")
+                buf.push(')')
             }
             Typ::Array(element) => {
-                buf.push_str("[");
+                buf.push('[');
                 self.write_typ(element, buf);
-                buf.push_str("]");
+                buf.push(']');
             }
         }
     }

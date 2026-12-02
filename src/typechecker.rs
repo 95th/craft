@@ -254,19 +254,16 @@ fn define_types(c: &mut TypeChecker, node: StmtId) {
 }
 
 fn declare_fns(c: &mut TypeChecker, node: StmtId) {
-    match c.ast.stmts[node] {
-        Stmt::Fn(ref f) => {
-            let type_params = f.type_params.iter().map(|p| check_stmt(c, *p)).collect();
-            let params = f.params.iter().map(|p| check_stmt(c, *p)).collect();
-            let ret = f
-                .return_typ
-                .map(|t| check_typ(c, t))
-                .unwrap_or(c.types.unit);
-            let typ = c.types.function(type_params, params, ret);
-            let symbol = c.ast.stmts.value_binding(node);
-            c.symbol_types.insert(symbol, typ);
-        }
-        _ => {}
+    if let Stmt::Fn(ref f) = c.ast.stmts[node] {
+        let type_params = f.type_params.iter().map(|p| check_stmt(c, *p)).collect();
+        let params = f.params.iter().map(|p| check_stmt(c, *p)).collect();
+        let ret = f
+            .return_typ
+            .map(|t| check_typ(c, t))
+            .unwrap_or(c.types.unit);
+        let typ = c.types.function(type_params, params, ret);
+        let symbol = c.ast.stmts.value_binding(node);
+        c.symbol_types.insert(symbol, typ);
     }
 }
 
@@ -472,7 +469,8 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
             let prev_diverges = std::mem::take(&mut c.diverges);
             let then_clause_typ = check_expr(c, then_clause);
             let then_diverges = std::mem::take(&mut c.diverges);
-            let typ = if let Some(else_clause) = else_clause {
+            
+            if let Some(else_clause) = else_clause {
                 let else_clause_typ = check_expr(c, else_clause);
                 let else_diverges = c.diverges;
                 c.diverges = prev_diverges || (then_diverges && else_diverges);
@@ -494,8 +492,7 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
                 c.diverges = prev_diverges;
                 c.unify(c.types.unit, then_clause_typ, c.ast.exprs.span(then_clause));
                 c.types.unit
-            };
-            typ
+            }
         }
         Expr::Block { ref stmts, expr } => crate::stack_safe(|| check_scope(c, stmts, expr)),
         Expr::While { cond, body } => {
@@ -751,14 +748,11 @@ fn unify_typ_args(c: &mut TypeChecker, typ: TypId, typ_args: &[TypeId], span: Sp
 }
 
 fn check_assignable_expr(c: &mut TypeChecker, expr: ExprId) {
-    match c.ast.exprs[expr] {
-        Expr::StructField { obj, .. } => {
-            let obj_ty = c.expr_types[&obj];
-            if let Typ::Array(..) = c.types.shallow_resolve(obj_ty) {
-                c.error("invalid assignment target", c.ast.exprs.span(expr));
-            }
+    if let Expr::StructField { obj, .. } = c.ast.exprs[expr] {
+        let obj_ty = c.expr_types[&obj];
+        if let Typ::Array(..) = c.types.shallow_resolve(obj_ty) {
+            c.error("invalid assignment target", c.ast.exprs.span(expr));
         }
-        _ => (),
     }
 }
 
@@ -775,30 +769,30 @@ fn write_typ(typ: TypId, c: &mut TypeChecker, buf: &mut String) {
         Typ::Named(t) => {
             buf.push_str(c.interner.lookup(c.bcx.symbols[t.name].name));
             if !t.type_params.is_empty() {
-                buf.push_str("<");
+                buf.push('<');
                 let mut sep = "";
                 for p in t.type_params.iter() {
                     buf.push_str(sep);
                     write_typ(*p, c, buf);
                     sep = ", ";
                 }
-                buf.push_str(">");
+                buf.push('>');
             }
         }
         Typ::TypeParam(symbol) => buf.push_str(c.interner.lookup(c.bcx.symbols[symbol].name)),
         Typ::Fn(f) => {
             buf.push_str("fn");
             if !f.type_params.is_empty() {
-                buf.push_str("<");
+                buf.push('<');
                 let mut sep = "";
                 for p in f.type_params.iter() {
                     buf.push_str(sep);
                     write_typ(*p, c, buf);
                     sep = ", ";
                 }
-                buf.push_str(">");
+                buf.push('>');
             }
-            buf.push_str("(");
+            buf.push('(');
             let mut sep = "";
             for p in f.params.iter() {
                 buf.push_str(sep);
@@ -818,19 +812,19 @@ fn write_typ(typ: TypId, c: &mut TypeChecker, buf: &mut String) {
         Typ::Unknown(..) => buf.push_str("<cannot infer>"),
         Typ::Never => buf.push_str("never"),
         Typ::Tuple(types) => {
-            buf.push_str("(");
+            buf.push('(');
             let mut sep = "";
             for t in types.iter() {
                 buf.push_str(sep);
                 write_typ(*t, c, buf);
                 sep = ", ";
             }
-            buf.push_str(")")
+            buf.push(')')
         }
         Typ::Array(element) => {
-            buf.push_str("[");
+            buf.push('[');
             write_typ(element, c, buf);
-            buf.push_str("]");
+            buf.push(']');
         }
     }
 }
