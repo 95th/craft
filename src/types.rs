@@ -533,3 +533,28 @@ impl UnifyValue for InferTy {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::types::TypeContext;
+
+    #[test]
+    fn test_resolve_simple() {
+        let mut ctx = TypeContext::new();
+        let t = ctx.fresh_var();
+        ctx.unify(t, ctx.f64);
+        assert_eq!(ctx.resolve(t), ctx.f64);
+        assert_eq!(ctx.resolve(t), ctx.f64);
+    }
+
+    #[test]
+    fn test_resolve_function() {
+        let mut ctx = TypeContext::new();
+        let t = ctx.fresh_var();
+        let f = ctx.function([].into(), [t].into(), t);
+        let resolved = ctx.function([].into(), [ctx.f64].into(), ctx.f64);
+        ctx.unify(t, ctx.f64);
+        assert_eq!(ctx.resolve(f), resolved);
+        assert_eq!(ctx.resolve(f), resolved);
+    }
+}
