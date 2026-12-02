@@ -10,6 +10,10 @@ use crate::{
 const TRUE: u64 = 1;
 const FALSE: u64 = 0;
 
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+struct Reg(u16);
+
 struct CallFrame {
     ip: *const u8,
     sp: usize,
@@ -23,17 +27,17 @@ impl CallFrame {
             sp,
             size: 0,
         };
-        let instr = frame.read_instr();
+        let instr = frame.instr();
         debug_assert_eq!(instr, Opcode::FnStart);
-        frame.size = frame.read_u16();
+        frame.size = frame.u16();
         frame
     }
 
-    fn read_instr(&mut self) -> Opcode {
-        unsafe { std::mem::transmute(self.read_u8()) }
+    fn instr(&mut self) -> Opcode {
+        unsafe { std::mem::transmute(self.u8()) }
     }
 
-    fn read_u8(&mut self) -> u8 {
+    fn u8(&mut self) -> u8 {
         unsafe {
             let x = *self.ip;
             self.ip = self.ip.add(1);
@@ -41,7 +45,7 @@ impl CallFrame {
         }
     }
 
-    fn read_array<const N: usize>(&mut self) -> [u8; N] {
+    fn array<const N: usize>(&mut self) -> [u8; N] {
         unsafe {
             let bytes = *(self.ip as *const [u8; N]);
             self.ip = self.ip.add(N);
@@ -49,20 +53,24 @@ impl CallFrame {
         }
     }
 
-    fn read_u16(&mut self) -> u16 {
-        u16::from_ne_bytes(self.read_array())
+    fn u16(&mut self) -> u16 {
+        u16::from_ne_bytes(self.array())
     }
 
-    fn read_i32(&mut self) -> i32 {
-        i32::from_ne_bytes(self.read_array())
+    fn reg(&mut self) -> Reg {
+        Reg(self.u16())
     }
 
-    fn read_u32(&mut self) -> u32 {
-        u32::from_ne_bytes(self.read_array())
+    fn i32(&mut self) -> i32 {
+        i32::from_ne_bytes(self.array())
     }
 
-    fn read_u64(&mut self) -> u64 {
-        u64::from_ne_bytes(self.read_array())
+    fn u32(&mut self) -> u32 {
+        u32::from_ne_bytes(self.array())
+    }
+
+    fn u64(&mut self) -> u64 {
+        u64::from_ne_bytes(self.array())
     }
 
     fn jump(&mut self, offset: i32) {
@@ -106,16 +114,16 @@ impl VM {
     #[inline(never)]
     pub fn run(&mut self) -> Result<(), Error> {
         loop {
-            let instr = self.frame.read_instr();
+            let instr = self.frame.instr();
             match instr {
                 Opcode::Const => {
-                    let dest = self.frame.read_u16();
-                    let value = self.frame.read_u64();
+                    let dest = self.frame.reg();
+                    let value = self.frame.u64();
                     self.store(dest, value);
                 }
                 Opcode::String => {
-                    let dest = self.frame.read_u16();
-                    let index = self.frame.read_u64() as usize;
+                    let dest = self.frame.reg();
+                    let index = self.frame.u64() as usize;
                     let obj = if let Some(&obj) = self.string_pool.get(&index) {
                         obj
                     } else {
@@ -130,51 +138,51 @@ impl VM {
                     self.store(dest, obj);
                 }
                 Opcode::Call => {
-                    let callee = self.frame.read_u16();
+                    let callee = self.frame.reg();
                     let function = self.load(callee);
                     self.call(callee, function);
                 }
                 Opcode::CallI => {
-                    let dest = self.frame.read_u16();
-                    let function = self.frame.read_u32() as u64;
+                    let dest = self.frame.reg();
+                    let function = self.frame.u32() as u64;
                     self.call(dest, function);
                 }
                 Opcode::JumpIfTrue => {
-                    let cond = self.frame.read_u16();
-                    let offset = self.frame.read_i32();
+                    let cond = self.frame.reg();
+                    let offset = self.frame.i32();
                     let cond = self.load(cond);
                     if cond == TRUE {
                         self.frame.jump(offset);
                     }
                 }
                 Opcode::JumpIfFalse => {
-                    let cond = self.frame.read_u16();
-                    let offset = self.frame.read_i32();
+                    let cond = self.frame.reg();
+                    let offset = self.frame.i32();
                     let cond = self.load(cond);
                     if cond == FALSE {
                         self.frame.jump(offset);
                     }
                 }
                 Opcode::Jump => {
-                    let offset = self.frame.read_i32();
+                    let offset = self.frame.i32();
                     self.frame.jump(offset);
                 }
                 Opcode::Struct => {
-                    let layout = self.frame.read_u16();
-                    let dest = self.frame.read_u16();
-                    let first = self.frame.read_u16();
-                    let count = self.frame.read_u8();
+                    let layout = self.frame.u16();
+                    let dest = self.frame.reg();
+                    let first = self.frame.reg();
+                    let count = self.frame.u8();
                     self.reserve_heap(count as usize * 8);
-                    let i = self.frame.sp + first as usize;
+                    let i = self.frame.sp + first.0 as usize;
                     let args = &self.stack[i..i + count as usize];
                     let obj = self.heap.alloc_struct(args, layout);
                     self.store(dest, obj as u64);
                 }
                 Opcode::RepeatStruct => {
-                    let layout = self.frame.read_u16();
-                    let dest = self.frame.read_u16();
-                    let value = self.frame.read_u16();
-                    let count = self.frame.read_u16();
+                    let layout = self.frame.u16();
+                    let dest = self.frame.reg();
+                    let value = self.frame.reg();
+                    let count = self.frame.reg();
                     let count = self.load(count) as usize;
                     self.reserve_heap(count * 8);
                     let value = self.load(value);
@@ -183,32 +191,32 @@ impl VM {
                     self.store(dest, obj as u64);
                 }
                 Opcode::GetStructProperty => {
-                    let dest = self.frame.read_u16();
-                    let obj = self.frame.read_u16();
-                    let index = self.frame.read_u8();
+                    let dest = self.frame.reg();
+                    let obj = self.frame.reg();
+                    let index = self.frame.u8();
                     let obj = self.load(obj) as usize;
                     let value = self.heap.get_field(obj, index as usize);
                     self.store(dest, value);
                 }
                 Opcode::SetStructProperty => {
-                    let obj = self.frame.read_u16();
-                    let index = self.frame.read_u8();
-                    let value = self.frame.read_u16();
+                    let obj = self.frame.reg();
+                    let index = self.frame.u8();
+                    let value = self.frame.reg();
                     let obj = self.load(obj) as usize;
                     let value = self.load(value);
                     self.heap.set_field(obj, index as usize, value);
                 }
                 Opcode::GetStructLen => {
-                    let dest = self.frame.read_u16();
-                    let obj = self.frame.read_u16();
+                    let dest = self.frame.reg();
+                    let obj = self.frame.reg();
                     let obj = self.load(obj) as usize;
                     let value = self.heap.get_len(obj) as u64;
                     self.store(dest, value);
                 }
                 Opcode::GetStructIndex => {
-                    let dest = self.frame.read_u16();
-                    let obj = self.frame.read_u16();
-                    let index = self.frame.read_u16();
+                    let dest = self.frame.reg();
+                    let obj = self.frame.reg();
+                    let index = self.frame.reg();
                     let obj = self.load(obj) as usize;
                     let index = self.load(index) as usize;
                     if let Some(value) = self.heap.get_index(obj, index) {
@@ -219,9 +227,9 @@ impl VM {
                     }
                 }
                 Opcode::SetStructIndex => {
-                    let obj = self.frame.read_u16();
-                    let index = self.frame.read_u16();
-                    let value = self.frame.read_u16();
+                    let obj = self.frame.reg();
+                    let index = self.frame.reg();
+                    let value = self.frame.reg();
                     let obj = self.load(obj) as usize;
                     let index = self.load(index) as usize;
                     let value = self.load(value);
@@ -238,40 +246,40 @@ impl VM {
                     }
                 }
                 Opcode::PrintF64 => {
-                    let reg = self.frame.read_u16();
+                    let reg = self.frame.reg();
                     let value = self.load(reg);
                     let value = f64::from_bits(value);
                     println!("{value}");
                 }
                 Opcode::PrintI64 => {
-                    let reg = self.frame.read_u16();
+                    let reg = self.frame.reg();
                     let value = self.load(reg);
                     let value = cast!(value, i64);
                     println!("{value}");
                 }
                 Opcode::PrintU64 => {
-                    let reg = self.frame.read_u16();
+                    let reg = self.frame.reg();
                     let value = self.load(reg);
                     println!("{value}");
                 }
                 Opcode::PrintString => {
-                    let reg = self.frame.read_u16();
+                    let reg = self.frame.reg();
                     let value = self.load(reg);
                     let bytes = self.heap.data(value as usize);
                     let value = std::str::from_utf8(bytes).unwrap();
                     println!("{value}");
                 }
                 Opcode::PrintBool => {
-                    let reg = self.frame.read_u16();
+                    let reg = self.frame.reg();
                     let value = self.load(reg);
                     println!("{}", value == TRUE);
                 }
                 Opcode::PrintObj => {
-                    self.frame.read_u16();
+                    self.frame.reg();
                     println!("<object>");
                 }
                 Opcode::Assert => {
-                    let reg = self.frame.read_u16();
+                    let reg = self.frame.reg();
                     let value = self.load(reg);
                     if value != TRUE {
                         println!("assertion failed!");
@@ -279,27 +287,27 @@ impl VM {
                     }
                 }
                 Opcode::Copy => {
-                    let dest = self.frame.read_u16();
-                    let src = self.frame.read_u16();
+                    let dest = self.frame.reg();
+                    let src = self.frame.reg();
                     let value = self.load(src);
                     self.store(dest, value);
                 }
                 Opcode::Not => {
-                    let dest = self.frame.read_u16();
-                    let src = self.frame.read_u16();
+                    let dest = self.frame.reg();
+                    let src = self.frame.reg();
                     let value = self.load(src);
                     self.store(dest, (value == FALSE) as u64);
                 }
                 Opcode::F64Neg => {
-                    let dest = self.frame.read_u16();
-                    let src = self.frame.read_u16();
+                    let dest = self.frame.reg();
+                    let src = self.frame.reg();
                     let value = self.load(src);
                     let value = -f64::from_bits(value);
                     self.store(dest, value.to_bits());
                 }
                 Opcode::I64Neg => {
-                    let dest = self.frame.read_u16();
-                    let src = self.frame.read_u16();
+                    let dest = self.frame.reg();
+                    let src = self.frame.reg();
                     let value = self.load(src);
                     let value = cast!(value, i64).wrapping_neg();
                     self.store(dest, cast!(value, u64));
@@ -647,33 +655,33 @@ impl VM {
         }
     }
 
-    fn binary_operands(&mut self) -> (u16, u64, u64) {
-        let dest = self.frame.read_u16();
-        let lhs = self.frame.read_u16();
-        let rhs = self.frame.read_u16();
+    fn binary_operands(&mut self) -> (Reg, u64, u64) {
+        let dest = self.frame.reg();
+        let lhs = self.frame.reg();
+        let rhs = self.frame.reg();
         let lhs = self.load(lhs);
         let rhs = self.load(rhs);
         (dest, lhs, rhs)
     }
 
-    fn binary_imm_operands(&mut self) -> (u16, u64, u64) {
-        let dest = self.frame.read_u16();
-        let lhs = self.frame.read_u16();
-        let rhs = self.frame.read_u64();
+    fn binary_imm_operands(&mut self) -> (Reg, u64, u64) {
+        let dest = self.frame.reg();
+        let lhs = self.frame.reg();
+        let rhs = self.frame.u64();
         let lhs = self.load(lhs);
         (dest, lhs, rhs)
     }
 
-    fn load(&self, reg: u16) -> u64 {
-        self.stack[self.frame.sp + reg as usize]
+    fn load(&self, reg: Reg) -> u64 {
+        self.stack[self.frame.sp + reg.0 as usize]
     }
 
-    fn store(&mut self, reg: u16, value: u64) {
-        self.stack[self.frame.sp + reg as usize] = value;
+    fn store(&mut self, reg: Reg, value: u64) {
+        self.stack[self.frame.sp + reg.0 as usize] = value;
     }
 
-    fn call(&mut self, dest: u16, function: u64) {
-        let sp = self.frame.sp + dest as usize;
+    fn call(&mut self, dest: Reg, function: u64) {
+        let sp = self.frame.sp + dest.0 as usize;
         self.frames.push(std::mem::replace(
             &mut self.frame,
             CallFrame::new(&self.code, function as usize, sp),
