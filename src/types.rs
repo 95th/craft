@@ -355,7 +355,7 @@ impl TypeContext {
             Typ::Unknown(..) | Typ::TypeParam(..) => {
                 unreachable!("Cannot normalize an unknown type.")
             }
-            _ => typ,
+            t => self.intern(t),
         }
     }
 
