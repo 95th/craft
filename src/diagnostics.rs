@@ -34,9 +34,8 @@ impl Diagnostics {
         for d in self.diagnostics.iter() {
             let start = find_line(&lines, d.span.start as usize);
             let end = find_line(&lines, d.span.end as usize);
-            let mut line_number = start + 1;
             let mut i = d.span.start as usize;
-            for &(start_index, line) in lines[start..=end].iter() {
+            for (&(start_index, line), line_number) in lines[start..=end].iter().zip(start + 1..) {
                 println!();
                 println!("{line_number:5} | {line}");
                 print!("      | ");
@@ -47,7 +46,6 @@ impl Diagnostics {
                     print!("^");
                 }
                 i = start_index + line.len() + 1;
-                line_number += 1;
             }
             println!(" {}", d.message);
         }

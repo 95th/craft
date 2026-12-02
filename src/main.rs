@@ -35,6 +35,13 @@ enum Error {
 
 type FxIndexMap<K, V> = IndexMap<K, V, FxBuildHasher>;
 
+#[cfg(not(debug_assertions))]
+type P<T> = std::rc::Rc<T>;
+
+/// Easier to debug. Rc doesn't show elements in debugger.
+#[cfg(debug_assertions)]
+type P<T> = Box<T>;
+
 #[inline(always)]
 fn stack_safe<T>(f: impl FnOnce() -> T) -> T {
     stacker::maybe_grow(32 * 1024, 1024 * 1024, f)
@@ -1875,7 +1882,6 @@ mod tests {
 
             fn bar(n: u64) -> u64 { n + 1 }
 
-
             let x = if 1 == 2 { foo } else { bar };
             print(x(20));
         "#;
@@ -1888,7 +1894,6 @@ mod tests {
             fn foo<T, U>(t: T) -> T { t }
 
             fn bar(n: u64) -> u64 { n + 1 }
-
 
             let x = if 1 == 2 { foo::<u64, ()> } else { bar };
             print(x(20));

@@ -154,7 +154,7 @@ impl<'a> Codegen<'a> {
             if let Some(&(ir_start, ir_end)) = reg_groups.get(&ir_reg) {
                 let len = (ir_end - ir_start + 1) as usize;
 
-                let start_reg = if let Some(highest_used) = live.iter_ones().rev().next() {
+                let start_reg = if let Some(highest_used) = live.iter_ones().next_back() {
                     highest_used + 1
                 } else {
                     live.len()
@@ -198,17 +198,13 @@ impl<'a> Codegen<'a> {
         for block in self.ir.reachable_postorder(self.curr_fn) {
             for stmt in self.ir.basic_blocks[block].statements.iter() {
                 match *stmt {
-                    ir::Statement::Assign { ref value, .. } => match value {
-                        ir::RValue::Struct { fields, .. } => {
-                            if let Some(start) = fields.first().copied() {
-                                let end = fields.last().copied().unwrap_or(start);
-                                for reg in start..=end {
-                                    out.insert(reg, (start, end));
-                                }
+                    ir::Statement::Assign { ref value, .. } => if let ir::RValue::Struct { fields, .. } = value
+                        && let Some(start) = fields.first().copied() {
+                            let end = fields.last().copied().unwrap_or(start);
+                            for reg in start..=end {
+                                out.insert(reg, (start, end));
                             }
-                        }
-                        _ => {}
-                    },
+                        },
                     ir::Statement::Call {
                         return_reg,
                         ref args,
@@ -306,7 +302,7 @@ impl<'a> Codegen<'a> {
             ir::Statement::Param { .. } => {}
             ir::Statement::Print(operand, typ) => {
                 let value = self.gen_operand(operand);
-                match self.tcx.types.probe_value(typ) {
+                match self.tcx.types.shallow_resolve(typ) {
                     Typ::F64 => self.code.op_print_f64(value),
                     Typ::I64 => self.code.op_print_i64(value),
                     Typ::U64 => self.code.op_print_u64(value),

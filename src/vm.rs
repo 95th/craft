@@ -225,7 +225,7 @@ impl VM {
                     let obj = self.load(obj) as usize;
                     let index = self.load(index) as usize;
                     let value = self.load(value);
-                    if !self.heap.set_index(obj, index as usize, value) {
+                    if !self.heap.set_index(obj, index, value) {
                         eprintln!("Array index out of bounds");
                         return Err(Error::Runtime);
                     }

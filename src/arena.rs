@@ -44,7 +44,7 @@ impl<T> Eq for Id<T> {}
 
 impl<T> PartialOrd for Id<T> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        self.idx.partial_cmp(&other.idx)
+        Some(self.cmp(other))
     }
 }
 
@@ -62,12 +62,10 @@ impl<T> Hash for Id<T> {
 
 impl<T> Clone for Id<T> {
     fn clone(&self) -> Self {
-        Self {
-            idx: self.idx,
-            ph: PhantomData,
-        }
+        *self
     }
 }
+
 impl<T> Copy for Id<T> {}
 
 pub struct Arena<T> {
