@@ -174,7 +174,7 @@ pub enum Type {
         name: StrId,
         typ_args: Option<Box<[TypeId]>>,
     },
-    FnType {
+    Fn {
         params: Box<[TypeId]>,
         ret: Option<TypeId>,
     },

@@ -266,7 +266,7 @@ fn fn_declaration(p: &mut Parser) -> StmtId {
             name,
             type_params,
             params: params.into(),
-            return_typ: return_typ,
+            return_typ,
             body,
         })),
         start.to(p.prev_span),
@@ -402,7 +402,7 @@ fn fn_typ(p: &mut Parser) -> TypeId {
         None
     };
     p.ast.types.alloc(
-        Type::FnType {
+        Type::Fn {
             params: params.into(),
             ret,
         },
@@ -977,8 +977,8 @@ fn closure(p: &mut Parser) -> ExprId {
     let body = block_expr(p);
     p.ast.exprs.alloc(
         Expr::Closure(Box::new(Closure {
-            params: params.into(),
-            return_typ: return_typ,
+            params,
+            return_typ,
             body,
         })),
         start.to(p.prev_span),

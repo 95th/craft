@@ -242,7 +242,7 @@ pub enum GcRoot {
 }
 
 #[derive(Clone, Copy)]
-#[repr(packed)]
+#[repr(C, packed)]
 struct ObjHeader {
     forwarded: bool,
     layout: LayoutId,
