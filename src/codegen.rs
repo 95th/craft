@@ -198,14 +198,13 @@ impl<'a> Codegen<'a> {
         for block in self.ir.reachable_postorder(self.curr_fn) {
             for stmt in self.ir.basic_blocks[block].statements.iter() {
                 match *stmt {
-                    ir::Statement::Assign { ref value, .. } => if let ir::RValue::Struct { fields, .. } = value {
-                        if let Some(start) = fields.first().copied() {
+                    ir::Statement::Assign { ref value, .. } => if let ir::RValue::Struct { fields, .. } = value
+                        && let Some(start) = fields.first().copied() {
                             let end = fields.last().copied().unwrap_or(start);
                             for reg in start..=end {
                                 out.insert(reg, (start, end));
                             }
-                        }
-                    },
+                        },
                     ir::Statement::Call {
                         return_reg,
                         ref args,

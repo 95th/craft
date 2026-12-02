@@ -533,7 +533,7 @@ fn bind_typ(b: &mut Binder, node: TypeId) {
                 }
             }
         }
-        Type::FnType { ref params, ret } => {
+        Type::Fn { ref params, ret } => {
             for p in params {
                 bind_typ(b, *p);
             }

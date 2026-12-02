@@ -219,12 +219,12 @@ impl TypeContext {
             return true;
         }
         match (self.arena[a].clone(), self.arena[b].clone()) {
-            (Typ::Tuple(a), Typ::Tuple(b)) => self.can_unify_list(a, b),
+            (Typ::Tuple(a), Typ::Tuple(b)) => self.can_unify_list(&a, &b),
             (Typ::Fn(a), Typ::Fn(b)) => {
-                self.can_unify_list(a.params, b.params) && self.can_unify(a.ret, b.ret)
+                self.can_unify_list(&a.params, &b.params) && self.can_unify(a.ret, b.ret)
             }
             (Typ::Named(a), Typ::Named(b)) => {
-                a.name == b.name && self.can_unify_list(a.type_params, b.type_params)
+                a.name == b.name && self.can_unify_list(&a.type_params, &b.type_params)
             }
             (Typ::Array(a), Typ::Array(b)) => self.can_unify(a, b),
             (Typ::Unknown(..), Typ::Unknown(..)) => true,
@@ -249,13 +249,13 @@ impl TypeContext {
             self.shallow_resolve(a).clone(),
             self.shallow_resolve(b).clone(),
         ) {
-            (Typ::Tuple(a), Typ::Tuple(b)) => self.unify_list(a, b),
+            (Typ::Tuple(a), Typ::Tuple(b)) => self.unify_list(&a, &b),
             (Typ::Fn(a), Typ::Fn(b)) => {
-                self.unify_list(a.type_params, b.type_params);
-                self.unify_list(a.params, b.params);
+                self.unify_list(&a.type_params, &b.type_params);
+                self.unify_list(&a.params, &b.params);
                 self.unify(a.ret, b.ret)
             }
-            (Typ::Named(a), Typ::Named(b)) => self.unify_list(a.type_params, b.type_params),
+            (Typ::Named(a), Typ::Named(b)) => self.unify_list(&a.type_params, &b.type_params),
             (Typ::Array(a), Typ::Array(b)) => self.unify(a, b),
             (Typ::Unknown(a, InferConstraint::Any), Typ::Unknown(b, InferConstraint::Any))
             | (Typ::Unknown(a, InferConstraint::Int), Typ::Unknown(b, InferConstraint::Int)) => {
@@ -387,7 +387,7 @@ impl TypeContext {
         buf
     }
 
-    fn can_unify_list(&mut self, expected: P<[TypId]>, actual: P<[TypId]>) -> bool {
+    fn can_unify_list(&mut self, expected: &[TypId], actual: &[TypId]) -> bool {
         expected.len() == actual.len()
             && expected
                 .iter()
@@ -395,7 +395,7 @@ impl TypeContext {
                 .all(|(a, b)| self.can_unify(*a, *b))
     }
 
-    fn unify_list(&mut self, expected: P<[TypId]>, actual: P<[TypId]>) {
+    fn unify_list(&mut self, expected: &[TypId], actual: &[TypId]) {
         expected
             .iter()
             .zip(actual.iter())

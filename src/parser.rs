@@ -402,7 +402,7 @@ fn fn_typ(p: &mut Parser) -> TypeId {
         None
     };
     p.ast.types.alloc(
-        Type::FnType {
+        Type::Fn {
             params: params.into(),
             ret,
         },

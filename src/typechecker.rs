@@ -469,7 +469,7 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
             let prev_diverges = std::mem::take(&mut c.diverges);
             let then_clause_typ = check_expr(c, then_clause);
             let then_diverges = std::mem::take(&mut c.diverges);
-            
+
             if let Some(else_clause) = else_clause {
                 let else_clause_typ = check_expr(c, else_clause);
                 let else_diverges = c.diverges;
@@ -684,7 +684,7 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
 
 fn check_typ(c: &mut TypeChecker, node: TypeId) -> TypId {
     match c.ast.types[node] {
-        Type::FnType { ref params, ret } => {
+        Type::Fn { ref params, ret } => {
             let params = params.iter().map(|t| check_typ(c, *t)).collect();
             let ret = ret.map(|t| check_typ(c, t)).unwrap_or(c.types.unit);
             c.types.function([].into(), params, ret)
