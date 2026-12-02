@@ -808,7 +808,7 @@ impl FnRegistry {
             }
             type_params
                 .iter()
-                .map(|t| tcx.types.normalize(*subst.get(t).unwrap_or(t)))
+                .map(|t| tcx.types.resolve(*subst.get(t).unwrap_or(t)))
                 .collect()
         } else {
             Vec::new()

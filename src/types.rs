@@ -332,28 +332,28 @@ impl TypeContext {
         }
     }
 
-    pub fn normalize(&mut self, typ: TypId) -> TypId {
+    pub fn resolve(&mut self, typ: TypId) -> TypId {
         match self.shallow_resolve(typ).clone() {
             Typ::Named(t) => {
-                let type_params = t.type_params.iter().map(|t| self.normalize(*t)).collect();
+                let type_params = t.type_params.iter().map(|t| self.resolve(*t)).collect();
                 self.named(t.name, type_params)
             }
             Typ::Fn(f) => {
-                let type_params = f.type_params.iter().map(|t| self.normalize(*t)).collect();
-                let params = f.params.iter().map(|t| self.normalize(*t)).collect();
-                let ret = self.normalize(f.ret);
+                let type_params = f.type_params.iter().map(|t| self.resolve(*t)).collect();
+                let params = f.params.iter().map(|t| self.resolve(*t)).collect();
+                let ret = self.resolve(f.ret);
                 self.function(type_params, params, ret)
             }
             Typ::Tuple(fields) => {
-                let fields = fields.iter().map(|t| self.normalize(*t)).collect();
+                let fields = fields.iter().map(|t| self.resolve(*t)).collect();
                 self.tuple(fields)
             }
             Typ::Array(t) => {
-                let t = self.normalize(t);
+                let t = self.resolve(t);
                 self.array(t)
             }
             Typ::Unknown(..) | Typ::TypeParam(..) => {
-                unreachable!("Cannot normalize an unknown type.")
+                unreachable!("Cannot resolve an unknown type.")
             }
             t => self.intern(t),
         }
