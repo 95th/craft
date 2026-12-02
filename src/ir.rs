@@ -101,10 +101,7 @@ impl<'a> Lowering<'a> {
             ast::Stmt::TupleStruct(..) => {
                 let symbol = self.ast.stmts.type_binding(function);
                 let typ = self.tcx.symbol_types[&symbol].clone();
-                let Typ::Named(t) = self.tcx.types.shallow_resolve(typ) else {
-                    unreachable!()
-                };
-                let properties = self.tcx.tuple_struct_properties[&t.name].clone();
+                let properties = self.tcx.types.get_tuple_fields(typ);
                 let mut fields = Vec::with_capacity(properties.len());
                 let mut ref_map = BitVec::with_capacity(properties.len());
                 for &typ in properties.iter() {
@@ -374,17 +371,15 @@ impl<'a> Lowering<'a> {
             }
             ast::Expr::Struct(ref s) => {
                 let symbol = self.ast.exprs.value_binding(expr);
-                let typ = self.tcx.symbol_types[&symbol];
-                let Typ::Named(t) = self.tcx.types.shallow_resolve(typ) else {
-                    unreachable!();
-                };
-                let properties = self.tcx.struct_properties[&t.name].clone();
+                let struct_typ = self.tcx.symbol_types[&symbol];
+                let properties: Vec<_> =
+                    self.tcx.types.get_struct_field_names(struct_typ).collect();
                 let regs: Vec<_> = properties
-                    .keys()
+                    .iter()
                     .map(|name| self.new_reg_for_expr(s.fields[name]))
                     .collect();
                 let mut ref_map = BitVec::with_capacity(properties.len());
-                for (i, name) in properties.keys().enumerate() {
+                for (i, name) in properties.iter().enumerate() {
                     let field = s.fields[name];
                     self.lower_expr_into(regs[i], field);
                     ref_map.push(self.has_ref_typ(field));
@@ -401,9 +396,11 @@ impl<'a> Lowering<'a> {
                 let obj_typ = self.tcx.expr_types[&obj];
                 let reg = self.lower_expr(obj);
                 match self.resolve_typ(obj_typ) {
-                    Typ::Named(t) => {
-                        let index = self.tcx.struct_properties[&t.name]
-                            .get_index_of(&name)
+                    Typ::Named(..) => {
+                        let index = self
+                            .tcx
+                            .types
+                            .get_struct_field_index(obj_typ, name)
                             .unwrap();
                         self.store_value(
                             dest,
@@ -644,12 +641,7 @@ impl<'a> Lowering<'a> {
             }
             ast::Expr::StructField { obj, name } => {
                 let typ = self.tcx.expr_types[&obj];
-                let Typ::Named(t) = self.resolve_typ(typ) else {
-                    unreachable!();
-                };
-                let index = self.tcx.struct_properties[&t.name]
-                    .get_index_of(&name)
-                    .unwrap() as u16;
+                let index = self.tcx.types.get_struct_field_index(typ, name).unwrap() as u16;
                 let obj = self.lower_expr(obj);
                 Place::Field(obj, index)
             }

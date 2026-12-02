@@ -1,11 +1,11 @@
-use std::rc::Rc;
-
 use ena::unify::{InPlaceUnificationTable, NoError, UnifyKey, UnifyValue};
 use rustc_hash::FxHashMap;
 
 use crate::{
+    FxIndexMap, P,
     arena::{Arena, Id},
     bind::SymbolId,
+    interner::StrId,
 };
 
 pub type TypId = Id<Typ>;
@@ -13,7 +13,7 @@ pub type TypId = Id<Typ>;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Typ {
     Never,
-    Unknown(InferId, InferConstaint),
+    Unknown(InferId, InferConstraint),
     Unit,
     Bool,
     F64,
@@ -23,27 +23,39 @@ pub enum Typ {
     Named(NamedTy),
     TypeParam(SymbolId),
     Fn(FnTy),
-    Tuple(Rc<[TypId]>),
+    Tuple(P<[TypId]>),
     Array(TypId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FnTy {
-    pub type_params: Rc<[TypId]>,
-    pub params: Rc<[TypId]>,
+    pub type_params: P<[TypId]>,
+    pub params: P<[TypId]>,
     pub ret: TypId,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NamedTy {
     pub name: SymbolId,
-    pub type_params: Rc<[TypId]>,
+    pub type_params: P<[TypId]>,
+}
+
+struct StructDef {
+    typ: TypId,
+    fields: FxIndexMap<StrId, TypId>,
+}
+
+struct TupleStructDef {
+    typ: TypId,
+    fields: P<[TypId]>,
 }
 
 pub struct TypeContext {
     arena: Arena<Typ>,
     infer: InPlaceUnificationTable<InferId>,
     interner: FxHashMap<Typ, TypId>,
+    structs: FxHashMap<SymbolId, StructDef>,
+    tuples: FxHashMap<SymbolId, TupleStructDef>,
 
     pub bool: TypId,
     pub f64: TypId,
@@ -60,6 +72,9 @@ impl TypeContext {
             arena: Arena::new(),
             infer: InPlaceUnificationTable::new(),
             interner: FxHashMap::default(),
+            structs: FxHashMap::default(),
+            tuples: FxHashMap::default(),
+
             bool: TypId::MAX,
             f64: TypId::MAX,
             i64: TypId::MAX,
@@ -80,7 +95,7 @@ impl TypeContext {
         ctx
     }
 
-    pub fn tuple(&mut self, fields: Rc<[TypId]>) -> TypId {
+    pub fn tuple(&mut self, fields: P<[TypId]>) -> TypId {
         self.intern(Typ::Tuple(fields))
     }
 
@@ -88,7 +103,7 @@ impl TypeContext {
         self.intern(Typ::Array(element_typ))
     }
 
-    pub fn function(&mut self, type_params: Rc<[TypId]>, params: Rc<[TypId]>, ret: TypId) -> TypId {
+    pub fn function(&mut self, type_params: P<[TypId]>, params: P<[TypId]>, ret: TypId) -> TypId {
         self.intern(Typ::Fn(FnTy {
             type_params,
             params,
@@ -96,7 +111,7 @@ impl TypeContext {
         }))
     }
 
-    pub fn named(&mut self, name: SymbolId, type_params: Rc<[TypId]>) -> TypId {
+    pub fn named(&mut self, name: SymbolId, type_params: P<[TypId]>) -> TypId {
         self.intern(Typ::Named(NamedTy { name, type_params }))
     }
 
@@ -106,19 +121,82 @@ impl TypeContext {
 
     pub fn fresh_var(&mut self) -> TypId {
         let var = self.infer.new_key(InferTy::Unknown);
-        self.arena.alloc(Typ::Unknown(var, InferConstaint::Any))
+        self.arena.alloc(Typ::Unknown(var, InferConstraint::Any))
     }
 
     pub fn fresh_int_var(&mut self) -> TypId {
         let var = self.infer.new_key(InferTy::Unknown);
-        self.arena.alloc(Typ::Unknown(var, InferConstaint::Int))
+        self.arena.alloc(Typ::Unknown(var, InferConstraint::Int))
+    }
+
+    pub fn add_struct(&mut self, name: SymbolId, typ: TypId, fields: FxIndexMap<StrId, TypId>) {
+        let prev = self.structs.insert(name, StructDef { typ, fields });
+        debug_assert!(prev.is_none());
+    }
+
+    pub fn add_tuple_struct(&mut self, name: SymbolId, typ: TypId, fields: P<[TypId]>) {
+        let prev = self.tuples.insert(name, TupleStructDef { typ, fields });
+        debug_assert!(prev.is_none());
+    }
+
+    pub fn get_struct_field_names(&mut self, typ: TypId) -> impl Iterator<Item = StrId> {
+        let Typ::Named(t) = self.shallow_resolve(typ).clone() else {
+            unreachable!()
+        };
+        self.structs[&t.name].fields.keys().copied()
+    }
+
+    pub fn get_tuple_fields(&mut self, typ: TypId) -> P<[TypId]> {
+        let Typ::Named(t) = self.shallow_resolve(typ).clone() else {
+            unreachable!()
+        };
+        self.tuples[&t.name].fields.clone()
+    }
+
+    pub fn get_struct_field_typ(&mut self, typ: TypId, field: StrId) -> Option<TypId> {
+        let Typ::Named(t) = self.shallow_resolve(typ).clone() else {
+            return None;
+        };
+        let field_typ = *self.structs[&t.name].fields.get(&field)?;
+        let struct_typ = self.structs[&t.name].typ;
+        let Typ::Named(decl) = self.shallow_resolve(struct_typ) else {
+            unreachable!()
+        };
+        let mut subst = FxHashMap::default();
+        for (par, arg) in decl.type_params.iter().zip(t.type_params.iter()) {
+            subst.insert(*par, *arg);
+        }
+        Some(self.substitute(field_typ, &subst))
+    }
+
+    pub fn get_struct_field_index(&mut self, typ: TypId, field: StrId) -> Option<usize> {
+        let Typ::Named(t) = self.shallow_resolve(typ).clone() else {
+            return None;
+        };
+        self.structs[&t.name].fields.get_index_of(&field)
+    }
+
+    pub fn get_tuple_field_typ(&mut self, typ: TypId, field: usize) -> Option<TypId> {
+        let Typ::Named(t) = self.shallow_resolve(typ).clone() else {
+            return None;
+        };
+        let field_typ = *self.tuples[&t.name].fields.get(field)?;
+        let tuple_typ = self.tuples[&t.name].typ;
+        let Typ::Named(decl) = self.shallow_resolve(tuple_typ) else {
+            unreachable!()
+        };
+        let mut subst = FxHashMap::default();
+        for (par, arg) in decl.type_params.iter().zip(t.type_params.iter()) {
+            subst.insert(*par, *arg);
+        }
+        Some(self.substitute(field_typ, &subst))
     }
 
     pub fn get(&self, typ: TypId) -> &Typ {
         &self.arena[typ]
     }
 
-    pub fn get_type_params(&mut self, typ: TypId) -> Option<Rc<[TypId]>> {
+    pub fn get_type_params(&mut self, typ: TypId) -> Option<P<[TypId]>> {
         match self.shallow_resolve(typ) {
             Typ::Fn(t) if !t.type_params.is_empty() => Some(t.type_params.clone()),
             Typ::Named(t) if !t.type_params.is_empty() => Some(t.type_params.clone()),
@@ -152,8 +230,8 @@ impl TypeContext {
             (Typ::Unknown(..), Typ::Unknown(..)) => true,
             (Typ::Unknown(_, constraint), known) | (known, Typ::Unknown(_, constraint)) => {
                 match constraint {
-                    InferConstaint::Any => true,
-                    InferConstaint::Int => matches!(known, Typ::I64 | Typ::U64),
+                    InferConstraint::Any => true,
+                    InferConstraint::Int => matches!(known, Typ::I64 | Typ::U64),
                 }
             }
             _ => false,
@@ -173,18 +251,26 @@ impl TypeContext {
         ) {
             (Typ::Tuple(a), Typ::Tuple(b)) => self.unify_list(a, b),
             (Typ::Fn(a), Typ::Fn(b)) => {
+                self.unify_list(a.type_params, b.type_params);
                 self.unify_list(a.params, b.params);
                 self.unify(a.ret, b.ret)
             }
             (Typ::Named(a), Typ::Named(b)) => self.unify_list(a.type_params, b.type_params),
             (Typ::Array(a), Typ::Array(b)) => self.unify(a, b),
-            (Typ::Unknown(a, ..), Typ::Unknown(b, ..)) => {
+            (Typ::Unknown(a, InferConstraint::Any), Typ::Unknown(b, InferConstraint::Any))
+            | (Typ::Unknown(a, InferConstraint::Int), Typ::Unknown(b, InferConstraint::Int)) => {
                 self.infer.union(a, b);
             }
-            (Typ::Unknown(a, _), _) => {
+            (Typ::Unknown(a, InferConstraint::Any), _) => {
                 self.infer.union_value(a, InferTy::Known(b));
             }
-            (_, Typ::Unknown(b, _)) => {
+            (_, Typ::Unknown(b, InferConstraint::Any)) => {
+                self.infer.union_value(b, InferTy::Known(a));
+            }
+            (Typ::Unknown(a, InferConstraint::Int), _) => {
+                self.infer.union_value(a, InferTy::Known(b));
+            }
+            (_, Typ::Unknown(b, InferConstraint::Int)) => {
                 self.infer.union_value(b, InferTy::Known(a));
             }
             _ => {}
@@ -204,7 +290,10 @@ impl TypeContext {
     }
 
     pub fn substitute(&mut self, typ: TypId, subst: &FxHashMap<TypId, TypId>) -> TypId {
-        match self.shallow_resolve(typ).clone() {
+        if let Some(&subst_typ) = subst.get(&typ) {
+            return subst_typ;
+        }
+        match self.get(typ).clone() {
             Typ::Fn(t) => {
                 let type_params = t
                     .type_params
@@ -235,7 +324,10 @@ impl TypeContext {
                 let t = self.substitute(t, subst);
                 self.array(t)
             }
-            Typ::TypeParam(_) => subst.get(&typ).copied().unwrap_or(typ),
+            Typ::Unknown(var, ..) => match self.infer.probe_value(var) {
+                InferTy::Known(typ) => self.substitute(typ, subst),
+                InferTy::Unknown => typ,
+            },
             _ => typ,
         }
     }
@@ -295,7 +387,7 @@ impl TypeContext {
         buf
     }
 
-    fn can_unify_list(&mut self, expected: Rc<[TypId]>, actual: Rc<[TypId]>) -> bool {
+    fn can_unify_list(&mut self, expected: P<[TypId]>, actual: P<[TypId]>) -> bool {
         expected.len() == actual.len()
             && expected
                 .iter()
@@ -303,7 +395,7 @@ impl TypeContext {
                 .all(|(a, b)| self.can_unify(*a, *b))
     }
 
-    fn unify_list(&mut self, expected: Rc<[TypId]>, actual: Rc<[TypId]>) {
+    fn unify_list(&mut self, expected: P<[TypId]>, actual: P<[TypId]>) {
         expected
             .iter()
             .zip(actual.iter())
@@ -377,8 +469,8 @@ impl TypeContext {
             Typ::I64 => buf.push_str("i64"),
             Typ::U64 => buf.push_str("u64"),
             Typ::String => buf.push_str("string"),
-            Typ::Unknown(_, InferConstaint::Int) => buf.push_str("UnknownInt"),
-            Typ::Unknown(_, InferConstaint::Any) => buf.push_str("Unknown"),
+            Typ::Unknown(_, InferConstraint::Int) => buf.push_str("UnknownInt"),
+            Typ::Unknown(_, InferConstraint::Any) => buf.push_str("Unknown"),
             Typ::Never => buf.push_str("never"),
             Typ::Tuple(types) => {
                 buf.push_str("(");
@@ -406,7 +498,7 @@ pub enum InferTy {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum InferConstaint {
+pub enum InferConstraint {
     Any,
     Int,
 }
