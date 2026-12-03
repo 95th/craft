@@ -7,6 +7,7 @@ use crate::{
     arena::{Arena, Id},
     ast,
     bind::{SymbolId, SymbolKind},
+    capture::ClosureCapture,
     interner::StrId,
     typechecker::TyCtxt,
     types::{Typ, TypId},
@@ -31,6 +32,7 @@ pub struct Lowering<'a> {
     reg_maps: FxHashMap<BasicBlockId, BitVec>,
     fn_registry: FnRegistry,
     subst: FxHashMap<TypId, TypId>,
+    captures: FxHashMap<ast::ExprId, FxHashSet<SymbolId>>,
 }
 
 impl<'a> Lowering<'a> {
@@ -48,10 +50,13 @@ impl<'a> Lowering<'a> {
             reg_maps: FxHashMap::default(),
             fn_registry: FnRegistry::new(),
             subst: FxHashMap::default(),
+            captures: FxHashMap::default(),
         }
     }
 
     pub fn lower(mut self, stmts: &[ast::StmtId]) -> Ir {
+        self.captures = ClosureCapture::new(self.ast, self.tcx).collect(stmts);
+
         let main = self.create_block();
         self.current_block = main;
         for &stmt in stmts {

@@ -1,6 +1,8 @@
 mod arena;
 mod ast;
+mod ast_visitor;
 mod bind;
+mod capture;
 mod chunk;
 mod codegen;
 mod diagnostics;
@@ -2386,6 +2388,43 @@ mod tests {
             s();
             y = 10;
             s();
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    #[should_panic(expected = "not yet implemented")]
+    fn test_closure_nested_capture() {
+        let source = r#"
+            let y = 20;
+            let s = || {
+                print(y);
+                let x = || {
+                    print(y);
+                };
+                x
+            };
+            s()();
+            y = 10;
+            s()();
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    #[should_panic(expected = "not yet implemented")]
+    fn test_closure_nested_capture_no_outer() {
+        let source = r#"
+            let y = 20;
+            let s = || {
+                let x = || {
+                    print(y);
+                };
+                x
+            };
+            s()();
+            y = 10;
+            s()();
         "#;
         run_ok(source);
     }
