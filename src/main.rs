@@ -2492,6 +2492,7 @@ mod tests {
         "#;
         run_ok(source);
     }
+
     #[test]
     fn test_const_prop_for_fn_branches() {
         let source = r#"
@@ -2503,6 +2504,23 @@ mod tests {
             let c = if 1 > 2 { a } else { b };
             let d = c;
             d();
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_const_prop_for_fn_in_a_closure() {
+        let source = r#"
+            fn foo() {}
+
+            let x = || {
+                let a = foo;
+                let b = a;
+                let c = b;
+                let d = c;
+                d();
+            };
+            x();
         "#;
         run_ok(source);
     }
