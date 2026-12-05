@@ -46,7 +46,10 @@ impl Heap {
 
     pub fn get_len(&self, obj: usize) -> u32 {
         let header = self.storage.header(obj);
-        debug_assert_matches!(self.layouts.of(header.layout), Layout::Array(..));
+        debug_assert_matches!(
+            self.layouts.of(header.layout),
+            Layout::Array(..) | Layout::Struct(..)
+        );
         header.len_bytes / 8
     }
 

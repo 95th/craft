@@ -11,7 +11,7 @@ pub enum Opcode {
     Const,
     String,
 
-    // Operand_Callee
+    // Operand_Callee + u8_Count
     Call,
     // Operand_Dest + u32 FnAddress
     CallI,
@@ -194,9 +194,10 @@ impl Code {
         self.write_u64(value);
     }
 
-    pub fn op_call(&mut self, callee: Reg) {
+    pub fn op_call(&mut self, callee: Reg, arg_count: u8) {
         self.op(Call);
         self.write_u16(callee);
+        self.write_u8(arg_count);
     }
 
     pub fn op_call_imm(&mut self, dest: Reg, callee: u32) {
@@ -457,7 +458,8 @@ impl<'a> Disassembler<'a> {
                 }
                 Call => {
                     let callee = self.read_u16();
-                    println!(" r{callee}");
+                    let arg_count = self.read_u8();
+                    println!(" r{callee}({arg_count} args)");
                 }
                 CallI => {
                     let dest = self.read_u16();

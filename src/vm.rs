@@ -139,8 +139,15 @@ impl VM {
                 }
                 Opcode::Call => {
                     let callee = self.frame.reg();
-                    let function = self.load(callee);
+                    let arg_count = self.frame.u8() as usize;
+                    let function_obj = self.load(callee) as usize;
+                    let function = self.heap.get_field(function_obj, 0);
                     self.call(callee, function);
+                    let len = self.heap.get_len(function_obj) as usize;
+                    for i in 1..len {
+                        self.stack[self.frame.sp + arg_count + i] =
+                            self.heap.get_field(function_obj, i);
+                    }
                 }
                 Opcode::CallI => {
                     let dest = self.frame.reg();
@@ -729,10 +736,9 @@ fn test_run() {
 
     let mut code = Code::new();
     let main = code.start_function();
-    let fib_ref = code.len() + 3;
-    code.op_const(0, 0);
     code.op_const(1, 35);
-    code.op_call(0);
+    let fib_ref = code.len() + 3;
+    code.op_call_imm(0, 0);
     code.op_print_u64(0);
     code.op_return();
 

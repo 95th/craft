@@ -1,6 +1,8 @@
 mod arena;
 mod ast;
+mod ast_visitor;
 mod bind;
+mod capture;
 mod chunk;
 mod codegen;
 mod diagnostics;
@@ -2361,7 +2363,6 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "not yet implemented")]
     fn test_closure_parsing() {
         let source = r#"
             let y = 20;
@@ -2376,8 +2377,19 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "not yet implemented")]
-    fn test_closure_parsing_no_args() {
+    fn test_closure_no_capture() {
+        let source = r#"
+            let s = |x: u64| {
+                print(x);
+            };
+            s(1);
+            s(2);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_closure_no_args() {
         let source = r#"
             let y = 20;
             let s = || {
@@ -2391,7 +2403,74 @@ mod tests {
     }
 
     #[test]
-    fn test_closure_parsing_no_args_fail_typecheck() {
+    fn test_closure_and_fn_mix() {
+        let source = r#"
+            let y = 20;
+            let s = || {
+                print(y);
+            };
+            fn foo() {
+                print(1000);
+            }
+            let f = if foo != foo { foo } else { s };
+            f();
+            y = 10;
+            f();
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_closure_in_loop() {
+        let source = r#"
+            let arr = [|| { 0 }; 5];
+            for (let i = 0; i < 5; i += 1) {
+                arr[i] = || { i };
+            }
+            for (let i = 0; i < 5; i += 1) {
+                assert(arr[i]() == 5);
+            }
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_closure_nested_capture() {
+        let source = r#"
+            let y = 20;
+            let s = || {
+                print(y);
+                let x = || {
+                    print(y);
+                };
+                x
+            };
+            s()();
+            y = 10;
+            s()();
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_closure_nested_capture_no_outer() {
+        let source = r#"
+            let y = 20;
+            let s = || {
+                let x = || {
+                    print(y);
+                };
+                x
+            };
+            s()();
+            y = 10;
+            s()();
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_closure_no_args_fail_typecheck() {
         let source = r#"
             let y = 20;
             let s = || {
@@ -2400,5 +2479,33 @@ mod tests {
             s(11);
         "#;
         run_err(source, Error::TypeCheck);
+    }
+
+    #[test]
+    fn test_const_prop_for_fn() {
+        let source = r#"
+            fn foo() {}
+
+            let a = foo;
+            let b = a;
+            let c = b;
+            let d = c;
+            d();
+        "#;
+        run_ok(source);
+    }
+    #[test]
+    fn test_const_prop_for_fn_branches() {
+        let source = r#"
+            fn foo() { print(1); }
+            fn bar() { print(2); }
+
+            let a = foo;
+            let b = bar;
+            let c = if 1 > 2 { a } else { b };
+            let d = c;
+            d();
+        "#;
+        run_ok(source);
     }
 }

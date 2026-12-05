@@ -23,6 +23,10 @@ pub fn optimize(ir: &mut ir::Ir) {
     for f in functions {
         optimize_function(ir, f);
     }
+    let closures: Vec<_> = ir.closures.values().copied().collect();
+    for f in closures {
+        optimize_function(ir, f);
+    }
 }
 
 fn optimize_function(ir: &mut ir::Ir, function: ir::BasicBlockId) {

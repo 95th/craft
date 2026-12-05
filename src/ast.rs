@@ -28,6 +28,7 @@ impl AstNodes {
 
 #[derive(Debug)]
 pub enum Expr {
+    Unit,
     Bool(bool),
     Number(f64),
     Int(i128),
@@ -86,7 +87,6 @@ pub enum Expr {
         args: Box<[ExprId]>,
     },
     Return(Option<ExprId>),
-    Unit,
     TupleField {
         obj: ExprId,
         index: u16,
