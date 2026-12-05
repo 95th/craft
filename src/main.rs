@@ -2389,7 +2389,7 @@ mod tests {
     }
 
     #[test]
-    fn test_closure_parsing_no_args() {
+    fn test_closure_no_args() {
         let source = r#"
             let y = 20;
             let s = || {
@@ -2398,6 +2398,38 @@ mod tests {
             s();
             y = 10;
             s();
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_closure_and_fn_mix() {
+        let source = r#"
+            let y = 20;
+            let s = || {
+                print(y);
+            };
+            fn foo() {
+                print(1000);
+            }
+            let f = if foo != foo { foo } else { s };
+            f();
+            y = 10;
+            f();
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_closure_in_loop() {
+        let source = r#"
+            let arr = [|| { 0 }; 5];
+            for (let i = 0; i < 5; i += 1) {
+                arr[i] = || { i };
+            }
+            for (let i = 0; i < 5; i += 1) {
+                assert(arr[i]() == 5);
+            }
         "#;
         run_ok(source);
     }
@@ -2438,7 +2470,7 @@ mod tests {
     }
 
     #[test]
-    fn test_closure_parsing_no_args_fail_typecheck() {
+    fn test_closure_no_args_fail_typecheck() {
         let source = r#"
             let y = 20;
             let s = || {
