@@ -142,21 +142,11 @@ impl VM {
                     let arg_count = self.frame.u8() as usize;
                     let function_obj = self.load(callee) as usize;
                     let function = self.heap.get_field(function_obj, 0);
+                    self.call(callee, function);
                     let len = self.heap.get_len(function_obj) as usize;
-                    if len == 1 {
-                        self.call(callee, function);
-                    } else {
-                        let sp = self.frame.sp + callee.0 as usize;
-                        self.frames.push(std::mem::replace(
-                            &mut self.frame,
-                            CallFrame::new(&self.code, function as usize, sp),
-                        ));
-                        if self.stack.len() < sp + self.frame.size as usize {
-                            self.stack.resize(sp + self.frame.size as usize, 0);
-                        }
-                        for i in 1..len {
-                            self.stack[sp + arg_count + i] = self.heap.get_field(function_obj, i);
-                        }
+                    for i in 1..len {
+                        self.stack[self.frame.sp + arg_count + i] =
+                            self.heap.get_field(function_obj, i);
                     }
                 }
                 Opcode::CallI => {
