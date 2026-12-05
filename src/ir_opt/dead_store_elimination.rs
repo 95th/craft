@@ -67,7 +67,8 @@ fn is_pure(value: &ir::RValue) -> bool {
         ir::RValue::String(..)
         | ir::RValue::Struct { .. }
         | ir::RValue::Array { .. }
-        | ir::RValue::ArrayRepeat { .. } => false,
+        | ir::RValue::ArrayRepeat { .. }
+        | ir::RValue::Closure { .. } => false,
         ir::RValue::Binary { op, .. } => !matches!(op, ir::BinaryOp::I64Div | ir::BinaryOp::U64Div),
     }
 }

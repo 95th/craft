@@ -7,33 +7,39 @@ use crate::{
     typechecker::TyCtxt,
 };
 
+#[derive(Default)]
+pub struct CaptureInfo {
+    pub closures: FxHashMap<ast::ExprId, Vec<SymbolId>>,
+    pub all: FxHashSet<SymbolId>,
+}
+
 pub struct ClosureCapture<'a> {
     ast: &'a ast::AstNodes,
     tcx: &'a TyCtxt,
-    captures: FxHashMap<ast::ExprId, FxHashSet<SymbolId>>,
 }
 
 impl<'a> ClosureCapture<'a> {
     pub fn new(ast: &'a ast::AstNodes, tcx: &'a TyCtxt) -> Self {
-        Self {
-            ast,
-            tcx,
-            captures: FxHashMap::default(),
-        }
+        Self { ast, tcx }
     }
 
-    pub fn collect(mut self, stmts: &[ast::StmtId]) -> FxHashMap<ast::ExprId, FxHashSet<SymbolId>> {
+    pub fn collect(&self, stmts: &[ast::StmtId]) -> CaptureInfo {
         let closures = self.collect_closures_and_variables(stmts);
 
+        let mut info = CaptureInfo::default();
         for closure in closures {
             let captures = self.collect_captures_in_closure(closure);
             if cfg!(feature = "trace") {
                 println!("closure = {closure:?}, captures = {}", captures.len());
             }
-            self.captures.insert(closure, captures);
+            if !captures.is_empty() {
+                info.all.extend(&captures);
+                let mut captures: Vec<_> = captures.into_iter().collect();
+                captures.sort();
+                info.closures.insert(closure, captures);
+            }
         }
-
-        self.captures
+        info
     }
 
     fn collect_closures_and_variables(&self, stmts: &[ast::StmtId]) -> Vec<ast::ExprId> {

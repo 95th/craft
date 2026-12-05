@@ -7,7 +7,7 @@ use crate::{
     arena::{Arena, Id},
     ast,
     bind::{SymbolId, SymbolKind},
-    capture::ClosureCapture,
+    capture::{CaptureInfo, ClosureCapture},
     interner::StrId,
     typechecker::TyCtxt,
     types::{Typ, TypId},
@@ -26,13 +26,15 @@ pub struct Lowering<'a> {
     reg_map: BitVec,
     current_block: BasicBlockId,
     function_worklist: VecDeque<FunctionId>,
+    closure_worklist: VecDeque<(ast::ExprId, ClosureId)>,
     loop_contexts: Vec<LoopContext>,
     symbol_registers: FxHashMap<SymbolId, RegId>,
     return_reg: RegId,
     reg_maps: FxHashMap<BasicBlockId, BitVec>,
     fn_registry: FnRegistry,
     subst: FxHashMap<TypId, TypId>,
-    captures: FxHashMap<ast::ExprId, FxHashSet<SymbolId>>,
+    captures: CaptureInfo,
+    next_closure_id: ClosureId,
 }
 
 impl<'a> Lowering<'a> {
@@ -44,19 +46,22 @@ impl<'a> Lowering<'a> {
             reg_map: BitVec::new(),
             current_block: BasicBlockId::MAX,
             function_worklist: VecDeque::new(),
+            closure_worklist: VecDeque::new(),
             loop_contexts: Vec::new(),
             symbol_registers: FxHashMap::default(),
             return_reg: RegId::MAX,
             reg_maps: FxHashMap::default(),
             fn_registry: FnRegistry::new(),
             subst: FxHashMap::default(),
-            captures: FxHashMap::default(),
+            captures: CaptureInfo::default(),
+            next_closure_id: 0,
         }
     }
 
     pub fn lower(mut self, stmts: &[ast::StmtId]) -> Ir {
         self.captures = ClosureCapture::new(self.ast, self.tcx).collect(stmts);
 
+        let mut closures = FxHashMap::default();
         let main = self.create_block();
         self.current_block = main;
         for &stmt in stmts {
@@ -64,6 +69,7 @@ impl<'a> Lowering<'a> {
         }
         self.reg_maps
             .insert(main, std::mem::take(&mut self.reg_map));
+        self.lower_closures(&mut closures);
 
         let mut functions = FxHashMap::default();
         while let Some(function_id) = self.function_worklist.pop_front() {
@@ -79,11 +85,13 @@ impl<'a> Lowering<'a> {
             self.lower_function(function);
             self.reg_maps
                 .insert(entry, std::mem::take(&mut self.reg_map));
+            self.lower_closures(&mut closures);
         }
 
         Ir {
             main,
             functions,
+            closures,
             basic_blocks: self.basic_blocks,
             reg_maps: self.reg_maps,
         }
@@ -95,7 +103,7 @@ impl<'a> Lowering<'a> {
         let Typ::Fn(typ) = self.resolve_typ(typ) else {
             unreachable!()
         };
-        self.return_reg = self.new_reg(typ.ret);
+        self.return_reg = self.new_reg_for_typ(typ.ret);
         match &self.ast.stmts[function] {
             ast::Stmt::Fn(f) => {
                 for &p in f.params.iter() {
@@ -110,7 +118,7 @@ impl<'a> Lowering<'a> {
                 let mut fields = Vec::with_capacity(properties.len());
                 let mut ref_map = BitVec::with_capacity(properties.len());
                 for &typ in properties.iter() {
-                    let reg = self.new_reg(typ);
+                    let reg = self.new_reg_for_typ(typ);
                     self.push_stmt(Statement::Param { reg });
                     fields.push(reg);
                     ref_map.push(self.is_ref_typ(typ));
@@ -124,23 +132,75 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    fn lower_closures(&mut self, closures: &mut FxHashMap<ClosureId, BasicBlockId>) {
+        while let Some((closure_expr, closure_id)) = self.closure_worklist.pop_front() {
+            let entry = self.create_block();
+            closures.insert(closure_id, entry);
+            self.current_block = entry;
+            self.lower_closure(closure_expr);
+            self.reg_maps
+                .insert(entry, std::mem::take(&mut self.reg_map));
+        }
+    }
+
+    fn lower_closure(&mut self, closure: ast::ExprId) {
+        let typ = self.tcx.expr_types[&closure];
+        let Typ::Fn(typ) = self.resolve_typ(typ) else {
+            unreachable!()
+        };
+        self.return_reg = self.new_reg_for_typ(typ.ret);
+        let ast::Expr::Closure(ref c) = self.ast.exprs[closure] else {
+            unreachable!();
+        };
+        for param in c.params.iter() {
+            self.lower_stmt(*param);
+        }
+        if let Some(captures) = self.captures.closures.get(&closure).cloned() {
+            for symbol in captures {
+                let reg = self.new_reg(true);
+                self.push_stmt(Statement::Param { reg });
+                self.symbol_registers.insert(symbol, reg);
+            }
+        }
+        self.lower_expr_into(self.return_reg, c.body);
+    }
+
     fn lower_stmt(&mut self, stmt: ast::StmtId) {
         match self.ast.stmts[stmt] {
             ast::Stmt::Let { init, .. } => {
-                let (reg, symbol) = self.new_reg_for_decl(stmt);
+                let (mut reg, symbol) = self.new_reg_for_decl(stmt);
                 self.lower_expr_into(reg, init);
+                if self.is_captured(symbol) {
+                    reg = self.lower_into_cell(reg, symbol);
+                }
                 self.symbol_registers.insert(symbol, reg);
             }
             ast::Stmt::Expr { expr, .. } => {
                 self.lower_expr(expr);
             }
             ast::Stmt::Param { .. } => {
-                let (reg, symbol) = self.new_reg_for_decl(stmt);
+                let (mut reg, symbol) = self.new_reg_for_decl(stmt);
                 self.push_stmt(Statement::Param { reg });
+                if self.is_captured(symbol) {
+                    reg = self.lower_into_cell(reg, symbol);
+                }
                 self.symbol_registers.insert(symbol, reg);
             }
             _ => {}
         }
+    }
+
+    fn lower_into_cell(&mut self, reg: RegId, symbol: SymbolId) -> RegId {
+        let is_ref = self.is_ref_typ(self.tcx.symbol_types[&symbol]);
+        let cell_reg = self.new_reg(true);
+        self.push_stmt(Statement::Assign {
+            reg: cell_reg,
+            value: RValue::Struct {
+                fields: vec![reg],
+                ref_map: BitVec::repeat(is_ref, 1),
+            },
+        });
+        cell_reg
     }
 
     fn lower_expr(&mut self, expr: ast::ExprId) -> Operand {
@@ -249,7 +309,7 @@ impl<'a> Lowering<'a> {
                         );
                     }
                     Place::Field(obj, index) => {
-                        let tmp = self.new_reg(lhs_typ);
+                        let tmp = self.new_reg_for_typ(lhs_typ);
                         self.push_stmt(Statement::Assign {
                             reg: tmp,
                             value: RValue::Field { base: obj, index },
@@ -269,7 +329,7 @@ impl<'a> Lowering<'a> {
                         });
                     }
                     Place::Index(array, index) => {
-                        let tmp = self.new_reg(lhs_typ);
+                        let tmp = self.new_reg_for_typ(lhs_typ);
                         self.push_stmt(Statement::Assign {
                             reg: tmp,
                             value: RValue::Index { base: array, index },
@@ -602,8 +662,37 @@ impl<'a> Lowering<'a> {
             ast::Expr::Unit => {
                 self.store_constant(dest, Constant::Unit);
             }
-            ast::Expr::Closure(_) => {
-                todo!()
+            ast::Expr::Closure(..) => {
+                let closure_id = self.next_closure_id;
+                self.next_closure_id += 1;
+                self.closure_worklist.push_back((expr, closure_id));
+
+                let Some(captures) = self.captures.closures.get(&expr).cloned() else {
+                    self.store_constant(dest, Constant::Closure(closure_id));
+                    return;
+                };
+
+                let closure = self.new_reg(false);
+                let captures = captures
+                    .into_iter()
+                    .map(|symbol| {
+                        let capture_reg = self.symbol_registers[&symbol];
+                        let reg = self.new_reg(true);
+                        self.push_stmt(Statement::Assign {
+                            reg,
+                            value: RValue::Use(Operand::Reg(capture_reg)),
+                        });
+                        reg
+                    })
+                    .collect();
+                self.push_stmt(Statement::Assign {
+                    reg: dest,
+                    value: RValue::Closure {
+                        closure_id,
+                        closure,
+                        captures,
+                    },
+                });
             }
             ast::Expr::Error => unreachable!(),
         }
@@ -613,7 +702,22 @@ impl<'a> Lowering<'a> {
         let symbol_id = self.ast.exprs.value_binding(expr);
         let symbol = &self.tcx.bcx.symbols[symbol_id];
         match symbol.kind {
-            SymbolKind::Let | SymbolKind::Param => Operand::Reg(self.symbol_registers[&symbol_id]),
+            SymbolKind::Let | SymbolKind::Param => {
+                let reg = self.symbol_registers[&symbol_id];
+                if self.is_captured(symbol_id) {
+                    let dest = self.new_reg_for_typ(typ);
+                    self.store_value(
+                        dest,
+                        RValue::Field {
+                            base: Operand::Reg(reg),
+                            index: 0,
+                        },
+                    );
+                    Operand::Reg(dest)
+                } else {
+                    Operand::Reg(reg)
+                }
+            }
             SymbolKind::Fn => {
                 let typ = self.concrete_typ(typ);
                 let declared_typ = self.tcx.symbol_types[&symbol_id];
@@ -632,7 +736,11 @@ impl<'a> Lowering<'a> {
             ast::Expr::Variable { .. } => {
                 let symbol = self.ast.exprs.value_binding(expr);
                 let reg = self.symbol_registers[&symbol];
-                Place::Reg(reg)
+                if self.is_captured(symbol) {
+                    Place::Field(Operand::Reg(reg), 0)
+                } else {
+                    Place::Reg(reg)
+                }
             }
             ast::Expr::TupleField { obj, index } => {
                 let obj = self.lower_expr(obj);
@@ -670,6 +778,10 @@ impl<'a> Lowering<'a> {
                 ref_map,
             },
         )
+    }
+
+    fn is_captured(&self, symbol: SymbolId) -> bool {
+        self.captures.all.contains(&symbol)
     }
 
     fn has_ref_typ(&mut self, expr: ast::ExprId) -> bool {
@@ -711,17 +823,21 @@ impl<'a> Lowering<'a> {
     fn new_reg_for_decl(&mut self, stmt: ast::StmtId) -> (RegId, SymbolId) {
         let symbol = self.ast.stmts.value_binding(stmt);
         let typ = self.tcx.symbol_types[&symbol];
-        let reg = self.new_reg(typ);
+        let reg = self.new_reg_for_typ(typ);
         (reg, symbol)
     }
 
     fn new_reg_for_expr(&mut self, expr: ast::ExprId) -> RegId {
         let typ = self.tcx.expr_types[&expr];
-        self.new_reg(typ)
+        self.new_reg_for_typ(typ)
     }
 
-    fn new_reg(&mut self, typ: TypId) -> RegId {
+    fn new_reg_for_typ(&mut self, typ: TypId) -> RegId {
         let is_ref = self.is_ref_typ(typ);
+        self.new_reg(is_ref)
+    }
+
+    fn new_reg(&mut self, is_ref: bool) -> RegId {
         let reg = self.reg_map.len() as RegId;
         self.reg_map.push(is_ref);
         reg
@@ -760,6 +876,7 @@ impl<'a> Lowering<'a> {
 pub type BasicBlockId = Id<BasicBlock>;
 pub type RegId = u32;
 pub type FunctionId = u32;
+pub type ClosureId = u32;
 
 #[derive(PartialEq, Eq, Hash)]
 struct InstanceKey {
@@ -829,6 +946,7 @@ impl FnRegistry {
 pub struct Ir {
     pub main: BasicBlockId,
     pub functions: FxHashMap<FunctionId, BasicBlockId>,
+    pub closures: FxHashMap<ClosureId, BasicBlockId>,
     pub basic_blocks: Arena<BasicBlock>,
     pub reg_maps: FxHashMap<BasicBlockId, BitVec>,
 }
@@ -922,6 +1040,11 @@ pub enum RValue {
         count: Operand,
         is_ref: bool,
     },
+    Closure {
+        closure_id: ClosureId,
+        closure: RegId,
+        captures: Vec<RegId>,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -932,6 +1055,7 @@ pub enum Constant {
     U64(u64),
     F64(f64),
     Function(FunctionId),
+    Closure(ClosureId),
 }
 
 impl PartialEq for Constant {
@@ -943,6 +1067,7 @@ impl PartialEq for Constant {
             (Self::U64(l), Self::U64(r)) => l == r,
             (Self::F64(l), Self::F64(r)) => l.to_bits() == r.to_bits(),
             (Self::Function(l), Self::Function(r)) => l == r,
+            (Self::Closure(l), Self::Closure(r)) => l == r,
             _ => false,
         }
     }
@@ -1215,6 +1340,16 @@ impl<'a> Regs<'a> {
             RValue::ArrayRepeat { value, count, .. } => {
                 self.visit_operand(value, visitor);
                 self.visit_operand(count, visitor);
+            }
+            RValue::Closure {
+                closure,
+                ref captures,
+                ..
+            } => {
+                visitor.on_use(closure);
+                for capture in captures {
+                    visitor.on_use(*capture);
+                }
             }
         }
     }

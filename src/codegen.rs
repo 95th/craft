@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use bitvec::vec::BitVec;
+use bitvec::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
@@ -20,6 +20,7 @@ pub struct Codegen<'a> {
     code: Code,
     jump_worklist: Vec<(ir::BasicBlockId, usize)>,
     function_worklist: VecDeque<(ir::FunctionId, usize, bool)>,
+    closure_worklist: VecDeque<(ir::ClosureId, usize, bool)>,
     string_worklist: Vec<(StrId, usize)>,
     reg_map: FxHashMap<u32, Reg>,
     next_reg: Reg,
@@ -39,6 +40,7 @@ impl<'a> Codegen<'a> {
             code: Code::new(),
             jump_worklist: Vec::new(),
             function_worklist: VecDeque::new(),
+            closure_worklist: VecDeque::new(),
             string_worklist: Vec::new(),
             reg_map: FxHashMap::default(),
             next_reg: 0,
@@ -56,17 +58,33 @@ impl<'a> Codegen<'a> {
         }
         self.gen_function(self.ir.main);
 
-        let mut functions = FxHashMap::default();
-        while let Some((function, patch_offset, immediate)) = self.function_worklist.pop_front() {
-            let function = *functions.entry(function).or_insert_with(|| {
-                let function_offset = self.code.len();
-                self.gen_function(self.ir.functions[&function]);
-                function_offset
-            });
-            if immediate {
-                self.code.write_u32_at(patch_offset, function as u32);
-            } else {
-                self.code.write_u64_at(patch_offset, function as u64);
+        while !self.function_worklist.is_empty() || !self.closure_worklist.is_empty() {
+            let mut functions = FxHashMap::default();
+            while let Some((function, patch_offset, immediate)) = self.function_worklist.pop_front()
+            {
+                let function = *functions.entry(function).or_insert_with(|| {
+                    let function_offset = self.code.len();
+                    self.gen_function(self.ir.functions[&function]);
+                    function_offset
+                });
+                if immediate {
+                    self.code.write_u32_at(patch_offset, function as u32);
+                } else {
+                    self.code.write_u64_at(patch_offset, function as u64);
+                }
+            }
+
+            while let Some((closure, patch_offset, immediate)) = self.closure_worklist.pop_front() {
+                let function = *functions.entry(closure).or_insert_with(|| {
+                    let offset = self.code.len();
+                    self.gen_function(self.ir.closures[&closure]);
+                    offset
+                });
+                if immediate {
+                    self.code.write_u32_at(patch_offset, function as u32);
+                } else {
+                    self.code.write_u64_at(patch_offset, function as u64);
+                }
             }
         }
 
@@ -198,13 +216,27 @@ impl<'a> Codegen<'a> {
         for block in self.ir.reachable_postorder(self.curr_fn) {
             for stmt in self.ir.basic_blocks[block].statements.iter() {
                 match *stmt {
-                    ir::Statement::Assign { ref value, .. } => if let ir::RValue::Struct { fields, .. } = value
-                        && let Some(start) = fields.first().copied() {
-                            let end = fields.last().copied().unwrap_or(start);
-                            for reg in start..=end {
-                                out.insert(reg, (start, end));
+                    ir::Statement::Assign { ref value, .. } => match value {
+                        ir::RValue::Struct { fields, .. } => {
+                            if let Some(start) = fields.first().copied() {
+                                let end = fields.last().copied().unwrap_or(start);
+                                for reg in start..=end {
+                                    out.insert(reg, (start, end));
+                                }
                             }
-                        },
+                        }
+                        ir::RValue::Closure {
+                            closure, captures, ..
+                        } => {
+                            if let Some(end) = captures.last().copied() {
+                                let start = *closure;
+                                for reg in start..=end {
+                                    out.insert(reg, (start, end));
+                                }
+                            }
+                        }
+                        _ => {}
+                    },
                     ir::Statement::Call {
                         return_reg,
                         ref args,
@@ -316,22 +348,29 @@ impl<'a> Codegen<'a> {
                 self.code.op_assert(value);
             }
             ir::Statement::Call {
-                callee, return_reg, ..
+                callee,
+                return_reg,
+                ref args,
             } => {
                 let return_reg = self.gen_reg(return_reg);
                 match callee {
                     ir::Operand::Constant(constant) => {
-                        let ir::Constant::Function(id) = constant else {
-                            unreachable!()
-                        };
                         let offset = self.code.len() + 1 + std::mem::size_of::<Reg>();
                         self.code.op_call_imm(return_reg, 0);
-                        self.function_worklist.push_back((id, offset, true));
+                        match constant {
+                            ir::Constant::Function(id) => {
+                                self.function_worklist.push_back((id, offset, true));
+                            }
+                            ir::Constant::Closure(id) => {
+                                self.closure_worklist.push_back((id, offset, true));
+                            }
+                            _ => unreachable!(),
+                        }
                     }
                     ir::Operand::Reg(reg) => {
                         let callee = self.gen_reg(reg);
                         self.code.op_copy(return_reg, callee);
-                        self.code.op_call(return_reg);
+                        self.code.op_call(return_reg, args.len() as u8);
                     }
                 }
                 let live = self.get_live_regs();
@@ -424,6 +463,30 @@ impl<'a> Codegen<'a> {
                 let mut live = self.get_live_regs();
                 if is_ref {
                     set_bit(&mut live, value as usize);
+                }
+                self.code.add_safepoint(self.code.len(), live);
+            }
+            ir::RValue::Closure {
+                closure_id,
+                closure,
+                ref captures,
+            } => {
+                let closure = self.gen_reg(closure);
+                let offset = self.code.len() + 1 + std::mem::size_of::<Reg>();
+                self.code.op_const(closure, 0);
+                self.closure_worklist.push_back((closure_id, offset, false));
+
+                let mut ref_map = BitVec::repeat(true, captures.len() + 1);
+                ref_map.set(0, false);
+                self.code.op_struct(
+                    dest,
+                    closure,
+                    captures.len() as u8 + 1,
+                    Layout::Struct(ref_map),
+                );
+                let mut live = self.get_live_regs();
+                for r in captures.iter() {
+                    set_bit(&mut live, self.gen_reg(*r) as usize);
                 }
                 self.code.add_safepoint(self.code.len(), live);
             }
@@ -603,6 +666,15 @@ impl<'a> Codegen<'a> {
                 let offset = self.code.len() + 1 + std::mem::size_of::<Reg>();
                 self.code.op_const(dest, 0);
                 self.function_worklist.push_back((id, offset, false));
+                self.code
+                    .op_struct(dest, dest, 1, Layout::Struct(BitVec::repeat(false, 1)));
+            }
+            ir::Constant::Closure(id) => {
+                let offset = self.code.len() + 1 + std::mem::size_of::<Reg>();
+                self.code.op_const(dest, 0);
+                self.closure_worklist.push_back((id, offset, false));
+                self.code
+                    .op_struct(dest, dest, 1, Layout::Struct(BitVec::repeat(false, 1)));
             }
         }
     }

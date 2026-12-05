@@ -87,6 +87,7 @@ impl CopyPropagation {
                 self.rewrite_operand(value);
                 self.rewrite_operand(count);
             }
+            RValue::Closure { .. } => {}
         }
     }
 
