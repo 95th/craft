@@ -2363,15 +2363,13 @@ mod tests {
     }
 
     #[test]
-    fn test_closure_parsing() {
+    fn test_closure_capture_and_arg() {
         let source = r#"
             let y = 20;
-            let s = |x: u64| {
-                print(x + y);
-            };
-            s(1);
+            let s = |x: u64| { x + y };
+            assert(s(1) == 21);
             y = 10;
-            s(2);
+            assert(s(2) == 12);
         "#;
         run_ok(source);
     }
