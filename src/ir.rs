@@ -10,7 +10,7 @@ use crate::{
     capture::{CaptureInfo, ClosureCapture},
     interner::StrId,
     typechecker::TyCtxt,
-    types::{Typ, TypId},
+    types::{Typ, TypId, layout::Layouts},
 };
 
 #[derive(Clone, Copy)]
@@ -35,6 +35,7 @@ pub struct Lowering<'a> {
     subst: FxHashMap<TypId, TypId>,
     captures: CaptureInfo,
     next_closure_id: ClosureId,
+    layouts: Layouts,
 }
 
 impl<'a> Lowering<'a> {
@@ -55,6 +56,7 @@ impl<'a> Lowering<'a> {
             subst: FxHashMap::default(),
             captures: CaptureInfo::default(),
             next_closure_id: 0,
+            layouts: Layouts::new(),
         }
     }
 
@@ -833,6 +835,15 @@ impl<'a> Lowering<'a> {
     }
 
     fn new_reg_for_typ(&mut self, typ: TypId) -> RegId {
+        {
+            let typ = self.concrete_typ(typ);
+            let layout = self.layouts.layout(typ, &mut self.tcx.types);
+            println!(
+                "Layout of {} => {:?}",
+                self.tcx.types.debug(typ),
+                self.layouts.get(layout)
+            );
+        }
         let is_ref = self.is_ref_typ(typ);
         self.new_reg(is_ref)
     }

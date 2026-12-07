@@ -171,6 +171,47 @@ impl TypeContext {
         Some(self.substitute(field_typ, &subst))
     }
 
+    pub fn get_struct_or_tuple_fields(&mut self, typ: TypId) -> Vec<TypId> {
+        let Typ::Named(t) = self.shallow_resolve(typ).clone() else {
+            unreachable!();
+        };
+        if let Some(s) = self.structs.get(&t.name) {
+            let Typ::Named(decl) = self.shallow_resolve(s.typ) else {
+                unreachable!()
+            };
+            let mut subst = FxHashMap::default();
+            for (par, arg) in decl.type_params.iter().zip(t.type_params.iter()) {
+                subst.insert(*par, *arg);
+            }
+
+            let mut out = Vec::new();
+            let fields: Vec<_> = self.structs[&t.name].fields.keys().copied().collect();
+            for field in fields {
+                let field_typ = self.structs[&t.name].fields[&field];
+                out.push(self.substitute(field_typ, &subst));
+            }
+            out
+        } else if let Some(s) = self.tuples.get(&t.name) {
+            let Typ::Named(decl) = self.shallow_resolve(s.typ) else {
+                unreachable!()
+            };
+            let mut subst = FxHashMap::default();
+            for (par, arg) in decl.type_params.iter().zip(t.type_params.iter()) {
+                subst.insert(*par, *arg);
+            }
+
+            let mut out = Vec::new();
+            let fields = self.tuples[&t.name].fields.len();
+            for field in 0..fields {
+                let field_typ = self.tuples[&t.name].fields[field];
+                out.push(self.substitute(field_typ, &subst));
+            }
+            out
+        } else {
+            unreachable!()
+        }
+    }
+
     pub fn get_struct_field_index(&mut self, typ: TypId, field: StrId) -> Option<usize> {
         let Typ::Named(t) = self.shallow_resolve(typ).clone() else {
             return None;

@@ -1,5 +1,3 @@
-use std::fmt;
-
 use rustc_hash::FxHashMap;
 
 use crate::{
@@ -44,7 +42,8 @@ impl Layouts {
         }
     }
 
-    pub fn layout(&mut self, typ: TypId, ctx: &TypeContext) -> LayoutId {
+    pub fn layout(&mut self, typ: TypId, ctx: &mut TypeContext) -> LayoutId {
+        let typ = ctx.resolve(typ);
         if let Some(&layout) = self.type_map.get(&typ) {
             return layout;
         }
@@ -55,8 +54,8 @@ impl Layouts {
         id
     }
 
-    pub fn debug(&self, layout: LayoutId) -> impl fmt::Debug {
-        LayoutDebug(layout, self)
+    pub fn get(&self, layout: LayoutId) -> &Layout {
+        &self.arena[layout]
     }
 
     fn intern(&mut self, layout: Layout) -> LayoutId {
@@ -69,7 +68,7 @@ impl Layouts {
         id
     }
 
-    fn compute_layout(&mut self, typ: TypId, ctx: &TypeContext) -> Layout {
+    fn compute_layout(&mut self, typ: TypId, ctx: &mut TypeContext) -> Layout {
         match ctx.get(typ) {
             Typ::Never | Typ::Unit => Layout {
                 size: 0,
@@ -91,16 +90,11 @@ impl Layouts {
                 align: 8,
                 kind: LayoutKind::Scaler,
             },
-            Typ::Named(t) => {
-                if let Some(p) = ctx.structs.get(&t.name) {
-                    self.compute_struct_layout(ctx, p.fields.values().copied())
-                } else if let Some(p) = ctx.tuples.get(&t.name) {
-                    self.compute_struct_layout(ctx, p.fields.iter().copied())
-                } else {
-                    unreachable!()
-                }
+            Typ::Named(..) => {
+                let fields = ctx.get_struct_or_tuple_fields(typ);
+                self.compute_struct_layout(ctx, fields)
             }
-            Typ::Tuple(fields) => self.compute_struct_layout(ctx, fields.iter().copied()),
+            Typ::Tuple(fields) => self.compute_struct_layout(ctx, fields.iter().copied().collect()),
             Typ::Array(_) => Layout {
                 size: 16,
                 align: 8,
@@ -110,12 +104,8 @@ impl Layouts {
         }
     }
 
-    fn compute_struct_layout(
-        &mut self,
-        ctx: &TypeContext,
-        fields: impl Iterator<Item = TypId> + ExactSizeIterator,
-    ) -> Layout {
-        let layouts: Vec<_> = fields.map(|t| self.layout(t, ctx)).collect();
+    fn compute_struct_layout(&mut self, ctx: &mut TypeContext, fields: Vec<TypId>) -> Layout {
+        let layouts: Vec<_> = fields.into_iter().map(|t| self.layout(t, ctx)).collect();
         let align = layouts
             .iter()
             .map(|x| self.arena[*x].align)
@@ -138,41 +128,6 @@ impl Layouts {
     }
 }
 
-struct LayoutDebug<'a>(LayoutId, &'a Layouts);
-
-impl fmt::Debug for LayoutDebug<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self(id, layouts) = *self;
-
-        let layout = &layouts.arena[id];
-        write!(
-            f,
-            "Layout {{ size: {}, align: {}, kind: ",
-            layout.size, layout.align
-        )?;
-        match layout.kind {
-            LayoutKind::Empty => write!(f, "Empty")?,
-            LayoutKind::Scaler => write!(f, "Scaler")?,
-            LayoutKind::Struct { ref fields } => {
-                write!(f, "Struct [")?;
-                let mut sep = "";
-                for field in fields {
-                    write!(
-                        f,
-                        "{sep}Field {{ offset: {}, layout: {:?} }}",
-                        field.offset,
-                        layouts.debug(field.layout)
-                    )?;
-                    sep = ", ";
-                }
-                write!(f, "]")?;
-            }
-        }
-
-        write!(f, "}}")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::{FxIndexMap, bind::SymbolId, interner::StrId};
@@ -184,7 +139,7 @@ mod tests {
         let mut layouts = Layouts::new();
 
         let typ = ctx.intern(typ);
-        let layout = layouts.layout(typ, &ctx);
+        let layout = layouts.layout(typ, &mut ctx);
         assert_eq!(layouts.arena[layout], expected_layout);
     }
 
@@ -242,7 +197,7 @@ mod tests {
         let mut layouts = Layouts::new();
         let typ = ctx.array(ctx.u64);
 
-        let layout = layouts.layout(typ, &ctx);
+        let layout = layouts.layout(typ, &mut ctx);
         let expected_layout = layouts.intern(Layout {
             size: 16,
             align: 8,
@@ -258,7 +213,7 @@ mod tests {
         let mut layouts = Layouts::new();
         let typ = ctx.array(ctx.unit);
 
-        let layout = layouts.layout(typ, &ctx);
+        let layout = layouts.layout(typ, &mut ctx);
         let expected_layout = layouts.intern(Layout {
             size: 16,
             align: 8,
@@ -274,7 +229,7 @@ mod tests {
         let mut layouts = Layouts::new();
         let typ = ctx.function([].into(), [ctx.bool, ctx.u64].into(), ctx.bool);
 
-        let layout = layouts.layout(typ, &ctx);
+        let layout = layouts.layout(typ, &mut ctx);
         let expected_layout = layouts.intern(Layout {
             size: 8,
             align: 8,
@@ -298,10 +253,10 @@ mod tests {
             typ
         };
 
-        let layout = layouts.layout(typ, &ctx);
+        let layout = layouts.layout(typ, &mut ctx);
         let expected_layout = {
-            let layout_bool = layouts.layout(ctx.bool, &ctx);
-            let layout_u64 = layouts.layout(ctx.u64, &ctx);
+            let layout_bool = layouts.layout(ctx.bool, &mut ctx);
+            let layout_u64 = layouts.layout(ctx.u64, &mut ctx);
             layouts.intern(Layout {
                 size: 16,
                 align: 8,
@@ -346,10 +301,10 @@ mod tests {
             typ
         };
 
-        let layout = layouts.layout(typ, &ctx);
+        let layout = layouts.layout(typ, &mut ctx);
         let expected_layout = {
-            let layout_bool = layouts.layout(ctx.bool, &ctx);
-            let layout_u64 = layouts.layout(ctx.u64, &ctx);
+            let layout_bool = layouts.layout(ctx.bool, &mut ctx);
+            let layout_u64 = layouts.layout(ctx.u64, &mut ctx);
             let layout_struct = layouts.intern(Layout {
                 size: 16,
                 align: 8,
@@ -399,7 +354,7 @@ mod tests {
             typ
         };
 
-        let layout = layouts.layout(typ, &ctx);
+        let layout = layouts.layout(typ, &mut ctx);
         let expected_layout = layouts.intern(Layout {
             size: 0,
             align: 1,
@@ -424,9 +379,9 @@ mod tests {
             typ
         };
 
-        let layout = layouts.layout(typ, &ctx);
+        let layout = layouts.layout(typ, &mut ctx);
         let expected_layout = {
-            let field_layout = layouts.layout(ctx.unit, &ctx);
+            let field_layout = layouts.layout(ctx.unit, &mut ctx);
             layouts.intern(Layout {
                 size: 0,
                 align: 1,
@@ -459,10 +414,10 @@ mod tests {
             typ
         };
 
-        let layout = layouts.layout(typ, &ctx);
+        let layout = layouts.layout(typ, &mut ctx);
         let expected_layout = {
-            let layout_bool = layouts.layout(ctx.bool, &ctx);
-            let layout_u64 = layouts.layout(ctx.u64, &ctx);
+            let layout_bool = layouts.layout(ctx.bool, &mut ctx);
+            let layout_u64 = layouts.layout(ctx.u64, &mut ctx);
             layouts.intern(Layout {
                 size: 16,
                 align: 8,
