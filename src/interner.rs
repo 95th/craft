@@ -3,6 +3,12 @@ use rustc_hash::FxHashMap;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StrId(u32);
 
+impl StrId {
+    pub fn from_idx(index: u32) -> Self {
+        Self(index)
+    }
+}
+
 pub struct StrInterner {
     map: FxHashMap<&'static str, StrId>,
     vec: Vec<&'static str>,
