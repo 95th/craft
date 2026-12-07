@@ -27,13 +27,13 @@ pub struct FieldLayout {
     pub layout: LayoutId,
 }
 
-pub struct LayoutInterner {
+pub struct Layouts {
     arena: Arena<Layout>,
     map: FxHashMap<Layout, LayoutId>,
     type_map: FxHashMap<TypId, LayoutId>,
 }
 
-impl LayoutInterner {
+impl Layouts {
     pub fn new() -> Self {
         Self {
             arena: Arena::new(),
@@ -140,11 +140,11 @@ mod tests {
 
     fn assert_layout(typ: Typ, expected_layout: Layout) {
         let mut ctx = TypeContext::new();
-        let mut interner = LayoutInterner::new();
+        let mut layouts = Layouts::new();
 
         let typ = ctx.intern(typ);
-        let layout = interner.layout(typ, &ctx);
-        assert_eq!(interner.arena[layout], expected_layout);
+        let layout = layouts.layout(typ, &ctx);
+        assert_eq!(layouts.arena[layout], expected_layout);
     }
 
     #[test]
@@ -198,55 +198,55 @@ mod tests {
     #[test]
     fn test_array() {
         let mut ctx = TypeContext::new();
-        let mut interner = LayoutInterner::new();
+        let mut layouts = Layouts::new();
         let typ = ctx.array(ctx.u64);
 
-        let layout = interner.layout(typ, &ctx);
-        let expected_layout = interner.intern(Layout {
+        let layout = layouts.layout(typ, &ctx);
+        let expected_layout = layouts.intern(Layout {
             size: 16,
             align: 8,
             kind: LayoutKind::Scaler,
         });
-        assert_eq!(interner.arena[layout], interner.arena[expected_layout]);
+        assert_eq!(layouts.arena[layout], layouts.arena[expected_layout]);
         assert_eq!(layout, expected_layout);
     }
 
     #[test]
     fn test_array_of_zst() {
         let mut ctx = TypeContext::new();
-        let mut interner = LayoutInterner::new();
+        let mut layouts = Layouts::new();
         let typ = ctx.array(ctx.unit);
 
-        let layout = interner.layout(typ, &ctx);
-        let expected_layout = interner.intern(Layout {
+        let layout = layouts.layout(typ, &ctx);
+        let expected_layout = layouts.intern(Layout {
             size: 16,
             align: 8,
             kind: LayoutKind::Scaler,
         });
-        assert_eq!(interner.arena[layout], interner.arena[expected_layout]);
+        assert_eq!(layouts.arena[layout], layouts.arena[expected_layout]);
         assert_eq!(layout, expected_layout);
     }
 
     #[test]
     fn test_fn() {
         let mut ctx = TypeContext::new();
-        let mut interner = LayoutInterner::new();
+        let mut layouts = Layouts::new();
         let typ = ctx.function([].into(), [ctx.bool, ctx.u64].into(), ctx.bool);
 
-        let layout = interner.layout(typ, &ctx);
-        let expected_layout = interner.intern(Layout {
+        let layout = layouts.layout(typ, &ctx);
+        let expected_layout = layouts.intern(Layout {
             size: 8,
             align: 8,
             kind: LayoutKind::Scaler,
         });
-        assert_eq!(interner.arena[layout], interner.arena[expected_layout]);
+        assert_eq!(layouts.arena[layout], layouts.arena[expected_layout]);
         assert_eq!(layout, expected_layout);
     }
 
     #[test]
     fn test_struct() {
         let mut ctx = TypeContext::new();
-        let mut interner = LayoutInterner::new();
+        let mut layouts = Layouts::new();
         let typ = {
             let name = SymbolId::from_idx(0);
             let typ = ctx.named(name, [].into());
@@ -257,11 +257,11 @@ mod tests {
             typ
         };
 
-        let layout = interner.layout(typ, &ctx);
+        let layout = layouts.layout(typ, &ctx);
         let expected_layout = {
-            let layout_bool = interner.layout(ctx.bool, &ctx);
-            let layout_u64 = interner.layout(ctx.u64, &ctx);
-            interner.intern(Layout {
+            let layout_bool = layouts.layout(ctx.bool, &ctx);
+            let layout_u64 = layouts.layout(ctx.u64, &ctx);
+            layouts.intern(Layout {
                 size: 16,
                 align: 8,
                 kind: LayoutKind::Struct {
@@ -278,14 +278,14 @@ mod tests {
                 },
             })
         };
-        assert_eq!(interner.arena[layout], interner.arena[expected_layout]);
+        assert_eq!(layouts.arena[layout], layouts.arena[expected_layout]);
         assert_eq!(layout, expected_layout);
     }
 
     #[test]
     fn test_nested_struct() {
         let mut ctx = TypeContext::new();
-        let mut interner = LayoutInterner::new();
+        let mut layouts = Layouts::new();
         let inner_typ = {
             let name = SymbolId::from_idx(0);
             let typ = ctx.named(name, [].into());
@@ -305,11 +305,11 @@ mod tests {
             typ
         };
 
-        let layout = interner.layout(typ, &ctx);
+        let layout = layouts.layout(typ, &ctx);
         let expected_layout = {
-            let layout_bool = interner.layout(ctx.bool, &ctx);
-            let layout_u64 = interner.layout(ctx.u64, &ctx);
-            let layout_struct = interner.intern(Layout {
+            let layout_bool = layouts.layout(ctx.bool, &ctx);
+            let layout_u64 = layouts.layout(ctx.u64, &ctx);
+            let layout_struct = layouts.intern(Layout {
                 size: 16,
                 align: 8,
                 kind: LayoutKind::Struct {
@@ -325,7 +325,7 @@ mod tests {
                     ],
                 },
             });
-            interner.intern(Layout {
+            layouts.intern(Layout {
                 size: 24,
                 align: 8,
                 kind: LayoutKind::Struct {
@@ -342,14 +342,14 @@ mod tests {
                 },
             })
         };
-        assert_eq!(interner.arena[layout], interner.arena[expected_layout]);
+        assert_eq!(layouts.arena[layout], layouts.arena[expected_layout]);
         assert_eq!(layout, expected_layout);
     }
 
     #[test]
     fn test_empty_struct() {
         let mut ctx = TypeContext::new();
-        let mut interner = LayoutInterner::new();
+        let mut layouts = Layouts::new();
         let typ = {
             let name = SymbolId::from_idx(0);
             let typ = ctx.named(name, [].into());
@@ -358,21 +358,21 @@ mod tests {
             typ
         };
 
-        let layout = interner.layout(typ, &ctx);
-        let expected_layout = interner.intern(Layout {
+        let layout = layouts.layout(typ, &ctx);
+        let expected_layout = layouts.intern(Layout {
             size: 0,
             align: 1,
             kind: LayoutKind::Struct { fields: vec![] },
         });
 
-        assert_eq!(interner.arena[layout], interner.arena[expected_layout]);
+        assert_eq!(layouts.arena[layout], layouts.arena[expected_layout]);
         assert_eq!(layout, expected_layout);
     }
 
     #[test]
     fn test_struct_containing_zst_fields() {
         let mut ctx = TypeContext::new();
-        let mut interner = LayoutInterner::new();
+        let mut layouts = Layouts::new();
         let typ = {
             let name = SymbolId::from_idx(0);
             let typ = ctx.named(name, [].into());
@@ -383,10 +383,10 @@ mod tests {
             typ
         };
 
-        let layout = interner.layout(typ, &ctx);
+        let layout = layouts.layout(typ, &ctx);
         let expected_layout = {
-            let field_layout = interner.layout(ctx.unit, &ctx);
-            interner.intern(Layout {
+            let field_layout = layouts.layout(ctx.unit, &ctx);
+            layouts.intern(Layout {
                 size: 0,
                 align: 1,
                 kind: LayoutKind::Struct {
@@ -403,14 +403,14 @@ mod tests {
                 },
             })
         };
-        assert_eq!(interner.arena[layout], interner.arena[expected_layout]);
+        assert_eq!(layouts.arena[layout], layouts.arena[expected_layout]);
         assert_eq!(layout, expected_layout);
     }
 
     #[test]
     fn test_tuple() {
         let mut ctx = TypeContext::new();
-        let mut interner = LayoutInterner::new();
+        let mut layouts = Layouts::new();
         let typ = {
             let name = SymbolId::from_idx(0);
             let typ = ctx.named(name, [].into());
@@ -418,11 +418,11 @@ mod tests {
             typ
         };
 
-        let layout = interner.layout(typ, &ctx);
+        let layout = layouts.layout(typ, &ctx);
         let expected_layout = {
-            let layout_bool = interner.layout(ctx.bool, &ctx);
-            let layout_u64 = interner.layout(ctx.u64, &ctx);
-            interner.intern(Layout {
+            let layout_bool = layouts.layout(ctx.bool, &ctx);
+            let layout_u64 = layouts.layout(ctx.u64, &ctx);
+            layouts.intern(Layout {
                 size: 16,
                 align: 8,
                 kind: LayoutKind::Struct {
@@ -439,7 +439,7 @@ mod tests {
                 },
             })
         };
-        assert_eq!(interner.arena[layout], interner.arena[expected_layout]);
+        assert_eq!(layouts.arena[layout], layouts.arena[expected_layout]);
         assert_eq!(layout, expected_layout);
     }
 }

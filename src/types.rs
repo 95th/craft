@@ -1,4 +1,4 @@
-mod layout;
+pub mod layout;
 
 use ena::unify::{InPlaceUnificationTable, NoError, UnifyKey, UnifyValue};
 use rustc_hash::FxHashMap;
