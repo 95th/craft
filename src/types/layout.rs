@@ -1,3 +1,5 @@
+use std::fmt;
+
 use rustc_hash::FxHashMap;
 
 use crate::{
@@ -51,6 +53,10 @@ impl Layouts {
         let id = self.intern(layout);
         self.type_map.insert(typ, id);
         id
+    }
+
+    pub fn debug(&self, layout: LayoutId) -> impl fmt::Debug {
+        LayoutDebug(layout, self)
     }
 
     fn intern(&mut self, layout: Layout) -> LayoutId {
@@ -129,6 +135,41 @@ impl Layouts {
             align,
             kind: LayoutKind::Struct { fields },
         }
+    }
+}
+
+struct LayoutDebug<'a>(LayoutId, &'a Layouts);
+
+impl fmt::Debug for LayoutDebug<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self(id, layouts) = *self;
+
+        let layout = &layouts.arena[id];
+        write!(
+            f,
+            "Layout {{ size: {}, align: {}, kind: ",
+            layout.size, layout.align
+        )?;
+        match layout.kind {
+            LayoutKind::Empty => write!(f, "Empty")?,
+            LayoutKind::Scaler => write!(f, "Scaler")?,
+            LayoutKind::Struct { ref fields } => {
+                write!(f, "Struct [")?;
+                let mut sep = "";
+                for field in fields {
+                    write!(
+                        f,
+                        "{sep}Field {{ offset: {}, layout: {:?} }}",
+                        field.offset,
+                        layouts.debug(field.layout)
+                    )?;
+                    sep = ", ";
+                }
+                write!(f, "]")?;
+            }
+        }
+
+        write!(f, "}}")
     }
 }
 
