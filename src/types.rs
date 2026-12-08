@@ -1,5 +1,7 @@
 pub mod layout;
 
+use std::hash::Hash;
+
 use ena::unify::{InPlaceUnificationTable, NoError, UnifyKey, UnifyValue};
 use rustc_hash::FxHashMap;
 
@@ -22,7 +24,8 @@ pub enum Typ {
     I64,
     U64,
     String,
-    Named(NamedTy),
+    NamedStruct(NamedStructTy),
+    NamedTuple(NamedTupleTy),
     TypeParam(SymbolId),
     Fn(FnTy),
     Tuple(P<[TypId]>),
@@ -36,28 +39,38 @@ pub struct FnTy {
     pub ret: TypId,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct NamedTy {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedStructTy {
     pub name: SymbolId,
     pub type_params: P<[TypId]>,
+    pub fields: P<FxIndexMap<StrId, TypId>>,
 }
 
-struct StructDef {
-    typ: TypId,
-    fields: FxIndexMap<StrId, TypId>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedTupleTy {
+    pub name: SymbolId,
+    pub type_params: P<[TypId]>,
+    pub fields: P<[TypId]>,
 }
 
-struct TupleStructDef {
-    typ: TypId,
-    fields: P<[TypId]>,
+impl Hash for NamedStructTy {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+        self.type_params.hash(state);
+    }
+}
+
+impl Hash for NamedTupleTy {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+        self.type_params.hash(state);
+    }
 }
 
 pub struct TypeContext {
     arena: Arena<Typ>,
     infer: InPlaceUnificationTable<InferId>,
     interner: FxHashMap<Typ, TypId>,
-    structs: FxHashMap<SymbolId, StructDef>,
-    tuples: FxHashMap<SymbolId, TupleStructDef>,
 
     pub bool: TypId,
     pub f64: TypId,
@@ -74,8 +87,6 @@ impl TypeContext {
             arena: Arena::new(),
             infer: InPlaceUnificationTable::new(),
             interner: FxHashMap::default(),
-            structs: FxHashMap::default(),
-            tuples: FxHashMap::default(),
 
             bool: TypId::MAX,
             f64: TypId::MAX,
@@ -113,8 +124,30 @@ impl TypeContext {
         }))
     }
 
-    pub fn named(&mut self, name: SymbolId, type_params: P<[TypId]>) -> TypId {
-        self.intern(Typ::Named(NamedTy { name, type_params }))
+    pub fn named_struct(
+        &mut self,
+        name: SymbolId,
+        type_params: P<[TypId]>,
+        fields: FxIndexMap<StrId, TypId>,
+    ) -> TypId {
+        self.intern(Typ::NamedStruct(NamedStructTy {
+            name,
+            type_params,
+            fields: P::new(fields),
+        }))
+    }
+
+    pub fn named_tuple(
+        &mut self,
+        name: SymbolId,
+        type_params: P<[TypId]>,
+        fields: P<[TypId]>,
+    ) -> TypId {
+        self.intern(Typ::NamedTuple(NamedTupleTy {
+            name,
+            type_params,
+            fields,
+        }))
     }
 
     pub fn type_param(&mut self, name: SymbolId) -> TypId {
@@ -131,110 +164,6 @@ impl TypeContext {
         self.arena.alloc(Typ::Unknown(var, InferConstraint::Int))
     }
 
-    pub fn add_struct(&mut self, name: SymbolId, typ: TypId, fields: FxIndexMap<StrId, TypId>) {
-        let prev = self.structs.insert(name, StructDef { typ, fields });
-        debug_assert!(prev.is_none());
-    }
-
-    pub fn add_tuple_struct(&mut self, name: SymbolId, typ: TypId, fields: P<[TypId]>) {
-        let prev = self.tuples.insert(name, TupleStructDef { typ, fields });
-        debug_assert!(prev.is_none());
-    }
-
-    pub fn get_struct_field_names(&mut self, typ: TypId) -> impl Iterator<Item = StrId> {
-        let Typ::Named(t) = self.shallow_resolve(typ).clone() else {
-            unreachable!()
-        };
-        self.structs[&t.name].fields.keys().copied()
-    }
-
-    pub fn get_tuple_fields(&mut self, typ: TypId) -> P<[TypId]> {
-        let Typ::Named(t) = self.shallow_resolve(typ).clone() else {
-            unreachable!()
-        };
-        self.tuples[&t.name].fields.clone()
-    }
-
-    pub fn get_struct_field_typ(&mut self, typ: TypId, field: StrId) -> Option<TypId> {
-        let Typ::Named(t) = self.shallow_resolve(typ).clone() else {
-            return None;
-        };
-        let field_typ = *self.structs[&t.name].fields.get(&field)?;
-        let struct_typ = self.structs[&t.name].typ;
-        let Typ::Named(decl) = self.shallow_resolve(struct_typ) else {
-            unreachable!()
-        };
-        let mut subst = FxHashMap::default();
-        for (par, arg) in decl.type_params.iter().zip(t.type_params.iter()) {
-            subst.insert(*par, *arg);
-        }
-        Some(self.substitute(field_typ, &subst))
-    }
-
-    pub fn get_struct_or_tuple_fields(&mut self, typ: TypId) -> Vec<TypId> {
-        let Typ::Named(t) = self.shallow_resolve(typ).clone() else {
-            unreachable!();
-        };
-        if let Some(s) = self.structs.get(&t.name) {
-            let Typ::Named(decl) = self.shallow_resolve(s.typ) else {
-                unreachable!()
-            };
-            let mut subst = FxHashMap::default();
-            for (par, arg) in decl.type_params.iter().zip(t.type_params.iter()) {
-                subst.insert(*par, *arg);
-            }
-
-            let mut out = Vec::new();
-            let fields: Vec<_> = self.structs[&t.name].fields.keys().copied().collect();
-            for field in fields {
-                let field_typ = self.structs[&t.name].fields[&field];
-                out.push(self.substitute(field_typ, &subst));
-            }
-            out
-        } else if let Some(s) = self.tuples.get(&t.name) {
-            let Typ::Named(decl) = self.shallow_resolve(s.typ) else {
-                unreachable!()
-            };
-            let mut subst = FxHashMap::default();
-            for (par, arg) in decl.type_params.iter().zip(t.type_params.iter()) {
-                subst.insert(*par, *arg);
-            }
-
-            let mut out = Vec::new();
-            let fields = self.tuples[&t.name].fields.len();
-            for field in 0..fields {
-                let field_typ = self.tuples[&t.name].fields[field];
-                out.push(self.substitute(field_typ, &subst));
-            }
-            out
-        } else {
-            unreachable!()
-        }
-    }
-
-    pub fn get_struct_field_index(&mut self, typ: TypId, field: StrId) -> Option<usize> {
-        let Typ::Named(t) = self.shallow_resolve(typ).clone() else {
-            return None;
-        };
-        self.structs[&t.name].fields.get_index_of(&field)
-    }
-
-    pub fn get_tuple_field_typ(&mut self, typ: TypId, field: usize) -> Option<TypId> {
-        let Typ::Named(t) = self.shallow_resolve(typ).clone() else {
-            return None;
-        };
-        let field_typ = *self.tuples[&t.name].fields.get(field)?;
-        let tuple_typ = self.tuples[&t.name].typ;
-        let Typ::Named(decl) = self.shallow_resolve(tuple_typ) else {
-            unreachable!()
-        };
-        let mut subst = FxHashMap::default();
-        for (par, arg) in decl.type_params.iter().zip(t.type_params.iter()) {
-            subst.insert(*par, *arg);
-        }
-        Some(self.substitute(field_typ, &subst))
-    }
-
     pub fn get(&self, typ: TypId) -> &Typ {
         &self.arena[typ]
     }
@@ -242,7 +171,8 @@ impl TypeContext {
     pub fn get_type_params(&mut self, typ: TypId) -> Option<P<[TypId]>> {
         match self.shallow_resolve(typ) {
             Typ::Fn(t) if !t.type_params.is_empty() => Some(t.type_params.clone()),
-            Typ::Named(t) if !t.type_params.is_empty() => Some(t.type_params.clone()),
+            Typ::NamedStruct(t) if !t.type_params.is_empty() => Some(t.type_params.clone()),
+            Typ::NamedTuple(t) if !t.type_params.is_empty() => Some(t.type_params.clone()),
             _ => None,
         }
     }
@@ -266,7 +196,10 @@ impl TypeContext {
             (Typ::Fn(a), Typ::Fn(b)) => {
                 self.can_unify_list(&a.params, &b.params) && self.can_unify(a.ret, b.ret)
             }
-            (Typ::Named(a), Typ::Named(b)) => {
+            (Typ::NamedStruct(a), Typ::NamedStruct(b)) => {
+                a.name == b.name && self.can_unify_list(&a.type_params, &b.type_params)
+            }
+            (Typ::NamedTuple(a), Typ::NamedTuple(b)) => {
                 a.name == b.name && self.can_unify_list(&a.type_params, &b.type_params)
             }
             (Typ::Array(a), Typ::Array(b)) => self.can_unify(a, b),
@@ -298,7 +231,12 @@ impl TypeContext {
                 self.unify_list(&a.params, &b.params);
                 self.unify(a.ret, b.ret)
             }
-            (Typ::Named(a), Typ::Named(b)) => self.unify_list(&a.type_params, &b.type_params),
+            (Typ::NamedStruct(a), Typ::NamedStruct(b)) => {
+                self.unify_list(&a.type_params, &b.type_params);
+                for (a, b) in a.fields.values().zip(b.fields.values()) {
+                    self.unify(*a, *b);
+                }
+            }
             (Typ::Array(a), Typ::Array(b)) => self.unify(a, b),
             (Typ::Unknown(a, InferConstraint::Any), Typ::Unknown(b, InferConstraint::Any))
             | (Typ::Unknown(a, InferConstraint::Int), Typ::Unknown(b, InferConstraint::Int)) => {
@@ -351,13 +289,31 @@ impl TypeContext {
                 let ret = self.substitute(t.ret, subst);
                 self.function(type_params, params, ret)
             }
-            Typ::Named(t) => {
+            Typ::NamedStruct(t) => {
                 let type_params = t
                     .type_params
                     .iter()
                     .map(|t| self.substitute(*t, subst))
                     .collect();
-                self.named(t.name, type_params)
+                let fields = t
+                    .fields
+                    .iter()
+                    .map(|(name, t)| (*name, self.substitute(*t, subst)))
+                    .collect();
+                self.named_struct(t.name, type_params, fields)
+            }
+            Typ::NamedTuple(t) => {
+                let type_params = t
+                    .type_params
+                    .iter()
+                    .map(|t| self.substitute(*t, subst))
+                    .collect();
+                let fields = t
+                    .fields
+                    .iter()
+                    .map(|t| self.substitute(*t, subst))
+                    .collect();
+                self.named_tuple(t.name, type_params, fields)
             }
             Typ::Tuple(fields) => {
                 let fields = fields.iter().map(|t| self.substitute(*t, subst)).collect();
@@ -377,9 +333,19 @@ impl TypeContext {
 
     pub fn resolve(&mut self, typ: TypId) -> TypId {
         match self.shallow_resolve(typ).clone() {
-            Typ::Named(t) => {
+            Typ::NamedStruct(t) => {
                 let type_params = t.type_params.iter().map(|t| self.resolve(*t)).collect();
-                self.named(t.name, type_params)
+                let fields = t
+                    .fields
+                    .iter()
+                    .map(|(name, t)| (*name, self.resolve(*t)))
+                    .collect();
+                self.named_struct(t.name, type_params, fields)
+            }
+            Typ::NamedTuple(t) => {
+                let type_params = t.type_params.iter().map(|t| self.resolve(*t)).collect();
+                let fields = t.fields.iter().map(|t| self.resolve(*t)).collect();
+                self.named_tuple(t.name, type_params, fields)
             }
             Typ::Fn(f) => {
                 let type_params = f.type_params.iter().map(|t| self.resolve(*t)).collect();
@@ -418,7 +384,14 @@ impl TypeContext {
                     || t.params.iter().any(|t| self.is_unresolved(*t))
                     || t.type_params.iter().any(|t| self.is_unresolved(*t))
             }
-            Typ::Named(t) => t.type_params.iter().any(|t| self.is_unresolved(*t)),
+            Typ::NamedStruct(t) => {
+                t.type_params.iter().any(|t| self.is_unresolved(*t))
+                    || t.fields.values().any(|t| self.is_unresolved(*t))
+            }
+            Typ::NamedTuple(t) => {
+                t.type_params.iter().any(|t| self.is_unresolved(*t))
+                    || t.fields.iter().any(|t| self.is_unresolved(*t))
+            }
             Typ::Tuple(params) => params.iter().any(|t| self.is_unresolved(*t)),
             Typ::Array(t) => self.is_unresolved(t),
         }
@@ -468,7 +441,20 @@ impl TypeContext {
         use std::fmt::Write;
 
         match self.shallow_resolve(typ).clone() {
-            Typ::Named(t) => {
+            Typ::NamedStruct(t) => {
+                write!(buf, "Named({:?})", t.name).unwrap();
+                if !t.type_params.is_empty() {
+                    buf.push('<');
+                    let mut sep = "";
+                    for p in t.type_params.iter() {
+                        buf.push_str(sep);
+                        self.write_typ(*p, buf);
+                        sep = ", ";
+                    }
+                    buf.push('>');
+                }
+            }
+            Typ::NamedTuple(t) => {
                 write!(buf, "Named({:?})", t.name).unwrap();
                 if !t.type_params.is_empty() {
                     buf.push('<');

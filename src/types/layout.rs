@@ -90,9 +90,11 @@ impl Layouts {
                 align: 8,
                 kind: LayoutKind::Scaler,
             },
-            Typ::Named(..) => {
-                let fields = ctx.get_struct_or_tuple_fields(typ);
-                self.compute_struct_layout(ctx, fields)
+            Typ::NamedStruct(t) => {
+                self.compute_struct_layout(ctx, t.fields.values().copied().collect())
+            }
+            Typ::NamedTuple(t) => {
+                self.compute_struct_layout(ctx, t.fields.iter().copied().collect())
             }
             Typ::Tuple(fields) => self.compute_struct_layout(ctx, fields.iter().copied().collect()),
             Typ::Array(_) => Layout {
@@ -245,12 +247,10 @@ mod tests {
         let mut layouts = Layouts::new();
         let typ = {
             let name = SymbolId::from_idx(0);
-            let typ = ctx.named(name, [].into());
             let mut fields = FxIndexMap::default();
             fields.insert(StrId::from_idx(0), ctx.bool);
             fields.insert(StrId::from_idx(1), ctx.u64);
-            ctx.add_struct(name, typ, fields);
-            typ
+            ctx.named_struct(name, [].into(), fields)
         };
 
         let layout = layouts.layout(typ, &mut ctx);
@@ -284,21 +284,17 @@ mod tests {
         let mut layouts = Layouts::new();
         let inner_typ = {
             let name = SymbolId::from_idx(0);
-            let typ = ctx.named(name, [].into());
             let mut fields = FxIndexMap::default();
             fields.insert(StrId::from_idx(0), ctx.bool);
             fields.insert(StrId::from_idx(1), ctx.u64);
-            ctx.add_struct(name, typ, fields);
-            typ
+            ctx.named_struct(name, [].into(), fields)
         };
         let typ = {
             let name = SymbolId::from_idx(1);
-            let typ = ctx.named(name, [].into());
             let mut fields = FxIndexMap::default();
             fields.insert(StrId::from_idx(0), ctx.bool);
             fields.insert(StrId::from_idx(1), inner_typ);
-            ctx.add_struct(name, typ, fields);
-            typ
+            ctx.named_struct(name, [].into(), fields)
         };
 
         let layout = layouts.layout(typ, &mut ctx);
@@ -348,10 +344,7 @@ mod tests {
         let mut layouts = Layouts::new();
         let typ = {
             let name = SymbolId::from_idx(0);
-            let typ = ctx.named(name, [].into());
-            let fields = FxIndexMap::default();
-            ctx.add_struct(name, typ, fields);
-            typ
+            ctx.named_struct(name, [].into(), FxIndexMap::default())
         };
 
         let layout = layouts.layout(typ, &mut ctx);
@@ -371,12 +364,10 @@ mod tests {
         let mut layouts = Layouts::new();
         let typ = {
             let name = SymbolId::from_idx(0);
-            let typ = ctx.named(name, [].into());
             let mut fields = FxIndexMap::default();
             fields.insert(StrId::from_idx(0), ctx.unit);
             fields.insert(StrId::from_idx(1), ctx.unit);
-            ctx.add_struct(name, typ, fields);
-            typ
+            ctx.named_struct(name, [].into(), fields)
         };
 
         let layout = layouts.layout(typ, &mut ctx);
@@ -409,9 +400,7 @@ mod tests {
         let mut layouts = Layouts::new();
         let typ = {
             let name = SymbolId::from_idx(0);
-            let typ = ctx.named(name, [].into());
-            ctx.add_tuple_struct(name, typ, [ctx.bool, ctx.u64].into());
-            typ
+            ctx.named_tuple(name, [].into(), [ctx.bool, ctx.u64].into())
         };
 
         let layout = layouts.layout(typ, &mut ctx);

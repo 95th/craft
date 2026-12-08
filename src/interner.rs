@@ -4,6 +4,7 @@ use rustc_hash::FxHashMap;
 pub struct StrId(u32);
 
 impl StrId {
+    #[cfg(test)]
     pub fn from_idx(index: u32) -> Self {
         Self(index)
     }
