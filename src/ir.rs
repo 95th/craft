@@ -10,7 +10,10 @@ use crate::{
     capture::{CaptureInfo, ClosureCapture},
     interner::StrId,
     typechecker::TyCtxt,
-    types::{Typ, TypId, layout::Layouts},
+    types::{
+        Typ, TypId,
+        layout::{Layout, LayoutId, Layouts},
+    },
 };
 
 #[derive(Clone, Copy)]
@@ -23,14 +26,14 @@ pub struct Lowering<'a> {
     ast: &'a ast::AstNodes,
     tcx: &'a mut TyCtxt,
     basic_blocks: Arena<BasicBlock>,
-    reg_map: BitVec,
+    reg_map: Vec<Reg>,
     current_block: BasicBlockId,
     function_worklist: VecDeque<FunctionId>,
     closure_worklist: VecDeque<(ast::ExprId, ClosureId)>,
     loop_contexts: Vec<LoopContext>,
     symbol_registers: FxHashMap<SymbolId, RegId>,
     return_reg: RegId,
-    reg_maps: FxHashMap<BasicBlockId, BitVec>,
+    reg_maps: FxHashMap<BasicBlockId, Vec<Reg>>,
     fn_registry: FnRegistry,
     subst: FxHashMap<TypId, TypId>,
     captures: CaptureInfo,
@@ -44,7 +47,7 @@ impl<'a> Lowering<'a> {
             ast,
             tcx,
             basic_blocks: Arena::new(),
-            reg_map: BitVec::new(),
+            reg_map: Vec::new(),
             current_block: BasicBlockId::MAX,
             function_worklist: VecDeque::new(),
             closure_worklist: VecDeque::new(),
@@ -96,6 +99,7 @@ impl<'a> Lowering<'a> {
             closures,
             basic_blocks: self.basic_blocks,
             reg_maps: self.reg_maps,
+            layouts: self.layouts.into_inner(),
         }
     }
 
@@ -161,7 +165,8 @@ impl<'a> Lowering<'a> {
         }
         if let Some(captures) = self.captures.closures.get(&closure).cloned() {
             for symbol in captures {
-                let reg = self.new_reg(true);
+                let layout = self.layouts.layout(self.tcx.types.u64, &mut self.tcx.types);
+                let reg = self.new_reg(true, layout);
                 self.push_stmt(Statement::Param { reg });
                 self.symbol_registers.insert(symbol, reg);
             }
@@ -195,8 +200,10 @@ impl<'a> Lowering<'a> {
     }
 
     fn lower_into_cell(&mut self, reg: RegId, symbol: SymbolId) -> RegId {
-        let is_ref = self.is_ref_typ(self.tcx.symbol_types[&symbol]);
-        let cell_reg = self.new_reg(true);
+        let typ = self.concrete_typ(self.tcx.symbol_types[&symbol]);
+        let layout = self.layouts.layout(typ, &mut self.tcx.types);
+        let cell_reg = self.new_reg(true, layout);
+        let is_ref = self.is_ref_typ(typ);
         self.push_stmt(Statement::Assign {
             reg: cell_reg,
             value: RValue::Struct {
@@ -674,12 +681,14 @@ impl<'a> Lowering<'a> {
                     return;
                 };
 
-                let closure = self.new_reg(false);
+                let layout = self.layouts.layout(self.tcx.types.u64, &mut self.tcx.types);
+                let closure = self.new_reg(false, layout);
                 let captures = captures
                     .into_iter()
                     .map(|symbol| {
                         let capture_reg = self.symbol_registers[&symbol];
-                        let reg = self.new_reg(true);
+                        let layout = self.layouts.layout(self.tcx.types.u64, &mut self.tcx.types);
+                        let reg = self.new_reg(true, layout);
                         self.push_stmt(Statement::Assign {
                             reg,
                             value: RValue::Use(Operand::Reg(capture_reg)),
@@ -842,22 +851,15 @@ impl<'a> Lowering<'a> {
     }
 
     fn new_reg_for_typ(&mut self, typ: TypId) -> RegId {
-        {
-            let typ = self.concrete_typ(typ);
-            let layout = self.layouts.layout(typ, &mut self.tcx.types);
-            println!(
-                "Layout of {} => {:?}",
-                self.tcx.types.debug(typ),
-                self.layouts.get(layout)
-            );
-        }
+        let typ = self.concrete_typ(typ);
+        let layout = self.layouts.layout(typ, &mut self.tcx.types);
         let is_ref = self.is_ref_typ(typ);
-        self.new_reg(is_ref)
+        self.new_reg(is_ref, layout)
     }
 
-    fn new_reg(&mut self, is_ref: bool) -> RegId {
+    fn new_reg(&mut self, is_ref: bool, layout: LayoutId) -> RegId {
         let reg = self.reg_map.len() as RegId;
-        self.reg_map.push(is_ref);
+        self.reg_map.push(Reg { is_ref, layout });
         reg
     }
 
@@ -895,6 +897,11 @@ pub type BasicBlockId = Id<BasicBlock>;
 pub type RegId = u32;
 pub type FunctionId = u32;
 pub type ClosureId = u32;
+
+pub struct Reg {
+    pub is_ref: bool,
+    pub layout: LayoutId,
+}
 
 #[derive(PartialEq, Eq, Hash)]
 struct InstanceKey {
@@ -966,7 +973,8 @@ pub struct Ir {
     pub functions: FxHashMap<FunctionId, BasicBlockId>,
     pub closures: FxHashMap<ClosureId, BasicBlockId>,
     pub basic_blocks: Arena<BasicBlock>,
-    pub reg_maps: FxHashMap<BasicBlockId, BitVec>,
+    pub reg_maps: FxHashMap<BasicBlockId, Vec<Reg>>,
+    pub layouts: Arena<Layout>,
 }
 
 pub struct BasicBlock {
@@ -1063,6 +1071,26 @@ pub enum RValue {
         closure: RegId,
         captures: Vec<RegId>,
     },
+}
+
+impl RValue {
+    pub fn is_pure(&self) -> bool {
+        match self {
+            Self::Use(_)
+            | Self::Field { .. }
+            | Self::ArrayLength { .. }
+            | Self::Index { .. }
+            | Self::Not(_)
+            | Self::F64Neg(_)
+            | Self::I64Neg(_) => true,
+            Self::String(..)
+            | Self::Struct { .. }
+            | Self::Array { .. }
+            | Self::ArrayRepeat { .. }
+            | Self::Closure { .. } => false,
+            Self::Binary { op, .. } => !matches!(op, BinaryOp::I64Div | BinaryOp::U64Div),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -41,7 +41,7 @@ fn collect_dead_stores(ir: &ir::Ir, function: ir::BasicBlockId) -> Vec<(ir::Basi
             }
             let stmt = &ir.basic_blocks[block].statements[i];
             if let ir::Statement::Assign { reg, value } = stmt {
-                if is_pure(value) && !tracker.live[*reg as usize] {
+                if value.is_pure() && !tracker.live[*reg as usize] {
                     dead.push((block, i));
                 } else {
                     tracker.live.set(*reg as usize, false);
@@ -53,24 +53,6 @@ fn collect_dead_stores(ir: &ir::Ir, function: ir::BasicBlockId) -> Vec<(ir::Basi
         }
     }
     dead
-}
-
-fn is_pure(value: &ir::RValue) -> bool {
-    match value {
-        ir::RValue::Use(_)
-        | ir::RValue::Field { .. }
-        | ir::RValue::ArrayLength { .. }
-        | ir::RValue::Index { .. }
-        | ir::RValue::Not(_)
-        | ir::RValue::F64Neg(_)
-        | ir::RValue::I64Neg(_) => true,
-        ir::RValue::String(..)
-        | ir::RValue::Struct { .. }
-        | ir::RValue::Array { .. }
-        | ir::RValue::ArrayRepeat { .. }
-        | ir::RValue::Closure { .. } => false,
-        ir::RValue::Binary { op, .. } => !matches!(op, ir::BinaryOp::I64Div | ir::BinaryOp::U64Div),
-    }
 }
 
 struct LiveVariableTracker {

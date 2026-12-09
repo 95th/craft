@@ -42,6 +42,10 @@ impl Layouts {
         }
     }
 
+    pub fn into_inner(self) -> Arena<Layout> {
+        self.arena
+    }
+
     pub fn layout(&mut self, typ: TypId, ctx: &mut TypeContext) -> LayoutId {
         let typ = ctx.resolve(typ);
         if let Some(&layout) = self.type_map.get(&typ) {
@@ -52,10 +56,6 @@ impl Layouts {
         let id = self.intern(layout);
         self.type_map.insert(typ, id);
         id
-    }
-
-    pub fn get(&self, layout: LayoutId) -> &Layout {
-        &self.arena[layout]
     }
 
     fn intern(&mut self, layout: Layout) -> LayoutId {

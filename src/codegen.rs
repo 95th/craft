@@ -684,7 +684,7 @@ impl<'a> Codegen<'a> {
         let mut live = BitVec::new();
         for (i, interval) in self.curr_liveness.reg_interval.iter().enumerate() {
             if interval.start < self.stmt_idx && interval.end > self.stmt_idx {
-                if !ref_map[i] {
+                if !ref_map[i].is_ref {
                     // not a reference slot
                     continue;
                 }
