@@ -301,7 +301,18 @@ impl<'a> Lowering<'a> {
                 let op = BinaryOp::from_ast(op, self.resolve_typ(lhs_typ));
                 let lhs = self.lower_expr(lhs);
                 let rhs = self.lower_expr(rhs);
-                self.store_value(dest, RValue::Binary { op, lhs, rhs });
+
+                let layout = self.layouts.layout(lhs_typ, &mut self.tcx.types);
+                if self.layouts.is_zst(layout) {
+                    let constant = match op {
+                        BinaryOp::Equal => Constant::Bool(true),
+                        BinaryOp::NotEqual => Constant::Bool(false),
+                        _ => unreachable!(),
+                    };
+                    self.store_constant(dest, constant);
+                } else {
+                    self.store_value(dest, RValue::Binary { op, lhs, rhs });
+                }
             }
             ast::Expr::BinaryAssign { lhs, op, rhs } => {
                 let lhs_typ = self.tcx.expr_types[&lhs];
@@ -505,8 +516,6 @@ impl<'a> Lowering<'a> {
                 }
                 if let Some(expr) = expr {
                     self.lower_expr_into(dest, expr)
-                } else {
-                    self.store_constant(dest, Constant::Unit);
                 }
             }
             ast::Expr::Variable { .. } => {
@@ -550,10 +559,15 @@ impl<'a> Lowering<'a> {
             }
             ast::Expr::Assign { lhs, rhs } => {
                 let place = self.lower_place(lhs);
+                let lhs_typ = self.tcx.expr_types[&lhs];
+                let layout = self.layouts.layout(lhs_typ, &mut self.tcx.types);
                 match place {
                     Place::Reg(reg) => self.lower_expr_into(reg, rhs),
                     Place::Field(obj, index) => {
                         let value = self.lower_expr(rhs);
+                        if self.layouts.is_zst(layout) {
+                            return;
+                        }
                         self.push_stmt(Statement::SetField {
                             base: obj,
                             index,
@@ -562,6 +576,9 @@ impl<'a> Lowering<'a> {
                     }
                     Place::Index(array, index) => {
                         let value = self.lower_expr(rhs);
+                        if self.layouts.is_zst(layout) {
+                            return;
+                        }
                         self.push_stmt(Statement::SetIndex {
                             base: array,
                             index,
@@ -668,9 +685,7 @@ impl<'a> Lowering<'a> {
                 self.set_terminator(Terminator::Return);
                 self.current_block = self.create_block();
             }
-            ast::Expr::Unit => {
-                self.store_constant(dest, Constant::Unit);
-            }
+            ast::Expr::Unit => {}
             ast::Expr::Closure(..) => {
                 let closure_id = self.next_closure_id;
                 self.next_closure_id += 1;
@@ -804,23 +819,31 @@ impl<'a> Lowering<'a> {
 
     fn is_ref_typ(&mut self, typ: TypId) -> bool {
         match self.resolve_typ(typ) {
-            Typ::Unit | Typ::Bool | Typ::F64 | Typ::I64 | Typ::U64 | Typ::Fn(..) | Typ::Never => {
-                false
-            }
-            Typ::String
+            Typ::Unit
+            | Typ::Bool
+            | Typ::F64
+            | Typ::I64
+            | Typ::U64
+            | Typ::Fn(..)
+            | Typ::Never
             | Typ::NamedStruct(..)
             | Typ::NamedTuple(..)
-            | Typ::Tuple(..)
-            | Typ::Array(..) => true,
+            | Typ::Tuple(..) => false,
+            Typ::String | Typ::Array(..) => true,
             Typ::Unknown(..) | Typ::TypeParam(..) => unreachable!(),
         }
     }
 
-    fn store_constant(&mut self, dest: RegId, value: Constant) {
-        self.store_value(dest, RValue::Use(Operand::Constant(value)));
+    fn store_constant(&mut self, dest: RegId, constant: Constant) {
+        self.store_value(dest, RValue::Use(Operand::Constant(constant)));
     }
 
     fn store_value(&mut self, dest: RegId, value: RValue) {
+        let layout = self.reg_map[dest as usize].layout;
+        if self.layouts.is_zst(layout) {
+            return;
+        }
+
         self.push_stmt(Statement::Assign { reg: dest, value });
     }
 
@@ -1082,12 +1105,12 @@ impl RValue {
             | Self::Index { .. }
             | Self::Not(_)
             | Self::F64Neg(_)
-            | Self::I64Neg(_) => true,
-            Self::String(..)
+            | Self::I64Neg(_)
+            | Self::String(..)
             | Self::Struct { .. }
             | Self::Array { .. }
             | Self::ArrayRepeat { .. }
-            | Self::Closure { .. } => false,
+            | Self::Closure { .. } => true,
             Self::Binary { op, .. } => !matches!(op, BinaryOp::I64Div | BinaryOp::U64Div),
         }
     }
@@ -1095,7 +1118,6 @@ impl RValue {
 
 #[derive(Debug, Clone, Copy)]
 pub enum Constant {
-    Unit,
     Bool(bool),
     I64(i64),
     U64(u64),
@@ -1107,7 +1129,6 @@ pub enum Constant {
 impl PartialEq for Constant {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Unit, Self::Unit) => true,
             (Self::Bool(l), Self::Bool(r)) => l == r,
             (Self::I64(l), Self::I64(r)) => l == r,
             (Self::U64(l), Self::U64(r)) => l == r,

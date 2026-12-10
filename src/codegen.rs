@@ -507,7 +507,6 @@ impl<'a> Codegen<'a> {
             ir::Operand::Constant(ir::Constant::Bool(rhs)) => {
                 self.gen_binary_other(op, lhs, rhs as u64, dest)
             }
-            ir::Operand::Constant(ir::Constant::Unit) => self.gen_binary_other(op, lhs, 0, dest),
             _ => self.gen_binary_reg(op, lhs, rhs, dest),
         }
     }
@@ -651,7 +650,6 @@ impl<'a> Codegen<'a> {
 
     fn gen_constant(&mut self, constant: ir::Constant, dest: Reg) {
         match constant {
-            ir::Constant::Unit => self.code.op_const(dest, 0),
             ir::Constant::Bool(x) => self.code.op_const(dest, if x { 1 } else { 0 }),
             ir::Constant::I64(x) => {
                 let x = u64::from_ne_bytes(x.to_ne_bytes());

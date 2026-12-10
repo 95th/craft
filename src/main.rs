@@ -2524,4 +2524,34 @@ mod tests {
         "#;
         run_ok(source);
     }
+
+    #[test]
+    fn test_zst_assign() {
+        let source = r#"
+            struct Foo {
+                f: ()
+            }
+
+            let f = Foo { f: () };
+            let g = Foo { f: {} };
+            if f == g {
+                print("Hello");
+            }
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_zst_return() {
+        let source = r#"
+            fn foo() {
+                print("hello");
+            }
+            let f = foo();
+            if f == () {
+                print("Bar");
+            }
+        "#;
+        run_ok(source);
+    }
 }
