@@ -297,7 +297,7 @@ impl<'a> Lowering<'a> {
                 self.current_block = merge_block;
             }
             ast::Expr::Binary { lhs, op, rhs } => {
-                let lhs_typ = self.tcx.expr_types[&lhs];
+                let lhs_typ = self.concrete_typ(self.tcx.expr_types[&lhs]);
                 let op = BinaryOp::from_ast(op, self.resolve_typ(lhs_typ));
                 let lhs = self.lower_expr(lhs);
                 let rhs = self.lower_expr(rhs);
@@ -559,7 +559,7 @@ impl<'a> Lowering<'a> {
             }
             ast::Expr::Assign { lhs, rhs } => {
                 let place = self.lower_place(lhs);
-                let lhs_typ = self.tcx.expr_types[&lhs];
+                let lhs_typ = self.concrete_typ(self.tcx.expr_types[&lhs]);
                 let layout = self.layouts.layout(lhs_typ, &mut self.tcx.types);
                 match place {
                     Place::Reg(reg) => self.lower_expr_into(reg, rhs),

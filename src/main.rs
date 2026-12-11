@@ -2554,4 +2554,17 @@ mod tests {
         "#;
         run_ok(source);
     }
+
+    #[test]
+    fn test_zst_with_generics() {
+        let source = r#"
+            fn foo<T>(t: T, u: T) -> bool {
+                t == u
+            }
+            let a = foo((), ());
+            let b = foo(10, 20);
+            let c = foo(true, false);
+        "#;
+        run_ok(source);
+    }
 }
