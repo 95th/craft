@@ -48,11 +48,11 @@ impl CopyPropagation {
                 self.rewrite_operand(callee);
             }
             ir::Statement::SetField { base, value, .. } => {
-                self.rewrite_operand(base);
+                self.rewrite_reg(base);
                 self.rewrite_operand(value);
             }
             ir::Statement::SetIndex { base, index, value } => {
-                self.rewrite_operand(base);
+                self.rewrite_reg(base);
                 self.rewrite_operand(index);
                 self.rewrite_operand(value);
             }
@@ -66,13 +66,13 @@ impl CopyPropagation {
         match value {
             RValue::Use(operand) => self.rewrite_operand(operand),
             RValue::Field { base, .. } => {
-                self.rewrite_operand(base);
+                self.rewrite_reg(base);
             }
             RValue::ArrayLength { array } => {
-                self.rewrite_operand(array);
+                self.rewrite_reg(array);
             }
             RValue::Index { base, index } => {
-                self.rewrite_operand(base);
+                self.rewrite_reg(base);
                 self.rewrite_operand(index);
             }
             RValue::Binary { lhs, rhs, .. } => {
@@ -94,16 +94,18 @@ impl CopyPropagation {
     fn rewrite_operand(&mut self, operand: &mut ir::Operand) {
         match operand {
             ir::Operand::Constant(..) => {}
-            ir::Operand::Reg(reg) => {
-                let mut new_reg = *reg;
-                while let Some(&x) = self.map.get(&new_reg) {
-                    new_reg = x;
-                }
-                if new_reg != *reg {
-                    *reg = new_reg;
-                    self.changed = true;
-                }
-            }
+            ir::Operand::Reg(reg) => self.rewrite_reg(reg),
+        }
+    }
+
+    fn rewrite_reg(&mut self, reg: &mut ir::RegId) {
+        let mut new_reg = *reg;
+        while let Some(&x) = self.map.get(&new_reg) {
+            new_reg = x;
+        }
+        if new_reg != *reg {
+            *reg = new_reg;
+            self.changed = true;
         }
     }
 }

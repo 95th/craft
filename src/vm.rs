@@ -296,6 +296,7 @@ impl VM {
                 Opcode::Copy => {
                     let dest = self.frame.reg();
                     let src = self.frame.reg();
+                    let _count = self.frame.u16();
                     let value = self.load(src);
                     self.store(dest, value);
                 }
@@ -728,45 +729,4 @@ impl VM {
                 }
             });
     }
-}
-
-#[test]
-fn test_run() {
-    use std::time::Instant;
-
-    let mut code = Code::new();
-    let main = code.start_function();
-    code.op_const(1, 35);
-    let fib_ref = code.len() + 3;
-    code.op_call_imm(0, 0);
-    code.op_print_u64(0);
-    code.op_return();
-
-    let fib = code.start_function();
-    code.write_u64_at(fib_ref, fib as u64);
-    code.op_binary_imm(Opcode::U64LessI, 2, 1, 2);
-
-    let false_offset = code.op_jump_if_false(2);
-    code.op_copy(0, 1);
-    code.op_return();
-
-    code.patch_jump(false_offset, code.len());
-    code.op_binary_imm(Opcode::U64SubI, 5, 1, 1);
-    code.op_call_imm(4, fib as u32);
-
-    code.op_binary_imm(Opcode::U64SubI, 6, 1, 2);
-    code.op_call_imm(5, fib as u32);
-
-    code.op_binary(Opcode::U64Add, 0, 4, 5);
-    code.op_return();
-
-    code.update_frame_size(main, 3);
-    code.update_frame_size(fib, 10);
-
-    code.disassemble(code.len());
-
-    let mut vm = VM::new(code);
-    let start = Instant::now();
-    vm.run().expect("Ok");
-    println!("took: {:?}", start.elapsed());
 }

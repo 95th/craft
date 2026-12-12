@@ -119,12 +119,10 @@ impl ConstPropagation {
                     self.current.insert(*reg, constant);
                 }
             }
-            ir::Statement::SetField { base, value, .. } => {
-                self.rewrite_operand(base);
+            ir::Statement::SetField { value, .. } => {
                 self.rewrite_operand(value);
             }
-            ir::Statement::SetIndex { base, index, value } => {
-                self.rewrite_operand(base);
+            ir::Statement::SetIndex { index, value, .. } => {
                 self.rewrite_operand(index);
                 self.rewrite_operand(value);
             }
@@ -146,12 +144,11 @@ impl ConstPropagation {
     fn rewrite_rvalue(&mut self, value: &mut ir::RValue) {
         match value {
             ir::RValue::Use(operand) => self.rewrite_operand(operand),
-            ir::RValue::Field { base, .. } => self.rewrite_operand(base),
-            ir::RValue::Index { base, index } => {
-                self.rewrite_operand(base);
+            ir::RValue::Field { .. } => {}
+            ir::RValue::Index { index, .. } => {
                 self.rewrite_operand(index);
             }
-            ir::RValue::ArrayLength { array } => self.rewrite_operand(array),
+            ir::RValue::ArrayLength { .. } => {}
             ir::RValue::Binary { lhs, rhs, .. } => {
                 self.rewrite_operand(lhs);
                 self.rewrite_operand(rhs);

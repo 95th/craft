@@ -2567,4 +2567,65 @@ mod tests {
         "#;
         run_ok(source);
     }
+
+    #[test]
+    fn test_sized() {
+        let source = r#"
+            let a = true;
+            let b = false;
+            let c = 10;
+            let d = c + c;
+            let e = false;
+            print(e);
+            print(d);
+            print(c);
+            print(b);
+            print(a);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_sized_fn() {
+        let source = r#"
+            fn foo(n: u64) -> u64 { n }
+
+            print(foo(10));
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_sized_fn_unit_return() {
+        let source = r#"
+            fn foo(n: u64) { print(n); }
+            foo(10);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_sized_fn_bool_params() {
+        let source = r#"
+            fn foo(a: bool, b: bool) { print(a == b); }
+            foo(true, false);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_sized_struct() {
+        let source = r#"
+            struct First { a: u64, b: bool }
+            struct Mix { a: u64, b: bool, c: (), d: First }
+
+            let m = Mix { a: 10, b: true, c: (), d: First { a: 30, b: true } };
+            print(m.a);
+            print(m.b);
+            print(m.c);
+            print(m.d.a);
+            print(m.d.b);
+        "#;
+        run_ok(source);
+    }
 }

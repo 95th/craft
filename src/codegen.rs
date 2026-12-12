@@ -10,7 +10,7 @@ use crate::{
     ir,
     liveness::{Interval, Liveness, LivenessAnalysis},
     typechecker::TyCtxt,
-    types::Typ,
+    types::{Typ, layout::LayoutKind},
 };
 
 pub struct Codegen<'a> {
@@ -23,9 +23,9 @@ pub struct Codegen<'a> {
     closure_worklist: VecDeque<(ir::ClosureId, usize, bool)>,
     string_worklist: Vec<(StrId, usize)>,
     reg_map: FxHashMap<u32, Reg>,
-    next_reg: Reg,
-    next_scratch_reg: Reg,
-    max_scratch_reg: Reg,
+    next_reg: u16,
+    next_scratch_reg: u16,
+    max_scratch_reg: u16,
     stmt_idx: usize,
     curr_fn: ir::BasicBlockId,
     curr_liveness: Liveness,
@@ -148,25 +148,28 @@ impl<'a> Codegen<'a> {
 
         self.reg_map.clear();
         let mut active_ir_regs = FxHashSet::default();
-        let mut active = FxHashMap::<Reg, (ir::RegId, usize)>::default();
-        let mut live = BitVec::<usize>::new();
+        let mut active = FxHashMap::<Reg, Used>::default();
         let mut just_freed = Vec::new();
+        let mut live = BitVec::<usize>::new();
 
+        let regs = &self.ir.reg_maps[&self.curr_fn];
         for (ir_reg, interval) in intervals {
             if active_ir_regs.contains(&ir_reg) {
                 continue;
             }
 
-            for (reg, (ir_reg, end)) in active.iter() {
-                if *end <= interval.start {
-                    just_freed.push(*reg);
-                    active_ir_regs.remove(ir_reg);
+            for (&reg, used) in active.iter() {
+                if used.end <= interval.start {
+                    just_freed.push(reg);
+                    active_ir_regs.remove(&used.reg);
                 }
             }
 
-            while let Some(reg) = just_freed.pop() {
-                active.remove(&reg);
-                live.set(reg as usize, false);
+            while let Some(free) = just_freed.pop() {
+                active.remove(&free);
+                for i in free.offset..free.offset + free.size {
+                    live.set(i as usize, false);
+                }
             }
 
             if let Some(&(ir_start, ir_end)) = reg_groups.get(&ir_reg) {
@@ -178,34 +181,67 @@ impl<'a> Codegen<'a> {
                     live.len()
                 };
 
+                let mut base = start_reg;
                 for j in 0..len {
-                    let reg = start_reg + j;
                     let ir_reg = ir_start + j as u32;
-                    if reg < live.len() {
-                        live.set(reg, true);
-                    } else {
-                        live.push(true);
+                    let layout = &self.ir.layouts[regs[ir_reg as usize].layout];
+                    base = base.next_multiple_of(layout.align as usize);
+                    let reg = Reg {
+                        offset: base as u16,
+                        size: layout.size as u16,
+                    };
+                    for _ in 0..layout.size {
+                        set_bit(&mut live, base);
+                        base += 1;
                     }
-                    self.reg_map.insert(ir_reg, reg as Reg);
+                    self.reg_map.insert(ir_reg, reg);
                     let interval = self.curr_liveness.reg_interval[ir_reg as usize];
-                    active.insert(reg as Reg, (ir_reg, interval.end));
+                    active.insert(
+                        reg,
+                        Used {
+                            reg: ir_reg,
+                            end: interval.end,
+                        },
+                    );
                     active_ir_regs.insert(ir_reg);
                 }
             } else {
-                let reg = if let Some(reg) = live.iter_zeros().next() {
-                    live.set(reg, true);
-                    reg as Reg
-                } else {
-                    let reg = live.len();
-                    live.push(true);
-                    reg as Reg
+                let layout = regs[ir_reg as usize].layout;
+                let layout = &self.ir.layouts[layout];
+                let mut base = live.len();
+                for i in live.iter_zeros() {
+                    let i = i.next_multiple_of(layout.align as usize);
+                    if live
+                        .get(i..i + layout.size as usize)
+                        .is_some_and(|x| x.not_any())
+                    {
+                        base = i;
+                        break;
+                    }
+                }
+
+                base = base.next_multiple_of(layout.align as usize);
+                let reg = Reg {
+                    offset: base as u16,
+                    size: layout.size as u16,
                 };
+
+                for _ in 0..layout.size {
+                    set_bit(&mut live, base);
+                    base += 1;
+                }
                 self.reg_map.insert(ir_reg, reg);
-                active.insert(reg, (ir_reg, interval.end));
+                active.insert(
+                    reg,
+                    Used {
+                        reg: ir_reg,
+                        end: interval.end,
+                    },
+                );
                 active_ir_regs.insert(ir_reg);
             }
         }
-        self.next_reg = live.len() as Reg;
+        self.next_reg = live.len() as u16;
         self.next_scratch_reg = self.next_reg;
         self.max_scratch_reg = self.next_reg;
     }
@@ -321,12 +357,12 @@ impl<'a> Codegen<'a> {
                 self.gen_rvalue(value, reg);
             }
             ir::Statement::SetField { base, index, value } => {
-                let reg = self.gen_operand(base);
+                let reg = self.gen_reg(base);
                 let value = self.gen_operand(value);
                 self.code.op_set_struct_property(reg, index as u8, value);
             }
             ir::Statement::SetIndex { base, index, value } => {
-                let reg = self.gen_operand(base);
+                let reg = self.gen_reg(base);
                 let index = self.gen_operand(index);
                 let value = self.gen_operand(value);
                 self.code.op_set_struct_index(reg, index, value);
@@ -355,7 +391,7 @@ impl<'a> Codegen<'a> {
                 let return_reg = self.gen_reg(return_reg);
                 match callee {
                     ir::Operand::Constant(constant) => {
-                        let offset = self.code.len() + 1 + std::mem::size_of::<Reg>();
+                        let offset = self.code.len() + 1 + std::mem::size_of::<u16>();
                         self.code.op_call_imm(return_reg, 0);
                         match constant {
                             ir::Constant::Function(id) => {
@@ -383,15 +419,26 @@ impl<'a> Codegen<'a> {
         match *value {
             ir::RValue::Use(operand) => self.gen_operand_into(operand, dest),
             ir::RValue::Field { base, index } => {
-                let reg = self.gen_operand(base);
-                self.code.op_get_struct_property(dest, reg, index as u8);
+                let layout = self.ir.reg_maps[&self.curr_fn][base as usize].layout;
+                let layout = &self.ir.layouts[layout];
+                let field_layout = match layout.kind {
+                    LayoutKind::Struct { ref fields } => &fields[index as usize],
+                    _ => unreachable!(),
+                };
+                let reg = self.gen_reg(base);
+                let field_offset = reg.offset + field_layout.offset as u16;
+                let field_reg = Reg {
+                    offset: field_offset,
+                    size: self.ir.layouts[field_layout.layout].size as u16,
+                };
+                self.code.op_copy(dest, field_reg);
             }
             ir::RValue::ArrayLength { array } => {
-                let reg = self.gen_operand(array);
+                let reg = self.gen_reg(array);
                 self.code.op_get_struct_len(dest, reg);
             }
             ir::RValue::Index { base, index } => {
-                let reg = self.gen_operand(base);
+                let reg = self.gen_reg(base);
                 let index = self.gen_operand(index);
                 self.code.op_get_struct_index(dest, reg, index);
             }
@@ -409,30 +456,21 @@ impl<'a> Codegen<'a> {
                 self.code.op_neg_i64(dest, reg);
             }
             ir::RValue::String(s) => {
-                let offset = self.code.len() + 1 + std::mem::size_of::<Reg>();
+                let offset = self.code.len() + 1 + std::mem::size_of::<u16>();
                 self.code.op_string(dest, 0);
                 self.string_worklist.push((s, offset));
                 let live = self.get_live_regs();
                 self.code.add_safepoint(self.code.len(), live);
             }
-            ir::RValue::Struct {
-                ref fields,
-                ref ref_map,
-            } => {
+            ir::RValue::Struct { ref fields, .. } => {
                 let first = fields.first().map_or(dest, |f| self.gen_reg(*f));
-                self.code.op_struct(
+                self.code.op_copy(
                     dest,
-                    first,
-                    fields.len() as u8,
-                    Layout::Struct(ref_map.clone()),
+                    Reg {
+                        offset: first.offset,
+                        size: dest.size,
+                    },
                 );
-                let mut live = self.get_live_regs();
-                for (i, r) in fields.iter().enumerate() {
-                    if ref_map[i] {
-                        set_bit(&mut live, self.gen_reg(*r) as usize);
-                    }
-                }
-                self.code.add_safepoint(self.code.len(), live);
             }
             ir::RValue::Array {
                 ref elements,
@@ -445,7 +483,8 @@ impl<'a> Codegen<'a> {
                 let mut live = self.get_live_regs();
                 if is_ref {
                     for r in elements {
-                        set_bit(&mut live, self.gen_reg(*r) as usize);
+                        let reg = self.gen_reg(*r);
+                        set_bit(&mut live, reg.offset as usize);
                     }
                 }
                 self.code.add_safepoint(self.code.len(), live);
@@ -462,7 +501,7 @@ impl<'a> Codegen<'a> {
 
                 let mut live = self.get_live_regs();
                 if is_ref {
-                    set_bit(&mut live, value as usize);
+                    set_bit(&mut live, value.offset as usize);
                 }
                 self.code.add_safepoint(self.code.len(), live);
             }
@@ -472,7 +511,7 @@ impl<'a> Codegen<'a> {
                 ref captures,
             } => {
                 let closure = self.gen_reg(closure);
-                let offset = self.code.len() + 1 + std::mem::size_of::<Reg>();
+                let offset = self.code.len() + 1 + std::mem::size_of::<u16>();
                 self.code.op_const(closure, 0);
                 self.closure_worklist.push_back((closure_id, offset, false));
 
@@ -486,7 +525,7 @@ impl<'a> Codegen<'a> {
                 );
                 let mut live = self.get_live_regs();
                 for r in captures.iter() {
-                    set_bit(&mut live, self.gen_reg(*r) as usize);
+                    set_bit(&mut live, self.gen_reg(*r).offset as usize);
                 }
                 self.code.add_safepoint(self.code.len(), live);
             }
@@ -630,9 +669,7 @@ impl<'a> Codegen<'a> {
             }
             ir::Operand::Reg(reg) => {
                 let reg = self.gen_reg(reg);
-                if reg != dest {
-                    self.code.op_copy(dest, reg);
-                }
+                self.code.op_copy(dest, reg);
             }
         }
     }
@@ -640,7 +677,7 @@ impl<'a> Codegen<'a> {
     fn gen_operand(&mut self, operand: ir::Operand) -> Reg {
         match operand {
             ir::Operand::Constant(constant) => {
-                let dest = self.new_scratch_reg();
+                let dest = self.new_scratch_reg(constant.layout());
                 self.gen_constant(constant, dest);
                 dest
             }
@@ -661,14 +698,14 @@ impl<'a> Codegen<'a> {
                 self.code.op_const(dest, x);
             }
             ir::Constant::Function(id) => {
-                let offset = self.code.len() + 1 + std::mem::size_of::<Reg>();
+                let offset = self.code.len() + 1 + std::mem::size_of::<u16>();
                 self.code.op_const(dest, 0);
                 self.function_worklist.push_back((id, offset, false));
                 self.code
                     .op_struct(dest, dest, 1, Layout::Struct(BitVec::repeat(false, 1)));
             }
             ir::Constant::Closure(id) => {
-                let offset = self.code.len() + 1 + std::mem::size_of::<Reg>();
+                let offset = self.code.len() + 1 + std::mem::size_of::<u16>();
                 self.code.op_const(dest, 0);
                 self.closure_worklist.push_back((id, offset, false));
                 self.code
@@ -686,8 +723,8 @@ impl<'a> Codegen<'a> {
                     // not a reference slot
                     continue;
                 }
-                let reg = self.gen_reg(i as ir::RegId) as usize;
-                set_bit(&mut live, reg);
+                let reg = self.gen_reg(i as ir::RegId);
+                set_bit(&mut live, reg.offset as usize);
             }
         }
         live
@@ -697,10 +734,13 @@ impl<'a> Codegen<'a> {
         self.reg_map[&reg_id]
     }
 
-    fn new_scratch_reg(&mut self) -> Reg {
-        let reg = self.next_scratch_reg;
-        self.next_scratch_reg += 1;
-        reg
+    fn new_scratch_reg(&mut self, layout: crate::types::layout::Layout) -> Reg {
+        let offset = self.next_scratch_reg.next_multiple_of(layout.align as u16);
+        self.next_scratch_reg += offset + layout.size as u16;
+        Reg {
+            offset,
+            size: layout.size as u16,
+        }
     }
 
     fn reset_scratch_regs(&mut self) {
@@ -714,4 +754,10 @@ fn set_bit(vec: &mut BitVec, index: usize) {
         vec.push(false);
     }
     vec.set(index, true);
+}
+
+#[derive(Clone, Copy)]
+struct Used {
+    reg: ir::RegId,
+    end: usize,
 }

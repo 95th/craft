@@ -139,7 +139,11 @@ pub enum Opcode {
     FnStart = u8::MAX,
 }
 
-pub type Reg = u16;
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+pub struct Reg {
+    pub offset: u16,
+    pub size: u16,
+}
 
 pub struct Code {
     code: Vec<u8>,
@@ -184,38 +188,38 @@ impl Code {
 
     pub fn op_const(&mut self, dest: Reg, value: u64) {
         self.op(Const);
-        self.write_u16(dest);
+        self.write_u16(dest.offset);
         self.write_u64(value);
     }
 
     pub fn op_string(&mut self, dest: Reg, value: u64) {
         self.op(String);
-        self.write_u16(dest);
+        self.write_u16(dest.offset);
         self.write_u64(value);
     }
 
     pub fn op_call(&mut self, callee: Reg, arg_count: u8) {
         self.op(Call);
-        self.write_u16(callee);
+        self.write_u16(callee.offset);
         self.write_u8(arg_count);
     }
 
     pub fn op_call_imm(&mut self, dest: Reg, callee: u32) {
         self.op(CallI);
-        self.write_u16(dest);
+        self.write_u16(dest.offset);
         self.write_u32(callee);
     }
 
     pub fn op_jump_if_true(&mut self, cond: Reg) -> usize {
         self.op(JumpIfTrue);
-        self.write_u16(cond);
+        self.write_u16(cond.offset);
         self.write_i32(0);
         self.code.len() - 4
     }
 
     pub fn op_jump_if_false(&mut self, cond: Reg) -> usize {
         self.op(JumpIfFalse);
-        self.write_u16(cond);
+        self.write_u16(cond.offset);
         self.write_i32(0);
         self.code.len() - 4
     }
@@ -235,8 +239,8 @@ impl Code {
         let layout = self.layouts.alloc(layout);
         self.op(Struct);
         self.write_u16(layout);
-        self.write_u16(dest);
-        self.write_u16(first);
+        self.write_u16(dest.offset);
+        self.write_u16(first.offset);
         self.write_u8(count);
     }
 
@@ -244,43 +248,43 @@ impl Code {
         let layout = self.layouts.alloc(layout);
         self.op(RepeatStruct);
         self.write_u16(layout);
-        self.write_u16(dest);
-        self.write_u16(value);
-        self.write_u16(count);
+        self.write_u16(dest.offset);
+        self.write_u16(value.offset);
+        self.write_u16(count.offset);
     }
 
     pub fn op_get_struct_property(&mut self, dest: Reg, obj: Reg, index: u8) {
         self.op(GetStructProperty);
-        self.write_u16(dest);
-        self.write_u16(obj);
+        self.write_u16(dest.offset);
+        self.write_u16(obj.offset);
         self.write_u8(index);
     }
 
     pub fn op_set_struct_property(&mut self, obj: Reg, index: u8, value: Reg) {
         self.op(SetStructProperty);
-        self.write_u16(obj);
+        self.write_u16(obj.offset);
         self.write_u8(index);
-        self.write_u16(value);
+        self.write_u16(value.offset);
     }
 
     pub fn op_get_struct_len(&mut self, dest: Reg, obj: Reg) {
         self.op(GetStructLen);
-        self.write_u16(dest);
-        self.write_u16(obj);
+        self.write_u16(dest.offset);
+        self.write_u16(obj.offset);
     }
 
     pub fn op_get_struct_index(&mut self, dest: Reg, obj: Reg, index: Reg) {
         self.op(GetStructIndex);
-        self.write_u16(dest);
-        self.write_u16(obj);
-        self.write_u16(index);
+        self.write_u16(dest.offset);
+        self.write_u16(obj.offset);
+        self.write_u16(index.offset);
     }
 
     pub fn op_set_struct_index(&mut self, obj: Reg, index: Reg, value: Reg) {
         self.op(SetStructIndex);
-        self.write_u16(obj);
-        self.write_u16(index);
-        self.write_u16(value);
+        self.write_u16(obj.offset);
+        self.write_u16(index.offset);
+        self.write_u16(value.offset);
     }
 
     pub fn op_return(&mut self) {
@@ -289,74 +293,79 @@ impl Code {
 
     pub fn op_print_f64(&mut self, value: Reg) {
         self.op(PrintF64);
-        self.write_u16(value);
+        self.write_u16(value.offset);
     }
 
     pub fn op_print_i64(&mut self, value: Reg) {
         self.op(PrintI64);
-        self.write_u16(value);
+        self.write_u16(value.offset);
     }
 
     pub fn op_print_u64(&mut self, value: Reg) {
         self.op(PrintU64);
-        self.write_u16(value);
+        self.write_u16(value.offset);
     }
 
     pub fn op_print_string(&mut self, value: Reg) {
         self.op(PrintString);
-        self.write_u16(value);
+        self.write_u16(value.offset);
     }
 
     pub fn op_print_bool(&mut self, value: Reg) {
         self.op(PrintBool);
-        self.write_u16(value);
+        self.write_u16(value.offset);
     }
 
     pub fn op_print_obj(&mut self, value: Reg) {
         self.op(PrintObj);
-        self.write_u16(value);
+        self.write_u16(value.offset);
     }
 
     pub fn op_assert(&mut self, value: Reg) {
         self.op(Assert);
-        self.write_u16(value);
+        self.write_u16(value.offset);
     }
 
     pub fn op_copy(&mut self, dest: Reg, src: Reg) {
+        assert_eq!(dest.size, src.size);
+        if dest == src || src.size == 0 {
+            return;
+        }
         self.op(Copy);
-        self.write_u16(dest);
-        self.write_u16(src);
+        self.write_u16(dest.offset);
+        self.write_u16(src.offset);
+        self.write_u16(src.size);
     }
 
     pub fn op_not(&mut self, dest: Reg, src: Reg) {
         self.op(Not);
-        self.write_u16(dest);
-        self.write_u16(src);
+        self.write_u16(dest.offset);
+        self.write_u16(src.offset);
     }
 
     pub fn op_neg_f64(&mut self, dest: Reg, src: Reg) {
         self.op(F64Neg);
-        self.write_u16(dest);
-        self.write_u16(src);
+        self.write_u16(dest.offset);
+        self.write_u16(src.offset);
     }
 
     pub fn op_neg_i64(&mut self, dest: Reg, src: Reg) {
         self.op(I64Neg);
-        self.write_u16(dest);
-        self.write_u16(src);
+        self.write_u16(dest.offset);
+        self.write_u16(src.offset);
     }
 
     pub fn op_binary(&mut self, op: Opcode, dest: Reg, lhs: Reg, rhs: Reg) {
         self.op(op);
-        self.write_u16(dest);
-        self.write_u16(lhs);
-        self.write_u16(rhs);
+        self.write_u16(dest.offset);
+        self.write_u16(lhs.offset);
+        self.write_u16(rhs.offset);
     }
 
     pub fn op_binary_imm(&mut self, op: Opcode, dest: Reg, lhs: Reg, rhs_value: u64) {
         self.op(op);
-        self.write_u16(dest);
-        self.write_u16(lhs);
+        self.write_u16(dest.offset);
+        self.write_u16(lhs.offset);
         self.write_u64(rhs_value);
     }
 
@@ -529,7 +538,13 @@ impl<'a> Disassembler<'a> {
                     let value = self.read_u16();
                     println!(" r{value}");
                 }
-                Copy | Not | F64Neg | I64Neg => {
+                Copy => {
+                    let dest = self.read_u16();
+                    let src = self.read_u16();
+                    let count = self.read_u16();
+                    println!(" r{dest} = r{src} ({count})");
+                }
+                Not | F64Neg | I64Neg => {
                     let dest = self.read_u16();
                     let src = self.read_u16();
                     println!(" r{dest} = r{src}");

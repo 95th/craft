@@ -46,10 +46,6 @@ impl Layouts {
         self.arena
     }
 
-    pub fn is_zst(&mut self, layout: LayoutId) -> bool {
-        self.arena[layout].size == 0
-    }
-
     pub fn layout(&mut self, typ: TypId, ctx: &mut TypeContext) -> LayoutId {
         let typ = ctx.resolve(typ);
         if let Some(&layout) = self.type_map.get(&typ) {
@@ -90,7 +86,7 @@ impl Layouts {
                 kind: LayoutKind::Scaler,
             },
             Typ::String => Layout {
-                size: 16,
+                size: 8,
                 align: 8,
                 kind: LayoutKind::Scaler,
             },
@@ -102,7 +98,7 @@ impl Layouts {
             }
             Typ::Tuple(fields) => self.compute_struct_layout(ctx, fields.iter().copied().collect()),
             Typ::Array(_) => Layout {
-                size: 16,
+                size: 8,
                 align: 8,
                 kind: LayoutKind::Scaler,
             },
