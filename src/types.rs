@@ -24,6 +24,7 @@ pub enum Typ {
     I64,
     U64,
     String,
+    Heap(TypId),
     NamedStruct(NamedStructTy),
     NamedTuple(NamedTupleTy),
     TypeParam(SymbolId),
@@ -124,6 +125,10 @@ impl TypeContext {
         }))
     }
 
+    pub fn reference(&mut self, typ: TypId) -> TypId {
+        self.intern(Typ::Heap(typ))
+    }
+
     pub fn named_struct(
         &mut self,
         name: SymbolId,
@@ -203,6 +208,7 @@ impl TypeContext {
                 a.name == b.name && self.can_unify_list(&a.type_params, &b.type_params)
             }
             (Typ::Array(a), Typ::Array(b)) => self.can_unify(a, b),
+            (Typ::Heap(a), Typ::Heap(b)) => self.can_unify(a, b),
             (Typ::Unknown(..), Typ::Unknown(..)) => true,
             (Typ::Unknown(_, constraint), known) | (known, Typ::Unknown(_, constraint)) => {
                 match constraint {
@@ -238,6 +244,7 @@ impl TypeContext {
                 }
             }
             (Typ::Array(a), Typ::Array(b)) => self.unify(a, b),
+            (Typ::Heap(a), Typ::Heap(b)) => self.unify(a, b),
             (Typ::Unknown(a, InferConstraint::Any), Typ::Unknown(b, InferConstraint::Any))
             | (Typ::Unknown(a, InferConstraint::Int), Typ::Unknown(b, InferConstraint::Int)) => {
                 self.infer.union(a, b);
@@ -393,7 +400,7 @@ impl TypeContext {
                     || t.fields.iter().any(|t| self.is_unresolved(*t))
             }
             Typ::Tuple(params) => params.iter().any(|t| self.is_unresolved(*t)),
-            Typ::Array(t) => self.is_unresolved(t),
+            Typ::Array(t) | Typ::Heap(t) => self.is_unresolved(t),
         }
     }
 
@@ -515,6 +522,10 @@ impl TypeContext {
                 buf.push('[');
                 self.write_typ(element, buf);
                 buf.push(']');
+            }
+            Typ::Heap(e) => {
+                buf.push('&');
+                self.write_typ(e, buf);
             }
         }
     }

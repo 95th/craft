@@ -114,6 +114,14 @@ impl Layouts {
                     kind: LayoutKind::Array(item),
                 }
             }
+            Typ::Heap(t) => {
+                let item = self.layout(*t, ctx);
+                Layout {
+                    size: 16,
+                    align: 8,
+                    kind: LayoutKind::Heap(item),
+                }
+            }
             Typ::Unknown(..) | Typ::TypeParam(..) => unreachable!(),
         }
     }

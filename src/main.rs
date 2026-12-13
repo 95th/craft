@@ -2652,4 +2652,51 @@ mod tests {
         "#;
         run_ok(source);
     }
+
+    #[test]
+    fn test_heap_struct() {
+        let source = r#"
+            struct Foo { a: u64, b: bool, c: u64 }
+
+            let foo = &Foo { a: 20, b: false, c: 2000 };
+            let bar = foo;
+            print(foo.a);
+
+            *foo = Foo { a: 30, b: true, c: 20 };
+            print(bar.a);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_heap_u64() {
+        let source = r#"
+            let a: &u64 = &2000;
+            let b = a;
+            *b = 1000;
+            print(*a);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_heap_field() {
+        let source = r#"
+            struct Foo {
+                a: u64,
+                b: &Bar,
+                c: bool
+            }
+
+            struct Bar(u64, u64);
+
+            let foo = Foo {
+                a: 100,
+                b: &Bar(10, 20),
+                c: true
+            };
+            print(foo.b.0);
+        "#;
+        run_ok(source);
+    }
 }

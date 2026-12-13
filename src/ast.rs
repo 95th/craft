@@ -107,6 +107,8 @@ pub enum Expr {
         index: ExprId,
     },
     Closure(Box<Closure>),
+    Alloc(ExprId),
+    Deref(ExprId),
     Error,
 }
 
@@ -181,6 +183,7 @@ pub enum Type {
     Unit,
     Tuple(Box<[TypeId]>),
     Array(TypeId),
+    Ref(TypeId),
     Error,
 }
 

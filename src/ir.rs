@@ -180,7 +180,7 @@ impl<'a> Lowering<'a> {
                 let reg = if self.is_captured(symbol) {
                     let layout = self.layouts.layout(typ, &mut self.tcx.types);
                     let heap = self.heap_alloc(layout);
-                    self.lower_expr_into(Place::Deref(heap), init);
+                    self.lower_expr_into(Place::Deref(Box::new(Place::Reg(heap))), init);
                     heap
                 } else {
                     let reg = self.new_reg_for_typ(typ);
@@ -200,7 +200,7 @@ impl<'a> Lowering<'a> {
                     let layout = self.layouts.layout(typ, &mut self.tcx.types);
                     let heap = self.heap_alloc(layout);
                     self.store_value(
-                        Place::Deref(heap),
+                        Place::Deref(Box::new(Place::Reg(heap))),
                         RValue::Use(Operand::Place(Place::Reg(reg))),
                     );
                     reg = heap;
@@ -405,6 +405,16 @@ impl<'a> Lowering<'a> {
                     self.lower_expr_into(Place::Field(Box::new(dest.clone()), i as u16), field);
                 }
             }
+            ast::Expr::Alloc(e) => {
+                let typ = self.concrete_typ(self.tcx.expr_types[&e]);
+                let layout = self.layouts.layout(typ, &mut self.tcx.types);
+                let heap = self.heap_alloc(layout);
+                self.lower_expr_into(Place::Deref(Box::new(Place::Reg(heap))), e);
+                self.store_value(dest, RValue::Use(Operand::Place(Place::Reg(heap))));
+            }
+            ast::Expr::Deref(e) => {
+                self.lower_expr_into(Place::Deref(Box::new(dest)), e);
+            }
             ast::Expr::StructField { obj, name } => {
                 let obj_typ = self.tcx.expr_types[&obj];
                 let place = self.lower_place(obj);
@@ -431,10 +441,10 @@ impl<'a> Lowering<'a> {
                 }
             }
             ast::Expr::TupleField { obj, index } => {
-                let place = self.lower_place(obj);
+                let obj = self.lower_place(obj);
                 self.store_value(
                     dest,
-                    RValue::Use(Operand::Place(Place::Field(Box::new(place), index))),
+                    RValue::Use(Operand::Place(Place::Field(Box::new(obj), index))),
                 );
             }
             ast::Expr::ArrayIndex { array, index } => {
@@ -643,7 +653,7 @@ impl<'a> Lowering<'a> {
             SymbolKind::Let | SymbolKind::Param => {
                 let reg = self.symbol_registers[&symbol_id];
                 if self.is_captured(symbol_id) {
-                    Operand::Place(Place::Deref(reg))
+                    Operand::Place(Place::Deref(Box::new(Place::Reg(reg))))
                 } else {
                     Operand::Place(Place::Reg(reg))
                 }
@@ -671,22 +681,37 @@ impl<'a> Lowering<'a> {
                 }
             }
             ast::Expr::TupleField { obj, index } => {
-                let obj = self.lower_place(obj);
+                let mut typ = self.tcx.expr_types[&obj];
+                let mut obj = self.lower_place(obj);
+                while let &Typ::Heap(t) = self.tcx.types.shallow_resolve(typ) {
+                    typ = t;
+                    obj = Place::Deref(Box::new(obj));
+                }
                 Place::Field(Box::new(obj), index)
             }
             ast::Expr::StructField { obj, name } => {
-                let typ = self.tcx.expr_types[&obj];
+                let mut typ = self.tcx.expr_types[&obj];
+                let mut obj = self.lower_place(obj);
+                while let &Typ::Heap(t) = self.tcx.types.shallow_resolve(typ) {
+                    typ = t;
+                    obj = Place::Deref(Box::new(obj));
+                }
                 let Typ::NamedStruct(t) = self.tcx.types.shallow_resolve(typ) else {
                     unreachable!();
                 };
                 let index = t.fields.get_index_of(&name).unwrap() as u16;
-                let obj = self.lower_place(obj);
                 Place::Field(Box::new(obj), index)
             }
             ast::Expr::ArrayIndex { array, index } => {
                 let array = self.lower_place(array);
                 let index = self.lower_expr(index);
                 Place::Index(Box::new(array), Box::new(index))
+            }
+            ast::Expr::Deref(e) => {
+                let typ = self.tcx.expr_types[&e];
+                let tmp = self.new_reg_for_typ(typ);
+                self.lower_expr_into(Place::Reg(tmp), e);
+                Place::Deref(Box::new(Place::Reg(tmp)))
             }
             _ => {
                 let tmp = self.new_reg_for_expr(expr);
@@ -722,7 +747,7 @@ impl<'a> Lowering<'a> {
             | Typ::NamedStruct(..)
             | Typ::NamedTuple(..)
             | Typ::Tuple(..) => false,
-            Typ::String | Typ::Array(..) => true,
+            Typ::String | Typ::Array(..) | Typ::Heap(..) => true,
             Typ::Unknown(..) | Typ::TypeParam(..) => unreachable!(),
         }
     }
@@ -905,7 +930,7 @@ pub enum Place {
     Reg(RegId),
     Field(Box<Place>, u16),
     Index(Box<Place>, Box<Operand>),
-    Deref(RegId),
+    Deref(Box<Place>),
 }
 
 #[derive(Debug)]
@@ -1310,8 +1335,8 @@ impl<'a> Regs<'a> {
                 self.visit_place(base, false, visitor);
                 self.visit_operand(index, visitor);
             }
-            Place::Deref(reg) => {
-                visitor.on_use(*reg);
+            Place::Deref(place) => {
+                self.visit_place(place, false, visitor);
             }
         }
     }

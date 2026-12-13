@@ -94,13 +94,16 @@ impl CopyPropagation {
 
     fn rewrite_place(&mut self, place: &mut ir::Place) {
         match place {
-            ir::Place::Reg(reg) | ir::Place::Deref(reg) => {
+            ir::Place::Reg(reg) => {
                 self.rewrite_reg(reg);
             }
             ir::Place::Field(base, ..) => self.rewrite_place(base),
             ir::Place::Index(base, index) => {
                 self.rewrite_place(base);
                 self.rewrite_operand(index);
+            }
+            ir::Place::Deref(place) => {
+                self.rewrite_place(place);
             }
         }
     }

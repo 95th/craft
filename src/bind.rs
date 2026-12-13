@@ -517,6 +517,8 @@ fn bind_expr(b: &mut Binder, node: ExprId) {
                 b.local_count = prev_local_count;
             });
         }
+        Expr::Alloc(expr) => bind_expr(b, expr),
+        Expr::Deref(expr) => bind_expr(b, expr),
         Expr::Error => unreachable!(),
     }
 }
@@ -548,6 +550,7 @@ fn bind_typ(b: &mut Binder, node: TypeId) {
             }
         }
         Type::Array(t) => bind_typ(b, t),
+        Type::Ref(t) => bind_typ(b, t),
         Type::Error => unreachable!(),
     }
 }

@@ -346,6 +346,7 @@ fn typ(p: &mut Parser) -> TypeId {
         Fn => fn_typ(p),
         OpenParen => tuple_typ(p),
         OpenBracket => array_typ(p),
+        Ampersand => ref_typ(p),
         _ => {
             p.error("unexpected token");
             p.ast.types.alloc(Type::Error, p.scanner.span())
@@ -445,6 +446,13 @@ fn array_typ(p: &mut Parser) -> TypeId {
     p.ast
         .types
         .alloc(Type::Array(element_typ), start.to(p.prev_span))
+}
+
+fn ref_typ(p: &mut Parser) -> TypeId {
+    p.advance();
+    let start = p.prev_span;
+    let typ = typ(p);
+    p.ast.types.alloc(Type::Ref(typ), start.to(p.prev_span))
 }
 
 fn expression(p: &mut Parser) -> ExprId {
@@ -598,6 +606,7 @@ fn check_valid_assignment_target(p: &mut Parser, expr: ExprId) {
             | Expr::StructField { .. }
             | Expr::TupleField { .. }
             | Expr::ArrayIndex { .. }
+            | Expr::Deref(..)
     ) {
         p.error_at("invalid assignment target", span);
     }
@@ -697,21 +706,18 @@ fn unary(p: &mut Parser) -> ExprId {
     p.advance();
     let start = p.prev_span;
     let expr = parse_precedence(p, Precedence::Unary as u8);
-    match op {
-        Bang => p.ast.exprs.alloc(Expr::Not(expr), start.to(p.prev_span)),
-        Minus => {
-            match p.ast.exprs[expr] {
-                Expr::Int(n) => return p.ast.exprs.alloc(Expr::Int(-n), start.to(p.prev_span)),
-                Expr::Number(n) => {
-                    return p.ast.exprs.alloc(Expr::Number(-n), start.to(p.prev_span));
-                }
-                _ => {}
-            }
-
-            p.ast.exprs.alloc(Expr::Negate(expr), start.to(p.prev_span))
-        }
+    let expr = match op {
+        Bang => Expr::Not(expr),
+        Minus => match p.ast.exprs[expr] {
+            Expr::Int(n) => Expr::Int(-n),
+            Expr::Number(n) => Expr::Number(-n),
+            _ => Expr::Negate(expr),
+        },
+        Ampersand => Expr::Alloc(expr),
+        Star => Expr::Deref(expr),
         _ => unreachable!(),
-    }
+    };
+    p.ast.exprs.alloc(expr, start.to(p.prev_span))
 }
 
 fn integer(p: &mut Parser) -> ExprId {
@@ -1005,7 +1011,7 @@ fn parse_prefix(p: &mut Parser) -> Option<ExprId> {
     Some(match p.token {
         OpenParen => tuple(p),
         OpenBracket => array(p),
-        Minus | Bang => unary(p),
+        Minus | Bang | Star | Ampersand => unary(p),
         IntegerLiteral => integer(p),
         NumberLiteral => number(p),
         StringLiteral => string(p),

@@ -509,12 +509,15 @@ impl<'a> Codegen<'a> {
                 let reg = self.gen_reg(*reg);
                 Address::stack(reg.offset as usize, layout)
             }
-            ir::Place::Deref(reg) => {
-                let layout = self.ir.reg_maps[&self.curr_fn][*reg as usize].layout;
-                let LayoutKind::Heap(layout) = self.ir.layouts[layout].kind else {
+            ir::Place::Deref(place) => {
+                let addr = self.resolve_place(place);
+                let LayoutKind::Heap(layout) = self.ir.layouts[addr.layout].kind else {
                     unreachable!()
                 };
-                let reg = self.gen_reg(*reg);
+                let (reg, is_temp) = self.addr_to_reg(addr);
+                if is_temp {
+                    self.code.op_load(reg, addr);
+                }
                 Address::heap(reg, 0, layout)
             }
             ir::Place::Field(base, index) => {
@@ -540,8 +543,13 @@ impl<'a> Codegen<'a> {
 
     fn resolve_place_layout(&self, place: &ir::Place) -> LayoutId {
         match place {
-            ir::Place::Reg(reg) | ir::Place::Deref(reg) => {
-                self.ir.reg_maps[&self.curr_fn][*reg as usize].layout
+            ir::Place::Reg(reg) => self.ir.reg_maps[&self.curr_fn][*reg as usize].layout,
+            ir::Place::Deref(place) => {
+                let layout = self.resolve_place_layout(place);
+                let LayoutKind::Heap(layout) = self.ir.layouts[layout].kind else {
+                    unreachable!()
+                };
+                layout
             }
             ir::Place::Field(base, index) => {
                 let layout = self.resolve_place_layout(base);

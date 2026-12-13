@@ -551,7 +551,10 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
             c.types.tuple(types)
         }
         Expr::TupleField { obj, index } => {
-            let expr_typ = check_expr(c, obj);
+            let mut expr_typ = check_expr(c, obj);
+            while let &Typ::Heap(t) = c.types.shallow_resolve(expr_typ) {
+                expr_typ = t;
+            }
             let typ = match c.types.shallow_resolve(expr_typ) {
                 Typ::Tuple(types) => types.get(index as usize).copied(),
                 Typ::NamedTuple(t) => t.fields.get(index as usize).copied(),
@@ -603,7 +606,10 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
             typ
         }
         Expr::StructField { obj, name } => {
-            let expr_typ = check_expr(c, obj);
+            let mut expr_typ = check_expr(c, obj);
+            while let &Typ::Heap(t) = c.types.shallow_resolve(expr_typ) {
+                expr_typ = t;
+            }
             match c.types.shallow_resolve(expr_typ) {
                 Typ::NamedStruct(t) => match t.fields.get(&name) {
                     Some(typ) => *typ,
@@ -682,6 +688,20 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
             c.containing_return_typ = prev_containing_return_typ;
             c.types.function([].into(), params, ret)
         }
+        Expr::Alloc(e) => {
+            let typ = check_expr(c, e);
+            c.types.reference(typ)
+        }
+        Expr::Deref(e) => {
+            let typ = check_expr(c, e);
+            match c.types.shallow_resolve(typ) {
+                Typ::Heap(t) => *t,
+                _ => {
+                    c.error("expect reference", c.ast.exprs.span(e));
+                    c.types.fresh_var()
+                }
+            }
+        }
         Expr::Error => unreachable!(),
     }
 }
@@ -709,6 +729,10 @@ fn check_typ(c: &mut TypeChecker, node: TypeId) -> TypId {
         Type::Array(element) => {
             let typ = check_typ(c, element);
             c.types.array(typ)
+        }
+        Type::Ref(e) => {
+            let typ = check_typ(c, e);
+            c.types.reference(typ)
         }
         Type::Error => unreachable!(),
     }
@@ -842,6 +866,10 @@ fn write_typ(typ: TypId, c: &mut TypeChecker, buf: &mut String) {
             buf.push('[');
             write_typ(element, c, buf);
             buf.push(']');
+        }
+        Typ::Heap(e) => {
+            buf.push('&');
+            write_typ(e, c, buf);
         }
     }
 }
