@@ -502,17 +502,21 @@ impl<'a> Codegen<'a> {
                 self.gen_reg(*reg).offset as usize,
                 self.ir.reg_maps[&self.curr_fn][*reg as usize].layout,
             ),
-            ir::Place::Field(place, index) => {
-                let mut addr = self.resolve_place(place);
-                let layout = self.resolve_place_layout(place);
-                let LayoutKind::Struct { fields } = &self.ir.layouts[layout].kind else {
+            ir::Place::Field(base, index) => {
+                let base_addr = self.resolve_place(base);
+                let base_layout = self.resolve_place_layout(base);
+                let LayoutKind::Struct { fields } = &self.ir.layouts[base_layout].kind else {
                     unreachable!()
                 };
-                addr.offset += fields[*index as usize].offset as usize;
-                addr
+                let field = &fields[*index as usize];
+                Address {
+                    base: base_addr.base,
+                    offset: base_addr.offset + field.offset as usize,
+                    layout: field.layout,
+                }
             }
-            ir::Place::Index(place, index) => {
-                let base = self.resolve_place(place);
+            ir::Place::Index(base, index) => {
+                let base = self.resolve_place(base);
                 let index = self.gen_operand(index);
                 todo!("Don't know what to do here")
             }
@@ -522,15 +526,15 @@ impl<'a> Codegen<'a> {
     fn resolve_place_layout(&self, place: &ir::Place) -> LayoutId {
         match place {
             ir::Place::Reg(reg) => self.ir.reg_maps[&self.curr_fn][*reg as usize].layout,
-            ir::Place::Field(place, index) => {
-                let layout = self.resolve_place_layout(place);
+            ir::Place::Field(base, index) => {
+                let layout = self.resolve_place_layout(base);
                 let LayoutKind::Struct { fields } = &self.ir.layouts[layout].kind else {
                     unreachable!()
                 };
                 fields[*index as usize].layout
             }
-            ir::Place::Index(place, ..) => {
-                let layout = self.resolve_place_layout(place);
+            ir::Place::Index(base, ..) => {
+                let layout = self.resolve_place_layout(base);
                 let LayoutKind::Array(item) = &self.ir.layouts[layout].kind else {
                     unreachable!()
                 };

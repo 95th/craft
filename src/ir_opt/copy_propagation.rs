@@ -97,10 +97,10 @@ impl CopyPropagation {
             ir::Place::Reg(reg) => {
                 self.rewrite_reg(reg);
             }
-            ir::Place::Field(place, ..) => self.rewrite_place(place),
-            ir::Place::Index(place, index) => {
+            ir::Place::Field(base, ..) => self.rewrite_place(base),
+            ir::Place::Index(base, index) => {
+                self.rewrite_place(base);
                 self.rewrite_operand(index);
-                self.rewrite_place(place);
             }
         }
     }

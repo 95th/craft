@@ -211,11 +211,13 @@ mod tests {
             let foo = (10, "hello world", true);
             print(foo.0);
             print(foo.1);
+            print(foo.2);
 
             foo.0 = 20;
             foo.1 = "bye world";
             print(foo.0);
             print(foo.1);
+            print(foo.2);
         "#;
         run_ok(source);
     }

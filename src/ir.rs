@@ -497,11 +497,7 @@ impl<'a> Lowering<'a> {
             }
             ast::Expr::Assign { lhs, rhs } => {
                 let place = self.lower_place(lhs);
-                let rhs = self.lower_expr(rhs);
-                self.push_stmt(Statement::Assign {
-                    place,
-                    value: RValue::Use(rhs),
-                });
+                self.lower_expr_into(place, rhs);
             }
             ast::Expr::While { cond, body } => {
                 let body_block = self.create_block();
@@ -1296,11 +1292,11 @@ impl<'a> Regs<'a> {
                     visitor.on_use(*reg);
                 }
             }
-            Place::Field(place, ..) => {
-                self.visit_place(place, false, visitor);
+            Place::Field(base, ..) => {
+                self.visit_place(base, false, visitor);
             }
-            Place::Index(place, index) => {
-                self.visit_place(place, false, visitor);
+            Place::Index(base, index) => {
+                self.visit_place(base, false, visitor);
                 self.visit_operand(index, visitor);
             }
         }

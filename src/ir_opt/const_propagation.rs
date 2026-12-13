@@ -183,11 +183,11 @@ impl ConstPropagation {
     fn rewrite_place(&mut self, place: &mut ir::Place) {
         match place {
             ir::Place::Reg(..) => {}
-            ir::Place::Field(place, ..) => {
-                self.rewrite_place(place);
+            ir::Place::Field(base, ..) => {
+                self.rewrite_place(base);
             }
-            ir::Place::Index(place, index) => {
-                self.rewrite_place(place);
+            ir::Place::Index(base, index) => {
+                self.rewrite_place(base);
                 self.rewrite_operand(index);
             }
         }
