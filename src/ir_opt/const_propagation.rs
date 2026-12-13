@@ -63,7 +63,11 @@ impl ConstPropagation {
     fn collect_block_output(&mut self, ir: &ir::Ir, block: ir::BasicBlockId) {
         self.collect_block_input(block);
         for stmt in ir.basic_blocks[block].statements.iter() {
-            let ir::Statement::Assign { reg, value } = stmt else {
+            let ir::Statement::Assign {
+                place: ir::Place::Reg(reg),
+                value,
+            } = stmt
+            else {
                 continue;
             };
             if let Some(value) = self.try_fold_rvalue(value) {
@@ -112,19 +116,14 @@ impl ConstPropagation {
 
     fn rewrite_stmt(&mut self, stmt: &mut ir::Statement) {
         match stmt {
-            ir::Statement::Assign { reg, value } => {
+            ir::Statement::Assign { place, value } => {
                 self.rewrite_rvalue(value);
                 if let Some(constant) = self.try_fold_rvalue(value) {
                     *value = ir::RValue::Use(ir::Operand::Constant(constant));
-                    self.current.insert(*reg, constant);
+                    if let ir::Place::Reg(reg) = place {
+                        self.current.insert(*reg, constant);
+                    }
                 }
-            }
-            ir::Statement::SetField { value, .. } => {
-                self.rewrite_operand(value);
-            }
-            ir::Statement::SetIndex { index, value, .. } => {
-                self.rewrite_operand(index);
-                self.rewrite_operand(value);
             }
             ir::Statement::Param { .. } => {}
             ir::Statement::Print(operand, ..) => self.rewrite_operand(operand),
@@ -144,10 +143,6 @@ impl ConstPropagation {
     fn rewrite_rvalue(&mut self, value: &mut ir::RValue) {
         match value {
             ir::RValue::Use(operand) => self.rewrite_operand(operand),
-            ir::RValue::Field { .. } => {}
-            ir::RValue::Index { index, .. } => {
-                self.rewrite_operand(index);
-            }
             ir::RValue::ArrayLength { .. } => {}
             ir::RValue::Binary { lhs, rhs, .. } => {
                 self.rewrite_operand(lhs);
@@ -162,7 +157,7 @@ impl ConstPropagation {
             ir::RValue::I64Neg(operand) => {
                 self.rewrite_operand(operand);
             }
-            ir::RValue::String(..) | ir::RValue::Struct { .. } | ir::RValue::Array { .. } => {}
+            ir::RValue::String(..) | ir::RValue::Array { .. } => {}
             ir::RValue::ArrayRepeat { value, count, .. } => {
                 self.rewrite_operand(value);
                 self.rewrite_operand(count);
@@ -172,24 +167,39 @@ impl ConstPropagation {
     }
 
     fn rewrite_operand(&mut self, operand: &mut ir::Operand) {
-        match operand {
-            ir::Operand::Constant(..) => {}
-            ir::Operand::Reg(reg) => {
-                if let Some(value) = self.current.get(reg) {
-                    *operand = ir::Operand::Constant(*value);
-                    self.changed = true;
+        if let ir::Operand::Place(place) = operand {
+            match place {
+                ir::Place::Reg(reg) => {
+                    if let Some(value) = self.current.get(reg) {
+                        *operand = ir::Operand::Constant(*value);
+                        self.changed = true;
+                    }
                 }
+                _ => self.rewrite_place(place),
+            }
+        }
+    }
+
+    fn rewrite_place(&mut self, place: &mut ir::Place) {
+        match place {
+            ir::Place::Reg(..) => {}
+            ir::Place::Field(place, ..) => {
+                self.rewrite_place(place);
+            }
+            ir::Place::Index(place, index) => {
+                self.rewrite_place(place);
+                self.rewrite_operand(index);
             }
         }
     }
 
     fn try_fold_rvalue(&self, value: &ir::RValue) -> Option<ir::Constant> {
-        match *value {
+        match value {
             ir::RValue::Use(operand) => self.try_fold_operand(operand),
             ir::RValue::Binary { op, lhs, rhs } => {
                 let lhs = self.try_fold_operand(lhs)?;
                 let rhs = self.try_fold_operand(rhs)?;
-                self.fold_binary(op, lhs, rhs)
+                self.fold_binary(*op, lhs, rhs)
             }
             ir::RValue::Not(operand) => {
                 let value = self.try_fold_operand(operand)?;
@@ -219,10 +229,11 @@ impl ConstPropagation {
         }
     }
 
-    fn try_fold_operand(&self, operand: ir::Operand) -> Option<ir::Constant> {
+    fn try_fold_operand(&self, operand: &ir::Operand) -> Option<ir::Constant> {
         match operand {
-            ir::Operand::Constant(constant) => Some(constant),
-            ir::Operand::Reg(r) => self.current.get(&r).copied(),
+            ir::Operand::Constant(constant) => Some(*constant),
+            ir::Operand::Place(ir::Place::Reg(reg)) => self.current.get(&reg).copied(),
+            ir::Operand::Place(_) => None,
         }
     }
 

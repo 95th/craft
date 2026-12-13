@@ -16,9 +16,9 @@ pub struct Layout {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum LayoutKind {
-    Empty,
     Scaler,
     Struct { fields: Vec<FieldLayout> },
+    Array(LayoutId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -73,7 +73,7 @@ impl Layouts {
             Typ::Never | Typ::Unit => Layout {
                 size: 0,
                 align: 1,
-                kind: LayoutKind::Empty,
+                kind: LayoutKind::Scaler,
             },
             Typ::Bool => Layout {
                 size: 1,
@@ -97,11 +97,14 @@ impl Layouts {
                 self.compute_struct_layout(ctx, t.fields.iter().copied().collect())
             }
             Typ::Tuple(fields) => self.compute_struct_layout(ctx, fields.iter().copied().collect()),
-            Typ::Array(_) => Layout {
-                size: 8,
-                align: 8,
-                kind: LayoutKind::Scaler,
-            },
+            Typ::Array(t) => {
+                let item = self.layout(*t, ctx);
+                Layout {
+                    size: 8,
+                    align: 8,
+                    kind: LayoutKind::Array(item),
+                }
+            }
             Typ::Unknown(..) | Typ::TypeParam(..) => unreachable!(),
         }
     }
@@ -164,7 +167,7 @@ mod tests {
             Layout {
                 size: 0,
                 align: 1,
-                kind: LayoutKind::Empty,
+                kind: LayoutKind::Scaler,
             },
         )
     }

@@ -7,8 +7,8 @@ use crate::{
     heap::{GcRoot, Heap},
 };
 
-const TRUE: u64 = 1;
-const FALSE: u64 = 0;
+const TRUE: u8 = 1;
+const FALSE: u8 = 0;
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
@@ -88,7 +88,7 @@ macro_rules! cast {
 
 pub struct VM {
     code: Vec<u8>,
-    stack: Vec<u64>,
+    stack: Vec<u8>,
     heap: Heap,
     frame: CallFrame,
     frames: Vec<CallFrame>,
@@ -116,6 +116,12 @@ impl VM {
         loop {
             let instr = self.frame.instr();
             match instr {
+                Opcode::LoadHeap | Opcode::StoreHeap => todo!(),
+                Opcode::ConstU8 => {
+                    let dest = self.frame.reg();
+                    let value = self.frame.u8();
+                    self.store_u8(dest, value);
+                }
                 Opcode::Const => {
                     let dest = self.frame.reg();
                     let value = self.frame.u64();
@@ -145,8 +151,9 @@ impl VM {
                     self.call(callee, function);
                     let len = self.heap.get_len(function_obj) as usize;
                     for i in 1..len {
-                        self.stack[self.frame.sp + arg_count + i] =
-                            self.heap.get_field(function_obj, i);
+                        // self.stack[self.frame.sp + arg_count + i] =
+                        //     self.heap.get_field(function_obj, i);
+                        todo!()
                     }
                 }
                 Opcode::CallI => {
@@ -157,7 +164,7 @@ impl VM {
                 Opcode::JumpIfTrue => {
                     let cond = self.frame.reg();
                     let offset = self.frame.i32();
-                    let cond = self.load(cond);
+                    let cond = self.load_u8(cond);
                     if cond == TRUE {
                         self.frame.jump(offset);
                     }
@@ -165,7 +172,7 @@ impl VM {
                 Opcode::JumpIfFalse => {
                     let cond = self.frame.reg();
                     let offset = self.frame.i32();
-                    let cond = self.load(cond);
+                    let cond = self.load_u8(cond);
                     if cond == FALSE {
                         self.frame.jump(offset);
                     }
@@ -182,8 +189,9 @@ impl VM {
                     self.reserve_heap(count as usize * 8);
                     let i = self.frame.sp + first.0 as usize;
                     let args = &self.stack[i..i + count as usize];
-                    let obj = self.heap.alloc_struct(args, layout);
-                    self.store(dest, obj as u64);
+                    // let obj = self.heap.alloc_struct(args, layout);
+                    // self.store(dest, obj as u64);
+                    todo!()
                 }
                 Opcode::RepeatStruct => {
                     let layout = self.frame.u16();
@@ -278,7 +286,7 @@ impl VM {
                 }
                 Opcode::PrintBool => {
                     let reg = self.frame.reg();
-                    let value = self.load(reg);
+                    let value = self.load_u8(reg);
                     println!("{}", value == TRUE);
                 }
                 Opcode::PrintObj => {
@@ -287,7 +295,7 @@ impl VM {
                 }
                 Opcode::Assert => {
                     let reg = self.frame.reg();
-                    let value = self.load(reg);
+                    let value = self.load_u8(reg);
                     if value != TRUE {
                         println!("assertion failed!");
                         return Err(Error::Runtime);
@@ -296,15 +304,19 @@ impl VM {
                 Opcode::Copy => {
                     let dest = self.frame.reg();
                     let src = self.frame.reg();
-                    let _count = self.frame.u16();
-                    let value = self.load(src);
-                    self.store(dest, value);
+                    let size = self.frame.u16();
+                    self.copy(dest, src, size);
+                }
+                Opcode::CopyU8 => {
+                    let dest = self.frame.reg().0 as usize;
+                    let src = self.frame.reg().0 as usize;
+                    self.stack[self.frame.sp + dest] = self.stack[self.frame.sp + src];
                 }
                 Opcode::Not => {
                     let dest = self.frame.reg();
                     let src = self.frame.reg();
-                    let value = self.load(src);
-                    self.store(dest, (value == FALSE) as u64);
+                    let value = self.load_u8(src);
+                    self.store_u8(dest, (value == FALSE) as u8);
                 }
                 Opcode::F64Neg => {
                     let dest = self.frame.reg();
@@ -323,12 +335,12 @@ impl VM {
                 Opcode::Equal => {
                     let (dest, lhs, rhs) = self.binary_operands();
                     let value = lhs == rhs;
-                    self.store(dest, value as u64);
+                    self.store_u8(dest, value as u8);
                 }
                 Opcode::NotEqual => {
                     let (dest, lhs, rhs) = self.binary_operands();
                     let value = lhs != rhs;
-                    self.store(dest, value as u64);
+                    self.store_u8(dest, value as u8);
                 }
                 Opcode::F64Add => {
                     let (dest, lhs, rhs) = self.binary_operands();
@@ -353,32 +365,32 @@ impl VM {
                 Opcode::F64Greater => {
                     let (dest, lhs, rhs) = self.binary_operands();
                     let value = f64::from_bits(lhs) > f64::from_bits(rhs);
-                    self.store(dest, value as u64);
+                    self.store_u8(dest, value as u8);
                 }
                 Opcode::F64GreaterEqual => {
                     let (dest, lhs, rhs) = self.binary_operands();
                     let value = f64::from_bits(lhs) >= f64::from_bits(rhs);
-                    self.store(dest, value as u64);
+                    self.store_u8(dest, value as u8);
                 }
                 Opcode::F64Less => {
                     let (dest, lhs, rhs) = self.binary_operands();
                     let value = f64::from_bits(lhs) < f64::from_bits(rhs);
-                    self.store(dest, value as u64);
+                    self.store_u8(dest, value as u8);
                 }
                 Opcode::F64LessEqual => {
                     let (dest, lhs, rhs) = self.binary_operands();
                     let value = f64::from_bits(lhs) <= f64::from_bits(rhs);
-                    self.store(dest, value as u64);
+                    self.store_u8(dest, value as u8);
                 }
                 Opcode::F64Equal => {
                     let (dest, lhs, rhs) = self.binary_operands();
                     let value = f64::from_bits(lhs) == f64::from_bits(rhs);
-                    self.store(dest, value as u64);
+                    self.store_u8(dest, value as u8);
                 }
                 Opcode::F64NotEqual => {
                     let (dest, lhs, rhs) = self.binary_operands();
                     let value = f64::from_bits(lhs) != f64::from_bits(rhs);
-                    self.store(dest, value as u64);
+                    self.store_u8(dest, value as u8);
                 }
                 Opcode::I64Add => {
                     let (dest, lhs, rhs) = self.binary_operands();
@@ -408,22 +420,22 @@ impl VM {
                 Opcode::I64Greater => {
                     let (dest, lhs, rhs) = self.binary_operands();
                     let value = cast!(lhs, i64) > cast!(rhs, i64);
-                    self.store(dest, value as u64);
+                    self.store_u8(dest, value as u8);
                 }
                 Opcode::I64GreaterEqual => {
                     let (dest, lhs, rhs) = self.binary_operands();
                     let value = cast!(lhs, i64) >= cast!(rhs, i64);
-                    self.store(dest, value as u64);
+                    self.store_u8(dest, value as u8);
                 }
                 Opcode::I64Less => {
                     let (dest, lhs, rhs) = self.binary_operands();
                     let value = cast!(lhs, i64) < cast!(rhs, i64);
-                    self.store(dest, value as u64);
+                    self.store_u8(dest, value as u8);
                 }
                 Opcode::I64LessEqual => {
                     let (dest, lhs, rhs) = self.binary_operands();
                     let value = cast!(lhs, i64) <= cast!(rhs, i64);
-                    self.store(dest, value as u64);
+                    self.store_u8(dest, value as u8);
                 }
                 Opcode::I64Or => {
                     let (dest, lhs, rhs) = self.binary_operands();
@@ -462,22 +474,22 @@ impl VM {
                 Opcode::U64Greater => {
                     let (dest, lhs, rhs) = self.binary_operands();
                     let value = lhs > rhs;
-                    self.store(dest, value as u64);
+                    self.store_u8(dest, value as u8);
                 }
                 Opcode::U64GreaterEqual => {
                     let (dest, lhs, rhs) = self.binary_operands();
                     let value = lhs >= rhs;
-                    self.store(dest, value as u64);
+                    self.store_u8(dest, value as u8);
                 }
                 Opcode::U64Less => {
                     let (dest, lhs, rhs) = self.binary_operands();
                     let value = lhs < rhs;
-                    self.store(dest, value as u64);
+                    self.store_u8(dest, value as u8);
                 }
                 Opcode::U64LessEqual => {
                     let (dest, lhs, rhs) = self.binary_operands();
                     let value = lhs <= rhs;
-                    self.store(dest, value as u64);
+                    self.store_u8(dest, value as u8);
                 }
                 Opcode::U64Or => {
                     let (dest, lhs, rhs) = self.binary_operands();
@@ -492,12 +504,12 @@ impl VM {
                 Opcode::EqualI => {
                     let (dest, lhs, rhs) = self.binary_imm_operands();
                     let value = lhs == rhs;
-                    self.store(dest, value as u64);
+                    self.store_u8(dest, value as u8);
                 }
                 Opcode::NotEqualI => {
                     let (dest, lhs, rhs) = self.binary_imm_operands();
                     let value = lhs != rhs;
-                    self.store(dest, value as u64);
+                    self.store_u8(dest, value as u8);
                 }
                 Opcode::F64AddI => {
                     let (dest, lhs, rhs) = self.binary_imm_operands();
@@ -522,32 +534,32 @@ impl VM {
                 Opcode::F64GreaterI => {
                     let (dest, lhs, rhs) = self.binary_imm_operands();
                     let value = f64::from_bits(lhs) > f64::from_bits(rhs);
-                    self.store(dest, value as u64);
+                    self.store_u8(dest, value as u8);
                 }
                 Opcode::F64GreaterEqualI => {
                     let (dest, lhs, rhs) = self.binary_imm_operands();
                     let value = f64::from_bits(lhs) >= f64::from_bits(rhs);
-                    self.store(dest, value as u64);
+                    self.store_u8(dest, value as u8);
                 }
                 Opcode::F64LessI => {
                     let (dest, lhs, rhs) = self.binary_imm_operands();
                     let value = f64::from_bits(lhs) < f64::from_bits(rhs);
-                    self.store(dest, value as u64);
+                    self.store_u8(dest, value as u8);
                 }
                 Opcode::F64LessEqualI => {
                     let (dest, lhs, rhs) = self.binary_imm_operands();
                     let value = f64::from_bits(lhs) <= f64::from_bits(rhs);
-                    self.store(dest, value as u64);
+                    self.store_u8(dest, value as u8);
                 }
                 Opcode::F64EqualI => {
                     let (dest, lhs, rhs) = self.binary_imm_operands();
                     let value = f64::from_bits(lhs) == f64::from_bits(rhs);
-                    self.store(dest, value as u64);
+                    self.store_u8(dest, value as u8);
                 }
                 Opcode::F64NotEqualI => {
                     let (dest, lhs, rhs) = self.binary_imm_operands();
                     let value = f64::from_bits(lhs) != f64::from_bits(rhs);
-                    self.store(dest, value as u64);
+                    self.store_u8(dest, value as u8);
                 }
                 Opcode::I64AddI => {
                     let (dest, lhs, rhs) = self.binary_imm_operands();
@@ -577,22 +589,22 @@ impl VM {
                 Opcode::I64GreaterI => {
                     let (dest, lhs, rhs) = self.binary_imm_operands();
                     let value = cast!(lhs, i64) > cast!(rhs, i64);
-                    self.store(dest, value as u64);
+                    self.store_u8(dest, value as u8);
                 }
                 Opcode::I64GreaterEqualI => {
                     let (dest, lhs, rhs) = self.binary_imm_operands();
                     let value = cast!(lhs, i64) >= cast!(rhs, i64);
-                    self.store(dest, value as u64);
+                    self.store_u8(dest, value as u8);
                 }
                 Opcode::I64LessI => {
                     let (dest, lhs, rhs) = self.binary_imm_operands();
                     let value = cast!(lhs, i64) < cast!(rhs, i64);
-                    self.store(dest, value as u64);
+                    self.store_u8(dest, value as u8);
                 }
                 Opcode::I64LessEqualI => {
                     let (dest, lhs, rhs) = self.binary_imm_operands();
                     let value = cast!(lhs, i64) <= cast!(rhs, i64);
-                    self.store(dest, value as u64);
+                    self.store_u8(dest, value as u8);
                 }
                 Opcode::I64OrI => {
                     let (dest, lhs, rhs) = self.binary_imm_operands();
@@ -631,22 +643,22 @@ impl VM {
                 Opcode::U64GreaterI => {
                     let (dest, lhs, rhs) = self.binary_imm_operands();
                     let value = lhs > rhs;
-                    self.store(dest, value as u64);
+                    self.store_u8(dest, value as u8);
                 }
                 Opcode::U64GreaterEqualI => {
                     let (dest, lhs, rhs) = self.binary_imm_operands();
                     let value = lhs >= rhs;
-                    self.store(dest, value as u64);
+                    self.store_u8(dest, value as u8);
                 }
                 Opcode::U64LessI => {
                     let (dest, lhs, rhs) = self.binary_imm_operands();
                     let value = lhs < rhs;
-                    self.store(dest, value as u64);
+                    self.store_u8(dest, value as u8);
                 }
                 Opcode::U64LessEqualI => {
                     let (dest, lhs, rhs) = self.binary_imm_operands();
                     let value = lhs <= rhs;
-                    self.store(dest, value as u64);
+                    self.store_u8(dest, value as u8);
                 }
                 Opcode::U64OrI => {
                     let (dest, lhs, rhs) = self.binary_imm_operands();
@@ -680,12 +692,36 @@ impl VM {
         (dest, lhs, rhs)
     }
 
-    fn load(&self, reg: Reg) -> u64 {
+    fn load_u8(&self, reg: Reg) -> u8 {
         self.stack[self.frame.sp + reg.0 as usize]
     }
 
-    fn store(&mut self, reg: Reg, value: u64) {
+    fn store_u8(&mut self, reg: Reg, value: u8) {
         self.stack[self.frame.sp + reg.0 as usize] = value;
+    }
+
+    fn load(&self, reg: Reg) -> u64 {
+        let chunk = *self.stack[self.frame.sp + reg.0 as usize..]
+            .first_chunk()
+            .unwrap();
+        u64::from_ne_bytes(chunk)
+    }
+
+    fn store(&mut self, reg: Reg, value: u64) {
+        *self.stack[self.frame.sp + reg.0 as usize..]
+            .first_chunk_mut()
+            .unwrap() = value.to_ne_bytes();
+    }
+
+    fn copy(&mut self, dest: Reg, src: Reg, size: u16) {
+        let sp = self.stack[self.frame.sp..].as_mut_ptr();
+        unsafe {
+            std::ptr::copy(
+                sp.add(src.0 as usize),
+                sp.add(dest.0 as usize),
+                size as usize,
+            );
+        }
     }
 
     fn call(&mut self, dest: Reg, function: u64) {
@@ -700,33 +736,33 @@ impl VM {
     }
 
     fn reserve_heap(&mut self, additional: usize) {
-        if self.heap.can_allocate(additional) {
-            return;
-        }
+        // if self.heap.can_allocate(additional) {
+        //     return;
+        // }
 
-        let mut roots = Vec::new();
-        let mut collect_roots = |frame: &CallFrame| {
-            let ip = frame.ip as usize - self.code.as_ptr() as usize;
-            for i in self.safepoints[&ip].iter_ones() {
-                let offset = frame.sp + i;
-                roots.push((self.stack[offset], GcRoot::Stack(offset)));
-            }
-        };
-        collect_roots(&self.frame);
-        for frame in self.frames.iter() {
-            collect_roots(frame);
-        }
-        for (str_offset, obj) in self.string_pool.iter() {
-            roots.push((*obj, GcRoot::StringPool(*str_offset)))
-        }
-        self.heap
-            .gc_and_reserve(additional, roots, |new_obj, root| match root {
-                GcRoot::StringPool(i) => {
-                    self.string_pool.insert(i, new_obj);
-                }
-                GcRoot::Stack(i) => {
-                    self.stack[i] = new_obj;
-                }
-            });
+        // let mut roots = Vec::new();
+        // let mut collect_roots = |frame: &CallFrame| {
+        //     let ip = frame.ip as usize - self.code.as_ptr() as usize;
+        //     for i in self.safepoints[&ip].iter_ones() {
+        //         let offset = frame.sp + i;
+        //         roots.push((self.stack[offset], GcRoot::Stack(offset)));
+        //     }
+        // };
+        // collect_roots(&self.frame);
+        // for frame in self.frames.iter() {
+        //     collect_roots(frame);
+        // }
+        // for (str_offset, obj) in self.string_pool.iter() {
+        //     roots.push((*obj, GcRoot::StringPool(*str_offset)))
+        // }
+        // self.heap
+        //     .gc_and_reserve(additional, roots, |new_obj, root| match root {
+        //         GcRoot::StringPool(i) => {
+        //             self.string_pool.insert(i, new_obj);
+        //         }
+        //         GcRoot::Stack(i) => {
+        //             self.stack[i] = new_obj;
+        //         }
+        //     });
     }
 }

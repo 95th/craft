@@ -1938,9 +1938,8 @@ mod tests {
                 a: T,
                 b: U
             }
-
-            let f: Foo<Foo<i64, i64>, Foo<u64, u64>> = Foo { a:  Foo { a: 1, b: 2 }, b:  Foo { a: 1, b: 2 } };
-            print(f.b);
+            let f: Foo<Foo<i64, i64>, Foo<u64, u64>> = Foo { a:  Foo { a: 1, b: 2 }, b:  Foo { a: 3, b: 4 } };
+            print(f.b.a);
         "#;
         run_ok(source);
     }
@@ -2055,8 +2054,8 @@ mod tests {
         let source = r#"
             let total = 0;
             for (let i = 0; i < 5; i += 1) {
-            let x = if i == 0 { continue; } else { 20 };
-            total = total + x;
+                let x = if i == 0 { continue; } else { 20 };
+                total = total + x;
             }
             assert(total == 80);
         "#;
@@ -2625,6 +2624,13 @@ mod tests {
             print(m.c);
             print(m.d.a);
             print(m.d.b);
+
+            let n = m;
+            print(n.a);
+            print(n.b);
+            print(n.c);
+            print(n.d.a);
+            print(n.d.b);
         "#;
         run_ok(source);
     }

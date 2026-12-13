@@ -27,7 +27,7 @@ impl Heap {
         self.storage.can_allocate(len)
     }
 
-    pub fn alloc_struct(&mut self, data: &[u64], layout: LayoutId) -> usize {
+    pub fn alloc_struct(&mut self, data: &[u64], layout: HeapLayoutId) -> usize {
         let data =
             unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 8) };
         self.storage.alloc(data, layout)
@@ -48,7 +48,7 @@ impl Heap {
         let header = self.storage.header(obj);
         debug_assert_matches!(
             self.layouts.of(header.layout),
-            Layout::Array(..) | Layout::Struct(..)
+            HeapLayout::Array(..) | HeapLayout::Struct(..)
         );
         header.len_bytes / 8
     }
@@ -56,7 +56,7 @@ impl Heap {
     pub fn get_field(&self, obj: usize, field: usize) -> u64 {
         debug_assert_matches!(
             self.layouts.of(self.storage.header(obj).layout),
-            Layout::Struct(fields) if field < fields.len()
+            HeapLayout::Struct(fields) if field < fields.len()
         );
         self.storage.get_field(obj, field)
     }
@@ -64,14 +64,14 @@ impl Heap {
     pub fn set_field(&mut self, obj: usize, field: usize, value: u64) {
         debug_assert_matches!(
             self.layouts.of(self.storage.header(obj).layout),
-            Layout::Struct(fields) if field < fields.len()
+            HeapLayout::Struct(fields) if field < fields.len()
         );
         self.storage.set_field(obj, field, value);
     }
 
     pub fn get_index(&self, obj: usize, index: usize) -> Option<u64> {
         let header = self.storage.header(obj);
-        debug_assert_matches!(self.layouts.of(header.layout), Layout::Array(..));
+        debug_assert_matches!(self.layouts.of(header.layout), HeapLayout::Array(..));
         if index * 8 >= header.len_bytes as usize {
             return None;
         }
@@ -81,7 +81,7 @@ impl Heap {
     #[must_use]
     pub fn set_index(&mut self, obj: usize, index: usize, value: u64) -> bool {
         let header = self.storage.header(obj);
-        debug_assert_matches!(self.layouts.of(header.layout), Layout::Array(..));
+        debug_assert_matches!(self.layouts.of(header.layout), HeapLayout::Array(..));
         if index * 8 >= header.len_bytes as usize {
             return false;
         }
@@ -106,8 +106,8 @@ impl Heap {
             let header = storage.header(curr);
             let layout = self.layouts.of(header.layout);
             match layout {
-                Layout::String => {}
-                Layout::Array(is_ref) => {
+                HeapLayout::String => {}
+                HeapLayout::Array(is_ref) => {
                     if *is_ref {
                         for i in 0..header.len_bytes as usize / 8 {
                             let old = storage.get_field(curr, i);
@@ -116,7 +116,7 @@ impl Heap {
                         }
                     }
                 }
-                Layout::Struct(ref_map) => {
+                HeapLayout::Struct(ref_map) => {
                     for i in 0..header.len_bytes as usize / 8 {
                         if ref_map[i] {
                             let old = storage.get_field(curr, i);
@@ -203,7 +203,7 @@ impl HeapStorage {
         u64::from_ne_bytes(*bytes)
     }
 
-    fn alloc(&mut self, data: &[u8], layout: LayoutId) -> usize {
+    fn alloc(&mut self, data: &[u8], layout: HeapLayoutId) -> usize {
         let header = ObjHeader {
             forwarded: false,
             layout,
@@ -248,7 +248,7 @@ pub enum GcRoot {
 #[repr(C, packed)]
 struct ObjHeader {
     forwarded: bool,
-    layout: LayoutId,
+    layout: HeapLayoutId,
     len_bytes: u32,
     _padding: u16,
 }
@@ -263,35 +263,35 @@ impl ObjHeader {
     }
 }
 
-pub type LayoutId = u16;
+pub type HeapLayoutId = u16;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub enum Layout {
+pub enum HeapLayout {
     String,
     Array(bool),
     Struct(BitVec),
 }
 
 struct CommonLayouts {
-    string: LayoutId,
+    string: HeapLayoutId,
 }
 
-pub struct LayoutBuilder {
-    arena: Arena<Layout>,
+pub struct HeapLayoutBuilder {
+    arena: Arena<HeapLayout>,
     common: CommonLayouts,
-    cache: FxHashMap<Layout, LayoutId>,
+    cache: FxHashMap<HeapLayout, HeapLayoutId>,
 }
 
 pub struct Layouts {
-    arena: Arena<Layout>,
+    arena: Arena<HeapLayout>,
     common: CommonLayouts,
 }
 
-impl LayoutBuilder {
+impl HeapLayoutBuilder {
     pub fn new() -> Self {
         let mut arena = Arena::new();
         let common = CommonLayouts {
-            string: arena.alloc(Layout::String).to_idx() as LayoutId,
+            string: arena.alloc(HeapLayout::String).to_idx() as HeapLayoutId,
         };
         Self {
             arena,
@@ -300,7 +300,7 @@ impl LayoutBuilder {
         }
     }
 
-    pub fn alloc(&mut self, layout: Layout) -> LayoutId {
+    pub fn alloc(&mut self, layout: HeapLayout) -> HeapLayoutId {
         if let Some(&id) = self.cache.get(&layout) {
             return id;
         }
@@ -317,18 +317,18 @@ impl LayoutBuilder {
         }
     }
 
-    pub fn of(&self, id: LayoutId) -> &Layout {
+    pub fn of(&self, id: HeapLayoutId) -> &HeapLayout {
         &self.arena[Id::from_idx(id as u32)]
     }
 }
 
 impl Layouts {
-    fn of(&self, id: LayoutId) -> &Layout {
+    fn of(&self, id: HeapLayoutId) -> &HeapLayout {
         &self.arena[Id::from_idx(id as u32)]
     }
 }
 
-impl fmt::Debug for Layout {
+impl fmt::Debug for HeapLayout {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::String => write!(f, "String"),
@@ -340,9 +340,9 @@ impl fmt::Debug for Layout {
 
 #[test]
 fn test_heap() {
-    let mut builder = LayoutBuilder::new();
-    let struct_layout = builder.alloc(Layout::Struct(bitvec![0; 1]));
-    let array_layout = builder.alloc(Layout::Array(false));
+    let mut builder = HeapLayoutBuilder::new();
+    let struct_layout = builder.alloc(HeapLayout::Struct(bitvec![0; 1]));
+    let array_layout = builder.alloc(HeapLayout::Array(false));
     let layouts = builder.build();
 
     let mut heap = Heap::new(layouts);

@@ -40,7 +40,11 @@ fn collect_dead_stores(ir: &ir::Ir, function: ir::BasicBlockId) -> Vec<(ir::Basi
                 println!("Live: {}", tracker.live);
             }
             let stmt = &ir.basic_blocks[block].statements[i];
-            if let ir::Statement::Assign { reg, value } = stmt {
+            if let ir::Statement::Assign {
+                place: ir::Place::Reg(reg),
+                value,
+            } = &stmt
+            {
                 if value.is_pure() && !tracker.live[*reg as usize] {
                     dead.push((block, i));
                 } else {

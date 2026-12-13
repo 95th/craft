@@ -2,11 +2,20 @@ use Opcode::*;
 use bitvec::vec::BitVec;
 use rustc_hash::FxHashMap;
 
-use crate::heap::{Layout, LayoutBuilder, Layouts};
+use crate::{
+    heap::{HeapLayout, HeapLayoutBuilder, Layouts},
+    types::layout::LayoutId,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Opcode {
+    LoadHeap,
+    StoreHeap,
+
+    // Operand_Dest + u8 constant
+    ConstU8,
+
     // Operand_Dest + u64 constant
     Const,
     String,
@@ -56,8 +65,9 @@ pub enum Opcode {
     PrintObj,
     Assert,
 
-    // Two operands
     Copy,
+    CopyU8,
+    // Two operands
     Not,
     F64Neg,
     I64Neg,
@@ -139,6 +149,29 @@ pub enum Opcode {
     FnStart = u8::MAX,
 }
 
+#[derive(Clone, Copy)]
+pub struct Address {
+    pub base: AddressBase,
+    pub offset: usize,
+    pub layout: LayoutId,
+}
+
+#[derive(Clone, Copy)]
+pub enum AddressBase {
+    FramePointer,
+    Register(Reg),
+}
+
+impl Address {
+    pub fn stack(offset: usize, layout: LayoutId) -> Self {
+        Self {
+            base: AddressBase::FramePointer,
+            offset,
+            layout,
+        }
+    }
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
 pub struct Reg {
     pub offset: u16,
@@ -147,7 +180,7 @@ pub struct Reg {
 
 pub struct Code {
     code: Vec<u8>,
-    layouts: LayoutBuilder,
+    layouts: HeapLayoutBuilder,
     safepoints: FxHashMap<usize, BitVec>,
 }
 
@@ -155,7 +188,7 @@ impl Code {
     pub fn new() -> Self {
         Self {
             code: Vec::new(),
-            layouts: LayoutBuilder::new(),
+            layouts: HeapLayoutBuilder::new(),
             safepoints: FxHashMap::default(),
         }
     }
@@ -184,6 +217,56 @@ impl Code {
 
     pub fn update_frame_size(&mut self, function: usize, size: u16) {
         self.write_u16_at(function + 1, size);
+    }
+
+    pub fn op_load(&mut self, dest: Reg, addr: Address) {
+        if dest.size == 0 {
+            return;
+        }
+        match addr.base {
+            AddressBase::FramePointer => {
+                let src = Reg {
+                    offset: addr.offset as u16,
+                    size: dest.size,
+                };
+                self.op_copy(dest, src);
+            }
+            AddressBase::Register(reg) => {
+                self.op(LoadHeap);
+                self.write_u16(dest.offset);
+                self.write_u16(reg.offset);
+                self.write_u16(addr.offset as u16);
+                self.write_u16(dest.size as u16);
+            }
+        }
+    }
+
+    pub fn op_store(&mut self, addr: Address, value: Reg) {
+        if value.size == 0 {
+            return;
+        }
+        match addr.base {
+            AddressBase::FramePointer => {
+                let dest = Reg {
+                    offset: addr.offset as u16,
+                    size: value.size,
+                };
+                self.op_copy(dest, value);
+            }
+            AddressBase::Register(reg) => {
+                self.op(StoreHeap);
+                self.write_u16(reg.offset);
+                self.write_u16(addr.offset as u16);
+                self.write_u16(value.offset);
+                self.write_u16(value.size as u16);
+            }
+        }
+    }
+
+    pub fn op_const_u8(&mut self, dest: Reg, value: u8) {
+        self.op(ConstU8);
+        self.write_u16(dest.offset);
+        self.write_u8(value);
     }
 
     pub fn op_const(&mut self, dest: Reg, value: u64) {
@@ -235,7 +318,7 @@ impl Code {
         self.write_i32_at(from, offset as i32);
     }
 
-    pub fn op_struct(&mut self, dest: Reg, first: Reg, count: u8, layout: Layout) {
+    pub fn op_struct(&mut self, dest: Reg, first: Reg, count: u8, layout: HeapLayout) {
         let layout = self.layouts.alloc(layout);
         self.op(Struct);
         self.write_u16(layout);
@@ -244,7 +327,7 @@ impl Code {
         self.write_u8(count);
     }
 
-    pub fn op_repeat_struct(&mut self, dest: Reg, value: Reg, count: Reg, layout: Layout) {
+    pub fn op_repeat_struct(&mut self, dest: Reg, value: Reg, count: Reg, layout: HeapLayout) {
         let layout = self.layouts.alloc(layout);
         self.op(RepeatStruct);
         self.write_u16(layout);
@@ -328,13 +411,23 @@ impl Code {
 
     pub fn op_copy(&mut self, dest: Reg, src: Reg) {
         assert_eq!(dest.size, src.size);
-        if dest == src || src.size == 0 {
+        if dest == src {
             return;
         }
-        self.op(Copy);
-        self.write_u16(dest.offset);
-        self.write_u16(src.offset);
-        self.write_u16(src.size);
+        match src.size {
+            0 => {}
+            1 => {
+                self.op(CopyU8);
+                self.write_u16(dest.offset);
+                self.write_u16(src.offset);
+            }
+            _ => {
+                self.op(Copy);
+                self.write_u16(dest.offset);
+                self.write_u16(src.offset);
+                self.write_u16(src.size);
+            }
+        }
     }
 
     pub fn op_not(&mut self, dest: Reg, src: Reg) {
@@ -422,7 +515,7 @@ impl Code {
 
 struct Disassembler<'a> {
     code: &'a [u8],
-    layouts: &'a LayoutBuilder,
+    layouts: &'a HeapLayoutBuilder,
     safepoints: &'a FxHashMap<usize, BitVec>,
     i: usize,
 }
@@ -430,7 +523,7 @@ struct Disassembler<'a> {
 impl<'a> Disassembler<'a> {
     fn new(
         code: &'a [u8],
-        layouts: &'a LayoutBuilder,
+        layouts: &'a HeapLayoutBuilder,
         safepoints: &'a FxHashMap<usize, BitVec>,
     ) -> Self {
         Self {
@@ -447,9 +540,28 @@ impl<'a> Disassembler<'a> {
             let instr: Opcode = unsafe { std::mem::transmute(self.read_u8()) };
             print!("{:<05} {instr:?}", self.i - 1);
             match instr {
+                LoadHeap => {
+                    let dest = self.read_u16();
+                    let obj = self.read_u16();
+                    let offset = self.read_u16();
+                    let size = self.read_u16();
+                    println!(" r{dest} = r{obj}, r{offset}, {size}");
+                }
+                StoreHeap => {
+                    let obj = self.read_u16();
+                    let offset = self.read_u16();
+                    let value = self.read_u16();
+                    let size = self.read_u16();
+                    println!(" r{obj}, r{offset} = r{value}, {size}");
+                }
                 FnStart => {
                     let frame_size = self.read_u16();
                     println!(" Frame size={frame_size}");
+                }
+                ConstU8 => {
+                    let dest = self.read_u16();
+                    let n = self.read_u8();
+                    println!(" r{dest} = {n}");
                 }
                 Const => {
                     let dest = self.read_u16();
@@ -543,6 +655,11 @@ impl<'a> Disassembler<'a> {
                     let src = self.read_u16();
                     let count = self.read_u16();
                     println!(" r{dest} = r{src} ({count})");
+                }
+                CopyU8 => {
+                    let dest = self.read_u16();
+                    let src = self.read_u16();
+                    println!(" r{dest} = r{src}");
                 }
                 Not | F64Neg | I64Neg => {
                     let dest = self.read_u16();
