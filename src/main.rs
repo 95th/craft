@@ -2636,4 +2636,20 @@ mod tests {
         "#;
         run_ok(source);
     }
+
+    #[test]
+    fn test_sized_struct_return() {
+        let source = r#"
+            struct First { a: u64, b: bool }
+            struct Mix { a: u64, b: bool, c: (), d: First }
+
+            fn foo() -> Mix {
+                Mix { a: 10, b: true, c: (), d: First { a: 30, b: true } }
+            }
+
+            let f = foo();
+            print(f.d.a);
+        "#;
+        run_ok(source);
+    }
 }
