@@ -157,7 +157,7 @@ impl ConstPropagation {
             ir::RValue::I64Neg(operand) => {
                 self.rewrite_operand(operand);
             }
-            ir::RValue::String(..) | ir::RValue::Array { .. } => {}
+            ir::RValue::String(..) | ir::RValue::Array { .. } | ir::RValue::HeapAlloc(..) => {}
             ir::RValue::ArrayRepeat { value, count, .. } => {
                 self.rewrite_operand(value);
                 self.rewrite_operand(count);
@@ -190,6 +190,7 @@ impl ConstPropagation {
                 self.rewrite_place(base);
                 self.rewrite_operand(index);
             }
+            ir::Place::Deref(..) => {}
         }
     }
 

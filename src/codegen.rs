@@ -434,6 +434,12 @@ impl<'a> Codegen<'a> {
                 let live = self.get_live_regs();
                 self.code.add_safepoint(self.code.len(), live);
             }
+            ir::RValue::HeapAlloc(layout) => {
+                let size = self.ir.layouts[*layout].size;
+                self.code.op_heap_alloc(dest, size, *layout);
+                let live = self.get_live_regs();
+                self.code.add_safepoint(self.code.len(), live);
+            }
             ir::RValue::Array { elements, is_ref } => {
                 let first = elements.first().map_or(dest, |f| self.gen_reg(*f));
                 self.code.op_struct(
@@ -498,10 +504,19 @@ impl<'a> Codegen<'a> {
 
     fn resolve_place(&mut self, place: &ir::Place) -> Address {
         match place {
-            ir::Place::Reg(reg) => Address::stack(
-                self.gen_reg(*reg).offset as usize,
-                self.ir.reg_maps[&self.curr_fn][*reg as usize].layout,
-            ),
+            ir::Place::Reg(reg) => {
+                let layout = self.ir.reg_maps[&self.curr_fn][*reg as usize].layout;
+                let reg = self.gen_reg(*reg);
+                Address::stack(reg.offset as usize, layout)
+            }
+            ir::Place::Deref(reg) => {
+                let layout = self.ir.reg_maps[&self.curr_fn][*reg as usize].layout;
+                let LayoutKind::Heap(layout) = self.ir.layouts[layout].kind else {
+                    unreachable!()
+                };
+                let reg = self.gen_reg(*reg);
+                Address::heap(reg, 0, layout)
+            }
             ir::Place::Field(base, index) => {
                 let base_addr = self.resolve_place(base);
                 let base_layout = self.resolve_place_layout(base);
@@ -525,7 +540,9 @@ impl<'a> Codegen<'a> {
 
     fn resolve_place_layout(&self, place: &ir::Place) -> LayoutId {
         match place {
-            ir::Place::Reg(reg) => self.ir.reg_maps[&self.curr_fn][*reg as usize].layout,
+            ir::Place::Reg(reg) | ir::Place::Deref(reg) => {
+                self.ir.reg_maps[&self.curr_fn][*reg as usize].layout
+            }
             ir::Place::Field(base, index) => {
                 let layout = self.resolve_place_layout(base);
                 let LayoutKind::Struct { fields } = &self.ir.layouts[layout].kind else {

@@ -161,7 +161,9 @@ impl<'a> Lowering<'a> {
         }
         if let Some(captures) = self.captures.closures.get(&closure).cloned() {
             for symbol in captures {
-                let layout = self.layouts.layout(self.tcx.types.u64, &mut self.tcx.types);
+                let inner_typ = self.concrete_typ(self.tcx.symbol_types[&symbol]);
+                let inner_layout = self.layouts.layout(inner_typ, &mut self.tcx.types);
+                let layout = self.layouts.heap_cell(inner_layout);
                 let reg = self.new_reg(true, layout);
                 self.push_stmt(Statement::Param { reg });
                 self.symbol_registers.insert(symbol, reg);
@@ -173,11 +175,18 @@ impl<'a> Lowering<'a> {
     fn lower_stmt(&mut self, stmt: ast::StmtId) {
         match self.ast.stmts[stmt] {
             ast::Stmt::Let { init, .. } => {
-                let (mut reg, symbol) = self.new_reg_for_decl(stmt);
-                self.lower_expr_into(Place::Reg(reg), init);
-                if self.is_captured(symbol) {
-                    reg = self.lower_into_cell(reg, symbol);
-                }
+                let symbol = self.ast.stmts.value_binding(stmt);
+                let typ = self.concrete_typ(self.tcx.symbol_types[&symbol]);
+                let reg = if self.is_captured(symbol) {
+                    let layout = self.layouts.layout(typ, &mut self.tcx.types);
+                    let heap = self.heap_alloc(layout);
+                    self.lower_expr_into(Place::Deref(heap), init);
+                    heap
+                } else {
+                    let reg = self.new_reg_for_typ(typ);
+                    self.lower_expr_into(Place::Reg(reg), init);
+                    reg
+                };
                 self.symbol_registers.insert(symbol, reg);
             }
             ast::Stmt::Expr { expr, .. } => {
@@ -185,30 +194,21 @@ impl<'a> Lowering<'a> {
             }
             ast::Stmt::Param { .. } => {
                 let (mut reg, symbol) = self.new_reg_for_decl(stmt);
+                let typ = self.concrete_typ(self.tcx.symbol_types[&symbol]);
                 self.push_stmt(Statement::Param { reg });
                 if self.is_captured(symbol) {
-                    reg = self.lower_into_cell(reg, symbol);
+                    let layout = self.layouts.layout(typ, &mut self.tcx.types);
+                    let heap = self.heap_alloc(layout);
+                    self.store_value(
+                        Place::Deref(heap),
+                        RValue::Use(Operand::Place(Place::Reg(reg))),
+                    );
+                    reg = heap;
                 }
                 self.symbol_registers.insert(symbol, reg);
             }
             _ => {}
         }
-    }
-
-    fn lower_into_cell(&mut self, reg: RegId, symbol: SymbolId) -> RegId {
-        // let typ = self.concrete_typ(self.tcx.symbol_types[&symbol]);
-        // let layout = self.layouts.layout(typ, &mut self.tcx.types);
-        // let cell_reg = self.new_reg(true, layout);
-        // let is_ref = self.is_ref_typ(typ);
-        // self.push_stmt(Statement::Assign {
-        //     place: Place::Reg(cell_reg),
-        //     value: RValue::Struct {
-        //         fields: vec![reg],
-        //         ref_map: BitVec::repeat(is_ref, 1),
-        //     },
-        // });
-        // cell_reg
-        todo!()
     }
 
     fn lower_expr(&mut self, expr: ast::ExprId) -> Operand {
@@ -643,7 +643,7 @@ impl<'a> Lowering<'a> {
             SymbolKind::Let | SymbolKind::Param => {
                 let reg = self.symbol_registers[&symbol_id];
                 if self.is_captured(symbol_id) {
-                    Operand::Place(Place::Field(Box::new(Place::Reg(reg)), 0))
+                    Operand::Place(Place::Deref(reg))
                 } else {
                     Operand::Place(Place::Reg(reg))
                 }
@@ -774,6 +774,13 @@ impl<'a> Lowering<'a> {
         reg
     }
 
+    fn heap_alloc(&mut self, layout: LayoutId) -> RegId {
+        let heap_layout = self.layouts.heap_cell(layout);
+        let heap = self.new_reg(true, heap_layout);
+        self.store_value(Place::Reg(heap), RValue::HeapAlloc(layout));
+        heap
+    }
+
     fn push_stmt(&mut self, statement: Statement) {
         if cfg!(feature = "trace") {
             println!("{:?} => {:?}", self.current_block, statement);
@@ -898,6 +905,7 @@ pub enum Place {
     Reg(RegId),
     Field(Box<Place>, u16),
     Index(Box<Place>, Box<Operand>),
+    Deref(RegId),
 }
 
 #[derive(Debug)]
@@ -946,6 +954,7 @@ pub enum RValue {
     F64Neg(Operand),
     I64Neg(Operand),
     String(StrId),
+    HeapAlloc(LayoutId),
     Array {
         elements: Vec<RegId>,
         is_ref: bool,
@@ -975,6 +984,7 @@ impl RValue {
             | Self::ArrayRepeat { .. }
             | Self::Closure { .. } => true,
             Self::Binary { op, .. } => !matches!(op, BinaryOp::I64Div | BinaryOp::U64Div),
+            Self::HeapAlloc(_) => false,
         }
     }
 }
@@ -1261,6 +1271,7 @@ impl<'a> Regs<'a> {
                     visitor.on_use(*e);
                 }
             }
+            RValue::HeapAlloc(..) => {}
             RValue::ArrayRepeat { value, count, .. } => {
                 self.visit_operand(value, visitor);
                 self.visit_operand(count, visitor);
@@ -1298,6 +1309,9 @@ impl<'a> Regs<'a> {
             Place::Index(base, index) => {
                 self.visit_place(base, false, visitor);
                 self.visit_operand(index, visitor);
+            }
+            Place::Deref(reg) => {
+                visitor.on_use(*reg);
             }
         }
     }

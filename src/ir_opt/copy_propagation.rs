@@ -65,7 +65,7 @@ impl CopyPropagation {
             ir::RValue::Not(operand) => self.rewrite_operand(operand),
             ir::RValue::F64Neg(operand) => self.rewrite_operand(operand),
             ir::RValue::I64Neg(operand) => self.rewrite_operand(operand),
-            ir::RValue::String(..) | ir::RValue::Array { .. } => {}
+            ir::RValue::String(..) | ir::RValue::Array { .. } | ir::RValue::HeapAlloc(..) => {}
             ir::RValue::ArrayRepeat { value, count, .. } => {
                 self.rewrite_operand(value);
                 self.rewrite_operand(count);
@@ -94,7 +94,7 @@ impl CopyPropagation {
 
     fn rewrite_place(&mut self, place: &mut ir::Place) {
         match place {
-            ir::Place::Reg(reg) => {
+            ir::Place::Reg(reg) | ir::Place::Deref(reg) => {
                 self.rewrite_reg(reg);
             }
             ir::Place::Field(base, ..) => self.rewrite_place(base),

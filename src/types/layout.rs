@@ -19,6 +19,7 @@ pub enum LayoutKind {
     Scaler,
     Struct { fields: Vec<FieldLayout> },
     Array(LayoutId),
+    Heap(LayoutId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -56,6 +57,14 @@ impl Layouts {
         let id = self.intern(layout);
         self.type_map.insert(typ, id);
         id
+    }
+
+    pub fn heap_cell(&mut self, layout: LayoutId) -> LayoutId {
+        self.intern(Layout {
+            size: 16,
+            align: 8,
+            kind: LayoutKind::Heap(layout),
+        })
     }
 
     fn intern(&mut self, layout: Layout) -> LayoutId {

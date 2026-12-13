@@ -19,6 +19,7 @@ pub enum Opcode {
     // Operand_Dest + u64 constant
     Const,
     String,
+    HeapAlloc,
 
     // Operand_Callee + u8_Count
     Call,
@@ -170,6 +171,14 @@ impl Address {
             layout,
         }
     }
+
+    pub fn heap(reg: Reg, offset: usize, layout: LayoutId) -> Self {
+        Self {
+            base: AddressBase::Register(reg),
+            offset,
+            layout,
+        }
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
@@ -279,6 +288,13 @@ impl Code {
         self.op(String);
         self.write_u16(dest.offset);
         self.write_u64(value);
+    }
+
+    pub fn op_heap_alloc(&mut self, dest: Reg, size: u32, layout: LayoutId) {
+        self.op(HeapAlloc);
+        self.write_u16(dest.offset);
+        self.write_u32(size);
+        self.write_u32(layout.to_idx());
     }
 
     pub fn op_call(&mut self, callee: Reg, arg_count: u8) {
@@ -545,14 +561,14 @@ impl<'a> Disassembler<'a> {
                     let obj = self.read_u16();
                     let offset = self.read_u16();
                     let size = self.read_u16();
-                    println!(" r{dest} = r{obj}, r{offset}, {size}");
+                    println!(" r{dest} = r{obj}, {offset}, {size}");
                 }
                 StoreHeap => {
                     let obj = self.read_u16();
                     let offset = self.read_u16();
                     let value = self.read_u16();
                     let size = self.read_u16();
-                    println!(" r{obj}, r{offset} = r{value}, {size}");
+                    println!(" r{obj}, {offset} = r{value}, {size}");
                 }
                 FnStart => {
                     let frame_size = self.read_u16();
@@ -576,6 +592,12 @@ impl<'a> Disassembler<'a> {
                     let s = &self.code[n + 4..][..len];
                     let s = std::str::from_utf8(s).unwrap();
                     println!(" r{dest} = {n} ({s:?})");
+                }
+                HeapAlloc => {
+                    let dest = self.read_u16();
+                    let size = self.read_u32();
+                    let layout = self.read_u32();
+                    println!(" r{dest} = {size} (Layout={layout})");
                 }
                 Call => {
                     let callee = self.read_u16();

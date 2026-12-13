@@ -90,6 +90,7 @@ pub struct VM {
     code: Vec<u8>,
     stack: Vec<u8>,
     heap: Heap,
+    heap2: Vec<u8>,
     frame: CallFrame,
     frames: Vec<CallFrame>,
     string_pool: FxHashMap<usize, u64>,
@@ -106,6 +107,7 @@ impl VM {
             frames: Vec::new(),
             code,
             heap: Heap::new(layouts),
+            heap2: Vec::new(),
             safepoints,
             string_pool: FxHashMap::default(),
         }
@@ -116,7 +118,28 @@ impl VM {
         loop {
             let instr = self.frame.instr();
             match instr {
-                Opcode::LoadHeap | Opcode::StoreHeap => todo!(),
+                Opcode::StoreHeap => {
+                    let obj = self.frame.reg();
+                    let offset = self.frame.u16() as usize;
+                    let value = self.frame.reg();
+                    let len = self.frame.u16() as usize;
+
+                    let obj = self.load(obj) as usize;
+                    let dst = obj + offset;
+                    let src = self.frame.sp + value.0 as usize;
+                    self.heap2[dst..dst + len].copy_from_slice(&self.stack[src..src + len]);
+                }
+                Opcode::LoadHeap => {
+                    let dest = self.frame.reg();
+                    let obj = self.frame.reg();
+                    let offset = self.frame.u16() as usize;
+                    let len = self.frame.u16() as usize;
+
+                    let obj = self.load(obj) as usize;
+                    let src = obj + offset;
+                    let dst = self.frame.sp + dest.0 as usize;
+                    self.stack[dst..dst + len].copy_from_slice(&self.heap2[src..src + len]);
+                }
                 Opcode::ConstU8 => {
                     let dest = self.frame.reg();
                     let value = self.frame.u8();
@@ -142,6 +165,16 @@ impl VM {
                         obj as u64
                     };
                     self.store(dest, obj);
+                }
+                Opcode::HeapAlloc => {
+                    let dest = self.frame.reg();
+                    let size = self.frame.u32();
+                    let layout = self.frame.u32();
+
+                    let obj = self.heap2.len();
+                    self.heap2.resize(obj + size as usize, 0);
+                    self.store(dest, obj as u64);
+                    self.store(Reg(dest.0 + 8), layout as u64);
                 }
                 Opcode::Call => {
                     let callee = self.frame.reg();
