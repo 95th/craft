@@ -255,26 +255,14 @@ impl<'a> Codegen<'a> {
         for block in self.ir.reachable_postorder(self.curr_fn) {
             for stmt in self.ir.basic_blocks[block].statements.iter() {
                 match *stmt {
-                    ir::Statement::Assign { ref value, .. } => match value {
-                        ir::RValue::Closure {
-                            closure, captures, ..
-                        } => {
-                            if let Some(end) = captures.last().copied() {
-                                let start = *closure;
-                                for reg in start..=end {
-                                    out.insert(reg, (start, end));
-                                }
-                            }
-                        }
-                        _ => {}
-                    },
                     ir::Statement::Call {
                         return_reg,
+                        env_reg,
                         ref args,
                         ..
                     } => {
                         let start = return_reg;
-                        let end = args.last().copied().unwrap_or(return_reg);
+                        let end = args.last().copied().unwrap_or(env_reg);
                         for reg in start..=end {
                             out.insert(reg, (start, end));
                         }
@@ -377,6 +365,7 @@ impl<'a> Codegen<'a> {
             ir::Statement::Call {
                 callee,
                 return_reg,
+                env_reg,
                 args,
             } => {
                 let return_reg = self.gen_reg(*return_reg);
@@ -395,10 +384,31 @@ impl<'a> Codegen<'a> {
                         }
                     }
                     ir::Operand::Place(place) => {
-                        let callee = self.resolve_place(place);
-                        let callee = self.gen_load_address(callee);
-                        self.code.op_copy(return_reg, callee);
-                        self.code.op_call(return_reg, args.len() as u8);
+                        let addr = self.resolve_place(place);
+                        match &self.ir.layouts[addr.layout].kind {
+                            LayoutKind::Scalar => {
+                                let callee = self.gen_load_address(addr);
+                                self.code.op_call(return_reg, callee);
+                            }
+                            LayoutKind::Struct { fields } => {
+                                let callee_addr = Address {
+                                    base: addr.base,
+                                    offset: addr.offset + fields[0].offset as usize,
+                                    layout: fields[0].layout,
+                                };
+                                let callee = self.gen_load_address(callee_addr);
+                                let env_addr = Address {
+                                    base: addr.base,
+                                    offset: addr.offset + fields[1].offset as usize,
+                                    layout: fields[1].layout,
+                                };
+                                let env = self.gen_load_address(env_addr);
+                                let env_reg = self.gen_reg(*env_reg);
+                                self.code.op_copy(env_reg, env);
+                                self.code.op_call(return_reg, callee);
+                            }
+                            _ => unreachable!(),
+                        }
                     }
                 }
                 let live = self.get_live_regs();
@@ -471,31 +481,6 @@ impl<'a> Codegen<'a> {
                 let mut live = self.get_live_regs();
                 if *is_ref {
                     set_bit(&mut live, value.offset as usize);
-                }
-                self.code.add_safepoint(self.code.len(), live);
-            }
-            ir::RValue::Closure {
-                closure_id,
-                closure,
-                captures,
-            } => {
-                let closure = self.gen_reg(*closure);
-                let offset = self.code.len() + 1 + std::mem::size_of::<u16>();
-                self.code.op_const(closure, 0);
-                self.closure_worklist
-                    .push_back((*closure_id, offset, false));
-
-                let mut ref_map = BitVec::repeat(true, captures.len() + 1);
-                ref_map.set(0, false);
-                self.code.op_struct(
-                    dest,
-                    closure,
-                    captures.len() as u8 + 1,
-                    HeapLayout::Struct(ref_map),
-                );
-                let mut live = self.get_live_regs();
-                for r in captures.iter() {
-                    set_bit(&mut live, self.gen_reg(*r).offset as usize);
                 }
                 self.code.add_safepoint(self.code.len(), live);
             }
@@ -758,15 +743,11 @@ impl<'a> Codegen<'a> {
                 let offset = self.code.len() + 1 + std::mem::size_of::<u16>();
                 self.code.op_const(dest, 0);
                 self.function_worklist.push_back((id, offset, false));
-                self.code
-                    .op_struct(dest, dest, 1, HeapLayout::Struct(BitVec::repeat(false, 1)));
             }
             ir::Constant::Closure(id) => {
                 let offset = self.code.len() + 1 + std::mem::size_of::<u16>();
                 self.code.op_const(dest, 0);
                 self.closure_worklist.push_back((id, offset, false));
-                self.code
-                    .op_struct(dest, dest, 1, HeapLayout::Struct(BitVec::repeat(false, 1)));
             }
         }
     }

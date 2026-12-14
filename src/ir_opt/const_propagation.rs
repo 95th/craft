@@ -162,7 +162,6 @@ impl ConstPropagation {
                 self.rewrite_operand(value);
                 self.rewrite_operand(count);
             }
-            ir::RValue::Closure { .. } => {}
         }
     }
 

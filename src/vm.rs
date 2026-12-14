@@ -177,17 +177,10 @@ impl VM {
                     self.store(Reg(dest.0 + 8), layout as u64);
                 }
                 Opcode::Call => {
-                    let callee = self.frame.reg();
-                    let arg_count = self.frame.u8() as usize;
-                    let function_obj = self.load(callee) as usize;
-                    let function = self.heap.get_field(function_obj, 0);
-                    self.call(callee, function);
-                    let len = self.heap.get_len(function_obj) as usize;
-                    for i in 1..len {
-                        // self.stack[self.frame.sp + arg_count + i] =
-                        //     self.heap.get_field(function_obj, i);
-                        todo!()
-                    }
+                    let dest = self.frame.reg();
+                    let function = self.frame.reg();
+                    let function = self.load(function);
+                    self.call(dest, function);
                 }
                 Opcode::CallI => {
                     let dest = self.frame.reg();
@@ -237,22 +230,6 @@ impl VM {
                     let data = vec![value; count];
                     let obj = self.heap.alloc_struct(&data, layout);
                     self.store(dest, obj as u64);
-                }
-                Opcode::GetStructProperty => {
-                    let dest = self.frame.reg();
-                    let obj = self.frame.reg();
-                    let index = self.frame.u8();
-                    let obj = self.load(obj) as usize;
-                    let value = self.heap.get_field(obj, index as usize);
-                    self.store(dest, value);
-                }
-                Opcode::SetStructProperty => {
-                    let obj = self.frame.reg();
-                    let index = self.frame.u8();
-                    let value = self.frame.reg();
-                    let obj = self.load(obj) as usize;
-                    let value = self.load(value);
-                    self.heap.set_field(obj, index as usize, value);
                 }
                 Opcode::GetStructLen => {
                     let dest = self.frame.reg();

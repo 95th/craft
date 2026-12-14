@@ -39,12 +39,6 @@ pub enum Opcode {
     // u16_Layout + Operand_Dest + Operand_Value + Operand_Count
     RepeatStruct,
 
-    // Operand_Dest + Operand_Obj + u8 Index
-    GetStructProperty,
-
-    // Operand_Obj + u8 Index + Operand_Value
-    SetStructProperty,
-
     // Operand_Dest + Operand_Array
     GetStructLen,
 
@@ -297,10 +291,10 @@ impl Code {
         self.write_u32(layout.to_idx());
     }
 
-    pub fn op_call(&mut self, callee: Reg, arg_count: u8) {
+    pub fn op_call(&mut self, dest: Reg, callee: Reg) {
         self.op(Call);
+        self.write_u16(dest.offset);
         self.write_u16(callee.offset);
-        self.write_u8(arg_count);
     }
 
     pub fn op_call_imm(&mut self, dest: Reg, callee: u32) {
@@ -350,20 +344,6 @@ impl Code {
         self.write_u16(dest.offset);
         self.write_u16(value.offset);
         self.write_u16(count.offset);
-    }
-
-    pub fn op_get_struct_property(&mut self, dest: Reg, obj: Reg, index: u8) {
-        self.op(GetStructProperty);
-        self.write_u16(dest.offset);
-        self.write_u16(obj.offset);
-        self.write_u8(index);
-    }
-
-    pub fn op_set_struct_property(&mut self, obj: Reg, index: u8, value: Reg) {
-        self.op(SetStructProperty);
-        self.write_u16(obj.offset);
-        self.write_u8(index);
-        self.write_u16(value.offset);
     }
 
     pub fn op_get_struct_len(&mut self, dest: Reg, obj: Reg) {
@@ -561,14 +541,14 @@ impl<'a> Disassembler<'a> {
                     let obj = self.read_u16();
                     let offset = self.read_u16();
                     let size = self.read_u16();
-                    println!(" r{dest} = r{obj}, {offset}, {size}");
+                    println!(" r{dest} = r{obj}[{offset}..{end}]", end = offset + size);
                 }
                 StoreHeap => {
                     let obj = self.read_u16();
                     let offset = self.read_u16();
                     let value = self.read_u16();
                     let size = self.read_u16();
-                    println!(" r{obj}, {offset} = r{value}, {size}");
+                    println!(" r{obj}[{offset}..{end}] = r{value}", end = offset + size);
                 }
                 FnStart => {
                     let frame_size = self.read_u16();
@@ -600,9 +580,9 @@ impl<'a> Disassembler<'a> {
                     println!(" r{dest} = {size} (Layout={layout})");
                 }
                 Call => {
+                    let dest = self.read_u16();
                     let callee = self.read_u16();
-                    let arg_count = self.read_u8();
-                    println!(" r{callee}({arg_count} args)");
+                    println!(" r{dest} = @r{callee}");
                 }
                 CallI => {
                     let dest = self.read_u16();
@@ -635,18 +615,6 @@ impl<'a> Disassembler<'a> {
                     let start = self.read_u16();
                     let count = self.read_u16();
                     println!(" r{dest} = r{start} x r{count} ({layout:?})");
-                }
-                GetStructProperty => {
-                    let dest = self.read_u16();
-                    let obj = self.read_u16();
-                    let index = self.read_u8();
-                    println!(" r{dest} = r{obj}.{index}");
-                }
-                SetStructProperty => {
-                    let obj = self.read_u16();
-                    let index = self.read_u8();
-                    let value = self.read_u16();
-                    println!(" r{obj}.{index} = r{value}");
                 }
                 GetStructLen => {
                     let dest = self.read_u16();

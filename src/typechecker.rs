@@ -9,6 +9,7 @@ use crate::{
     types::{FnTy, InferConstraint, Typ, TypId, TypeContext},
 };
 
+#[derive(Default)]
 pub struct TyCtxt {
     pub bcx: BindCtxt,
     pub types: TypeContext,
@@ -514,9 +515,13 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
         }
         Expr::Call { callee, ref args } => {
             let callee_typ = check_expr(c, callee);
-            let Typ::Fn(f) = c.types.shallow_resolve(callee_typ).clone() else {
-                c.error("call expression requires function", c.ast.exprs.span(node));
-                return c.types.fresh_var();
+            let f = match c.types.shallow_resolve(callee_typ).clone() {
+                Typ::Fn(f) => f,
+                Typ::Closure(.., f) => f,
+                _ => {
+                    c.error("call expression requires function", c.ast.exprs.span(node));
+                    return c.types.fresh_var();
+                }
             };
             if args.len() != f.params.len() {
                 c.error(
@@ -552,7 +557,7 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
         }
         Expr::TupleField { obj, index } => {
             let mut expr_typ = check_expr(c, obj);
-            while let &Typ::Heap(t) = c.types.shallow_resolve(expr_typ) {
+            while let &Typ::Ref(t) = c.types.shallow_resolve(expr_typ) {
                 expr_typ = t;
             }
             let typ = match c.types.shallow_resolve(expr_typ) {
@@ -607,7 +612,7 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
         }
         Expr::StructField { obj, name } => {
             let mut expr_typ = check_expr(c, obj);
-            while let &Typ::Heap(t) = c.types.shallow_resolve(expr_typ) {
+            while let &Typ::Ref(t) = c.types.shallow_resolve(expr_typ) {
                 expr_typ = t;
             }
             match c.types.shallow_resolve(expr_typ) {
@@ -686,7 +691,7 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
             let body_typ = check_expr(c, f.body);
             c.unify(ret, body_typ, c.ast.exprs.span(f.body));
             c.containing_return_typ = prev_containing_return_typ;
-            c.types.function([].into(), params, ret)
+            c.types.closure(node, params, ret)
         }
         Expr::Alloc(e) => {
             let typ = check_expr(c, e);
@@ -695,7 +700,7 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
         Expr::Deref(e) => {
             let typ = check_expr(c, e);
             match c.types.shallow_resolve(typ) {
-                Typ::Heap(t) => *t,
+                Typ::Ref(t) => *t,
                 _ => {
                     c.error("expect reference", c.ast.exprs.span(e));
                     c.types.fresh_var()
@@ -793,6 +798,8 @@ impl TypId {
 }
 
 fn write_typ(typ: TypId, c: &mut TypeChecker, buf: &mut String) {
+    use std::fmt::Write;
+
     match c.types.shallow_resolve(typ).clone() {
         Typ::NamedStruct(t) => {
             buf.push_str(c.interner.lookup(c.bcx.symbols[t.name].name));
@@ -843,6 +850,9 @@ fn write_typ(typ: TypId, c: &mut TypeChecker, buf: &mut String) {
             buf.push_str(") -> ");
             write_typ(f.ret, c, buf);
         }
+        Typ::Closure(expr, ..) => {
+            write!(buf, "closure:{}", expr.to_idx()).unwrap();
+        }
         Typ::Unit => buf.push_str("()"),
         Typ::Bool => buf.push_str("bool"),
         Typ::F64 => buf.push_str("f64"),
@@ -867,7 +877,7 @@ fn write_typ(typ: TypId, c: &mut TypeChecker, buf: &mut String) {
             write_typ(element, c, buf);
             buf.push(']');
         }
-        Typ::Heap(e) => {
+        Typ::Ref(e) => {
             buf.push('&');
             write_typ(e, c, buf);
         }

@@ -2,7 +2,8 @@ use rustc_hash::FxHashMap;
 
 use crate::{
     arena::{Arena, Id},
-    types::{Typ, TypId, TypeContext},
+    typechecker::TyCtxt,
+    types::{Typ, TypId},
 };
 
 pub type LayoutId = Id<Layout>;
@@ -16,7 +17,7 @@ pub struct Layout {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum LayoutKind {
-    Scaler,
+    Scalar,
     Struct { fields: Vec<FieldLayout> },
     Array(LayoutId),
     Heap(LayoutId),
@@ -26,6 +27,11 @@ pub enum LayoutKind {
 pub struct FieldLayout {
     pub offset: u32,
     pub layout: LayoutId,
+}
+
+pub struct LayoutCtxt<'a> {
+    pub subst: &'a FxHashMap<TypId, TypId>,
+    pub tcx: &'a mut TyCtxt,
 }
 
 pub struct Layouts {
@@ -47,13 +53,17 @@ impl Layouts {
         self.arena
     }
 
-    pub fn layout(&mut self, typ: TypId, ctx: &mut TypeContext) -> LayoutId {
-        let typ = ctx.resolve(typ);
+    pub fn get(&self, layout: LayoutId) -> &Layout {
+        &self.arena[layout]
+    }
+
+    pub fn layout(&mut self, typ: TypId, cx: &mut LayoutCtxt) -> LayoutId {
+        let typ = cx.tcx.types.resolve(typ);
         if let Some(&layout) = self.type_map.get(&typ) {
             return layout;
         }
 
-        let layout = self.compute_layout(typ, ctx);
+        let layout = self.compute_layout(typ, cx);
         let id = self.intern(layout);
         self.type_map.insert(typ, id);
         id
@@ -77,57 +87,82 @@ impl Layouts {
         id
     }
 
-    fn compute_layout(&mut self, typ: TypId, ctx: &mut TypeContext) -> Layout {
-        match ctx.get(typ) {
+    fn compute_layout(&mut self, typ: TypId, cx: &mut LayoutCtxt) -> Layout {
+        match cx.tcx.types.get(typ) {
             Typ::Never | Typ::Unit => Layout {
                 size: 0,
                 align: 1,
-                kind: LayoutKind::Scaler,
+                kind: LayoutKind::Scalar,
             },
             Typ::Bool => Layout {
                 size: 1,
                 align: 1,
-                kind: LayoutKind::Scaler,
+                kind: LayoutKind::Scalar,
             },
             Typ::F64 | Typ::I64 | Typ::U64 | Typ::Fn(..) => Layout {
                 size: 8,
                 align: 8,
-                kind: LayoutKind::Scaler,
+                kind: LayoutKind::Scalar,
             },
             Typ::String => Layout {
                 size: 8,
                 align: 8,
-                kind: LayoutKind::Scaler,
+                kind: LayoutKind::Scalar,
             },
             Typ::NamedStruct(t) => {
-                self.compute_struct_layout(ctx, t.fields.values().copied().collect())
+                self.compute_struct_layout(cx, t.fields.values().copied().collect())
             }
             Typ::NamedTuple(t) => {
-                self.compute_struct_layout(ctx, t.fields.iter().copied().collect())
+                self.compute_struct_layout(cx, t.fields.iter().copied().collect())
             }
-            Typ::Tuple(fields) => self.compute_struct_layout(ctx, fields.iter().copied().collect()),
+            Typ::Tuple(fields) => self.compute_struct_layout(cx, fields.iter().copied().collect()),
             Typ::Array(t) => {
-                let item = self.layout(*t, ctx);
+                let item = self.layout(*t, cx);
                 Layout {
                     size: 8,
                     align: 8,
                     kind: LayoutKind::Array(item),
                 }
             }
-            Typ::Heap(t) => {
-                let item = self.layout(*t, ctx);
+            Typ::Ref(t) => {
+                let item = self.layout(*t, cx);
                 Layout {
                     size: 16,
                     align: 8,
                     kind: LayoutKind::Heap(item),
                 }
             }
+            Typ::Closure(expr, ..) => {
+                let mut fields = vec![];
+                if let Some(captures) = cx.tcx.types.closure_captures(*expr) {
+                    for symbol in captures.iter() {
+                        let mut typ = cx.tcx.symbol_types[symbol];
+                        if !cx.subst.is_empty() {
+                            typ = cx.tcx.types.substitute(typ, cx.subst);
+                        }
+                        let typ = cx.tcx.types.reference(typ);
+                        fields.push(typ);
+                    }
+                }
+                let ptr_layout = self.intern(Layout {
+                    size: 8,
+                    align: 8,
+                    kind: LayoutKind::Scalar,
+                });
+                let env_layout = self.compute_struct_layout(cx, fields);
+                let env_layout = self.intern(env_layout);
+                self.build_struct_layout(vec![ptr_layout, env_layout])
+            }
             Typ::Unknown(..) | Typ::TypeParam(..) => unreachable!(),
         }
     }
 
-    fn compute_struct_layout(&mut self, ctx: &mut TypeContext, fields: Vec<TypId>) -> Layout {
-        let layouts: Vec<_> = fields.into_iter().map(|t| self.layout(t, ctx)).collect();
+    fn compute_struct_layout(&mut self, cx: &mut LayoutCtxt, fields: Vec<TypId>) -> Layout {
+        let layouts = fields.into_iter().map(|t| self.layout(t, cx)).collect();
+        self.build_struct_layout(layouts)
+    }
+
+    fn build_struct_layout(&self, layouts: Vec<LayoutId>) -> Layout {
         let align = layouts
             .iter()
             .map(|x| self.arena[*x].align)
@@ -157,11 +192,14 @@ mod tests {
     use super::*;
 
     fn assert_layout(typ: Typ, expected_layout: Layout) {
-        let mut ctx = TypeContext::new();
         let mut layouts = Layouts::new();
+        let cx = &mut LayoutCtxt {
+            subst: &Default::default(),
+            tcx: &mut TyCtxt::default(),
+        };
 
-        let typ = ctx.intern(typ);
-        let layout = layouts.layout(typ, &mut ctx);
+        let typ = cx.tcx.types.intern(typ);
+        let layout = layouts.layout(typ, cx);
         assert_eq!(layouts.arena[layout], expected_layout);
     }
 
@@ -172,7 +210,7 @@ mod tests {
             Layout {
                 size: 1,
                 align: 1,
-                kind: LayoutKind::Scaler,
+                kind: LayoutKind::Scalar,
             },
         )
     }
@@ -184,7 +222,7 @@ mod tests {
             Layout {
                 size: 0,
                 align: 1,
-                kind: LayoutKind::Scaler,
+                kind: LayoutKind::Scalar,
             },
         )
     }
@@ -196,7 +234,7 @@ mod tests {
             Layout {
                 size: 8,
                 align: 8,
-                kind: LayoutKind::Scaler,
+                kind: LayoutKind::Scalar,
             },
         )
     }
@@ -208,22 +246,25 @@ mod tests {
             Layout {
                 size: 16,
                 align: 8,
-                kind: LayoutKind::Scaler,
+                kind: LayoutKind::Scalar,
             },
         )
     }
 
     #[test]
     fn test_array() {
-        let mut ctx = TypeContext::new();
+        let cx = &mut LayoutCtxt {
+            subst: &Default::default(),
+            tcx: &mut TyCtxt::default(),
+        };
         let mut layouts = Layouts::new();
-        let typ = ctx.array(ctx.u64);
+        let typ = cx.tcx.types.array(cx.tcx.types.u64);
 
-        let layout = layouts.layout(typ, &mut ctx);
+        let layout = layouts.layout(typ, cx);
         let expected_layout = layouts.intern(Layout {
             size: 16,
             align: 8,
-            kind: LayoutKind::Scaler,
+            kind: LayoutKind::Scalar,
         });
         assert_eq!(layouts.arena[layout], layouts.arena[expected_layout]);
         assert_eq!(layout, expected_layout);
@@ -231,15 +272,18 @@ mod tests {
 
     #[test]
     fn test_array_of_zst() {
-        let mut ctx = TypeContext::new();
+        let cx = &mut LayoutCtxt {
+            subst: &Default::default(),
+            tcx: &mut TyCtxt::default(),
+        };
         let mut layouts = Layouts::new();
-        let typ = ctx.array(ctx.unit);
+        let typ = cx.tcx.types.array(cx.tcx.types.unit);
 
-        let layout = layouts.layout(typ, &mut ctx);
+        let layout = layouts.layout(typ, cx);
         let expected_layout = layouts.intern(Layout {
             size: 16,
             align: 8,
-            kind: LayoutKind::Scaler,
+            kind: LayoutKind::Scalar,
         });
         assert_eq!(layouts.arena[layout], layouts.arena[expected_layout]);
         assert_eq!(layout, expected_layout);
@@ -247,15 +291,22 @@ mod tests {
 
     #[test]
     fn test_fn() {
-        let mut ctx = TypeContext::new();
+        let cx = &mut LayoutCtxt {
+            subst: &Default::default(),
+            tcx: &mut TyCtxt::default(),
+        };
         let mut layouts = Layouts::new();
-        let typ = ctx.function([].into(), [ctx.bool, ctx.u64].into(), ctx.bool);
+        let typ = cx.tcx.types.function(
+            [].into(),
+            [cx.tcx.types.bool, cx.tcx.types.u64].into(),
+            cx.tcx.types.bool,
+        );
 
-        let layout = layouts.layout(typ, &mut ctx);
+        let layout = layouts.layout(typ, cx);
         let expected_layout = layouts.intern(Layout {
             size: 8,
             align: 8,
-            kind: LayoutKind::Scaler,
+            kind: LayoutKind::Scalar,
         });
         assert_eq!(layouts.arena[layout], layouts.arena[expected_layout]);
         assert_eq!(layout, expected_layout);
@@ -263,20 +314,23 @@ mod tests {
 
     #[test]
     fn test_struct() {
-        let mut ctx = TypeContext::new();
+        let cx = &mut LayoutCtxt {
+            subst: &Default::default(),
+            tcx: &mut TyCtxt::default(),
+        };
         let mut layouts = Layouts::new();
         let typ = {
             let name = SymbolId::from_idx(0);
             let mut fields = FxIndexMap::default();
-            fields.insert(StrId::from_idx(0), ctx.bool);
-            fields.insert(StrId::from_idx(1), ctx.u64);
-            ctx.named_struct(name, [].into(), fields)
+            fields.insert(StrId::from_idx(0), cx.tcx.types.bool);
+            fields.insert(StrId::from_idx(1), cx.tcx.types.u64);
+            cx.tcx.types.named_struct(name, [].into(), fields)
         };
 
-        let layout = layouts.layout(typ, &mut ctx);
+        let layout = layouts.layout(typ, cx);
         let expected_layout = {
-            let layout_bool = layouts.layout(ctx.bool, &mut ctx);
-            let layout_u64 = layouts.layout(ctx.u64, &mut ctx);
+            let layout_bool = layouts.layout(cx.tcx.types.bool, cx);
+            let layout_u64 = layouts.layout(cx.tcx.types.u64, cx);
             layouts.intern(Layout {
                 size: 16,
                 align: 8,
@@ -300,27 +354,30 @@ mod tests {
 
     #[test]
     fn test_nested_struct() {
-        let mut ctx = TypeContext::new();
+        let cx = &mut LayoutCtxt {
+            subst: &Default::default(),
+            tcx: &mut TyCtxt::default(),
+        };
         let mut layouts = Layouts::new();
         let inner_typ = {
             let name = SymbolId::from_idx(0);
             let mut fields = FxIndexMap::default();
-            fields.insert(StrId::from_idx(0), ctx.bool);
-            fields.insert(StrId::from_idx(1), ctx.u64);
-            ctx.named_struct(name, [].into(), fields)
+            fields.insert(StrId::from_idx(0), cx.tcx.types.bool);
+            fields.insert(StrId::from_idx(1), cx.tcx.types.u64);
+            cx.tcx.types.named_struct(name, [].into(), fields)
         };
         let typ = {
             let name = SymbolId::from_idx(1);
             let mut fields = FxIndexMap::default();
-            fields.insert(StrId::from_idx(0), ctx.bool);
+            fields.insert(StrId::from_idx(0), cx.tcx.types.bool);
             fields.insert(StrId::from_idx(1), inner_typ);
-            ctx.named_struct(name, [].into(), fields)
+            cx.tcx.types.named_struct(name, [].into(), fields)
         };
 
-        let layout = layouts.layout(typ, &mut ctx);
+        let layout = layouts.layout(typ, cx);
         let expected_layout = {
-            let layout_bool = layouts.layout(ctx.bool, &mut ctx);
-            let layout_u64 = layouts.layout(ctx.u64, &mut ctx);
+            let layout_bool = layouts.layout(cx.tcx.types.bool, cx);
+            let layout_u64 = layouts.layout(cx.tcx.types.u64, cx);
             let layout_struct = layouts.intern(Layout {
                 size: 16,
                 align: 8,
@@ -360,14 +417,19 @@ mod tests {
 
     #[test]
     fn test_empty_struct() {
-        let mut ctx = TypeContext::new();
+        let cx = &mut LayoutCtxt {
+            subst: &Default::default(),
+            tcx: &mut TyCtxt::default(),
+        };
         let mut layouts = Layouts::new();
         let typ = {
             let name = SymbolId::from_idx(0);
-            ctx.named_struct(name, [].into(), FxIndexMap::default())
+            cx.tcx
+                .types
+                .named_struct(name, [].into(), FxIndexMap::default())
         };
 
-        let layout = layouts.layout(typ, &mut ctx);
+        let layout = layouts.layout(typ, cx);
         let expected_layout = layouts.intern(Layout {
             size: 0,
             align: 1,
@@ -380,19 +442,22 @@ mod tests {
 
     #[test]
     fn test_struct_containing_zst_fields() {
-        let mut ctx = TypeContext::new();
+        let cx = &mut LayoutCtxt {
+            subst: &Default::default(),
+            tcx: &mut TyCtxt::default(),
+        };
         let mut layouts = Layouts::new();
         let typ = {
             let name = SymbolId::from_idx(0);
             let mut fields = FxIndexMap::default();
-            fields.insert(StrId::from_idx(0), ctx.unit);
-            fields.insert(StrId::from_idx(1), ctx.unit);
-            ctx.named_struct(name, [].into(), fields)
+            fields.insert(StrId::from_idx(0), cx.tcx.types.unit);
+            fields.insert(StrId::from_idx(1), cx.tcx.types.unit);
+            cx.tcx.types.named_struct(name, [].into(), fields)
         };
 
-        let layout = layouts.layout(typ, &mut ctx);
+        let layout = layouts.layout(typ, cx);
         let expected_layout = {
-            let field_layout = layouts.layout(ctx.unit, &mut ctx);
+            let field_layout = layouts.layout(cx.tcx.types.unit, cx);
             layouts.intern(Layout {
                 size: 0,
                 align: 1,
@@ -416,17 +481,24 @@ mod tests {
 
     #[test]
     fn test_tuple() {
-        let mut ctx = TypeContext::new();
+        let cx = &mut LayoutCtxt {
+            subst: &Default::default(),
+            tcx: &mut TyCtxt::default(),
+        };
         let mut layouts = Layouts::new();
         let typ = {
             let name = SymbolId::from_idx(0);
-            ctx.named_tuple(name, [].into(), [ctx.bool, ctx.u64].into())
+            cx.tcx.types.named_tuple(
+                name,
+                [].into(),
+                [cx.tcx.types.bool, cx.tcx.types.u64].into(),
+            )
         };
 
-        let layout = layouts.layout(typ, &mut ctx);
+        let layout = layouts.layout(typ, cx);
         let expected_layout = {
-            let layout_bool = layouts.layout(ctx.bool, &mut ctx);
-            let layout_u64 = layouts.layout(ctx.u64, &mut ctx);
+            let layout_bool = layouts.layout(cx.tcx.types.bool, cx);
+            let layout_u64 = layouts.layout(cx.tcx.types.u64, cx);
             layouts.intern(Layout {
                 size: 16,
                 align: 8,

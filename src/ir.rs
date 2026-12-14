@@ -6,12 +6,11 @@ use crate::{
     arena::{Arena, Id},
     ast,
     bind::{SymbolId, SymbolKind},
-    capture::{CaptureInfo, ClosureCapture},
     interner::StrId,
     typechecker::TyCtxt,
     types::{
         Typ, TypId,
-        layout::{Layout, LayoutId, LayoutKind, Layouts},
+        layout::{Layout, LayoutCtxt, LayoutId, LayoutKind, Layouts},
     },
 };
 
@@ -30,12 +29,11 @@ pub struct Lowering<'a> {
     function_worklist: VecDeque<FunctionId>,
     closure_worklist: VecDeque<(ast::ExprId, ClosureId)>,
     loop_contexts: Vec<LoopContext>,
-    symbol_registers: FxHashMap<SymbolId, RegId>,
+    symbol_registers: FxHashMap<SymbolId, Place>,
     return_reg: RegId,
     reg_maps: FxHashMap<BasicBlockId, Vec<Reg>>,
     fn_registry: FnRegistry,
     subst: FxHashMap<TypId, TypId>,
-    captures: CaptureInfo,
     next_closure_id: ClosureId,
     layouts: Layouts,
 }
@@ -56,15 +54,12 @@ impl<'a> Lowering<'a> {
             reg_maps: FxHashMap::default(),
             fn_registry: FnRegistry::new(),
             subst: FxHashMap::default(),
-            captures: CaptureInfo::default(),
             next_closure_id: 0,
             layouts: Layouts::new(),
         }
     }
 
     pub fn lower(mut self, stmts: &[ast::StmtId]) -> Ir {
-        self.captures = ClosureCapture::new(self.ast, self.tcx).collect(stmts);
-
         let mut closures = FxHashMap::default();
         let main = self.create_block();
         self.current_block = main;
@@ -127,8 +122,8 @@ impl<'a> Lowering<'a> {
                     let reg = self.new_reg_for_typ(typ);
                     self.push_stmt(Statement::Param { reg });
                     self.push_stmt(Statement::Assign {
-                        place: Place::Field(Box::new(dest.clone()), i as u16),
-                        value: RValue::Use(Operand::Place(Place::Reg(reg))),
+                        place: dest.field(i as u16),
+                        value: RValue::reg(reg),
                     });
                 }
             }
@@ -149,25 +144,28 @@ impl<'a> Lowering<'a> {
 
     fn lower_closure(&mut self, closure: ast::ExprId) {
         let typ = self.tcx.expr_types[&closure];
-        let Typ::Fn(typ) = self.resolve_typ(typ) else {
+        let Typ::Closure(.., f) = self.resolve_typ(typ) else {
             unreachable!()
         };
-        self.return_reg = self.new_reg_for_typ(typ.ret);
+        self.return_reg = self.new_reg_for_typ(f.ret);
         let ast::Expr::Closure(ref c) = self.ast.exprs[closure] else {
             unreachable!();
         };
+        let closure_layout = self.layout(typ);
+        let LayoutKind::Struct { fields } = &self.layouts.get(closure_layout).kind else {
+            unreachable!()
+        };
+        let env_layout = fields[1].layout;
+        let env_reg = self.new_reg(false, env_layout);
+        self.push_stmt(Statement::Param { reg: env_reg });
+        let env = Place::Reg(env_reg);
+        if let Some(captures) = self.tcx.types.closure_captures(closure) {
+            for (i, symbol) in captures.iter().enumerate() {
+                self.symbol_registers.insert(*symbol, env.field(i as u16));
+            }
+        }
         for param in c.params.iter() {
             self.lower_stmt(*param);
-        }
-        if let Some(captures) = self.captures.closures.get(&closure).cloned() {
-            for symbol in captures {
-                let inner_typ = self.concrete_typ(self.tcx.symbol_types[&symbol]);
-                let inner_layout = self.layouts.layout(inner_typ, &mut self.tcx.types);
-                let layout = self.layouts.heap_cell(inner_layout);
-                let reg = self.new_reg(true, layout);
-                self.push_stmt(Statement::Param { reg });
-                self.symbol_registers.insert(symbol, reg);
-            }
         }
         self.lower_expr_into(Place::Reg(self.return_reg), c.body);
     }
@@ -176,15 +174,15 @@ impl<'a> Lowering<'a> {
         match self.ast.stmts[stmt] {
             ast::Stmt::Let { init, .. } => {
                 let symbol = self.ast.stmts.value_binding(stmt);
-                let typ = self.concrete_typ(self.tcx.symbol_types[&symbol]);
-                let reg = if self.is_captured(symbol) {
-                    let layout = self.layouts.layout(typ, &mut self.tcx.types);
-                    let heap = self.heap_alloc(layout);
-                    self.lower_expr_into(Place::Deref(Box::new(Place::Reg(heap))), init);
+                let typ = self.tcx.symbol_types[&symbol];
+                let reg = if self.tcx.types.is_captured(symbol) {
+                    let layout = self.layout(typ);
+                    let heap = Place::Reg(self.heap_alloc(layout));
+                    self.lower_expr_into(heap.deref(), init);
                     heap
                 } else {
-                    let reg = self.new_reg_for_typ(typ);
-                    self.lower_expr_into(Place::Reg(reg), init);
+                    let reg = Place::Reg(self.new_reg_for_typ(typ));
+                    self.lower_expr_into(reg.clone(), init);
                     reg
                 };
                 self.symbol_registers.insert(symbol, reg);
@@ -194,18 +192,15 @@ impl<'a> Lowering<'a> {
             }
             ast::Stmt::Param { .. } => {
                 let (mut reg, symbol) = self.new_reg_for_decl(stmt);
-                let typ = self.concrete_typ(self.tcx.symbol_types[&symbol]);
+                let typ = self.tcx.symbol_types[&symbol];
                 self.push_stmt(Statement::Param { reg });
-                if self.is_captured(symbol) {
-                    let layout = self.layouts.layout(typ, &mut self.tcx.types);
+                if self.tcx.types.is_captured(symbol) {
+                    let layout = self.layout(typ);
                     let heap = self.heap_alloc(layout);
-                    self.store_value(
-                        Place::Deref(Box::new(Place::Reg(heap))),
-                        RValue::Use(Operand::Place(Place::Reg(reg))),
-                    );
+                    self.store_value(Place::Reg(heap).deref(), RValue::reg(reg));
                     reg = heap;
                 }
-                self.symbol_registers.insert(symbol, reg);
+                self.symbol_registers.insert(symbol, Place::Reg(reg));
             }
             _ => {}
         }
@@ -344,8 +339,16 @@ impl<'a> Lowering<'a> {
                 {
                     self.lower_struct_into(dest, args);
                 } else {
+                    let callee_layout = self.layout(self.tcx.expr_types[&callee]);
                     let callee = self.lower_expr(callee);
                     let return_reg = self.new_reg_for_expr(expr);
+                    let env_layout = match &self.layouts.get(callee_layout).kind {
+                        LayoutKind::Struct { fields } => fields[1].layout,
+                        LayoutKind::Scalar => self.layout(self.tcx.types.unit),
+                        _ => unreachable!(),
+                    };
+                    let env_reg = self.new_reg(false, env_layout);
+
                     let regs: Vec<_> = args.iter().map(|arg| self.new_reg_for_expr(*arg)).collect();
                     for i in 0..args.len() {
                         self.lower_expr_into(Place::Reg(regs[i]), args[i]);
@@ -353,30 +356,33 @@ impl<'a> Lowering<'a> {
                     self.push_stmt(Statement::Call {
                         callee,
                         return_reg,
+                        env_reg,
                         args: regs,
                     });
-                    self.store_value(dest, RValue::Use(Operand::Place(Place::Reg(return_reg))))
+                    self.store_value(dest, RValue::reg(return_reg))
                 }
             }
             ast::Expr::Array(ref values) => {
-                let Typ::Array(el_typ) = self.resolve_typ(typ) else {
-                    unreachable!()
-                };
-                let regs: Vec<_> = values
-                    .iter()
-                    .map(|arg| self.new_reg_for_expr(*arg))
-                    .collect();
-                for i in 0..values.len() {
-                    self.lower_expr_into(Place::Reg(regs[i]), values[i]);
-                }
-                let is_ref = self.is_ref_typ(el_typ);
-                self.store_value(
-                    dest,
-                    RValue::Array {
-                        elements: regs,
-                        is_ref,
-                    },
-                )
+                // let Typ::Array(el_typ) = self.resolve_typ(typ) else {
+                //     unreachable!()
+                // };
+                // let el_layout = self.layouts.layout(el_typ, &mut self.tcx.types);
+                // let heap = self.array_alloc(
+                //     el_layout,
+                //     Operand::Constant(Constant::U64(values.len() as u64)),
+                // );
+
+                // let base = Box::new(Place::Deref(Box::new(Place::Reg(heap))));
+                // for (i, value) in values.iter().enumerate() {
+                //     self.lower_expr_into(
+                //         Place::Index(
+                //             base.clone(),
+                //             Box::new(Operand::Constant(Constant::U64(i as u64))),
+                //         ),
+                //         *value,
+                //     );
+                // }
+                todo!()
             }
             ast::Expr::Tuple(ref fields) => {
                 self.lower_struct_into(dest, fields);
@@ -402,18 +408,18 @@ impl<'a> Lowering<'a> {
                 };
                 for (i, name) in t.fields.keys().enumerate() {
                     let field = s.fields[name];
-                    self.lower_expr_into(Place::Field(Box::new(dest.clone()), i as u16), field);
+                    self.lower_expr_into(dest.field(i as u16), field);
                 }
             }
             ast::Expr::Alloc(e) => {
-                let typ = self.concrete_typ(self.tcx.expr_types[&e]);
-                let layout = self.layouts.layout(typ, &mut self.tcx.types);
-                let heap = self.heap_alloc(layout);
-                self.lower_expr_into(Place::Deref(Box::new(Place::Reg(heap))), e);
-                self.store_value(dest, RValue::Use(Operand::Place(Place::Reg(heap))));
+                let typ = self.tcx.expr_types[&e];
+                let layout = self.layout(typ);
+                let heap = Place::Reg(self.heap_alloc(layout));
+                self.lower_expr_into(heap.deref(), e);
+                self.store_value(dest, RValue::place(heap));
             }
             ast::Expr::Deref(e) => {
-                self.lower_expr_into(Place::Deref(Box::new(dest)), e);
+                self.lower_expr_into(dest.deref(), e);
             }
             ast::Expr::StructField { obj, name } => {
                 let obj_typ = self.tcx.expr_types[&obj];
@@ -421,13 +427,7 @@ impl<'a> Lowering<'a> {
                 match self.resolve_typ(obj_typ) {
                     Typ::NamedStruct(t) => {
                         let index = t.fields.get_index_of(&name).unwrap();
-                        self.store_value(
-                            dest,
-                            RValue::Use(Operand::Place(Place::Field(
-                                Box::new(place),
-                                index as u16,
-                            ))),
-                        );
+                        self.store_value(dest, RValue::place(place.field(index as u16)));
                     }
                     Typ::Array(..) => {
                         self.store_value(
@@ -442,21 +442,12 @@ impl<'a> Lowering<'a> {
             }
             ast::Expr::TupleField { obj, index } => {
                 let obj = self.lower_place(obj);
-                self.store_value(
-                    dest,
-                    RValue::Use(Operand::Place(Place::Field(Box::new(obj), index))),
-                );
+                self.store_value(dest, RValue::place(obj.field(index)));
             }
             ast::Expr::ArrayIndex { array, index } => {
                 let array = self.lower_place(array);
                 let index = self.lower_expr(index);
-                self.store_value(
-                    dest,
-                    RValue::Use(Operand::Place(Place::Index(
-                        Box::new(array),
-                        Box::new(index),
-                    ))),
-                );
+                self.store_value(dest, RValue::place(array.index(index)));
             }
             ast::Expr::Block { ref stmts, expr } => {
                 for &stmt in stmts {
@@ -613,34 +604,20 @@ impl<'a> Lowering<'a> {
                 self.next_closure_id += 1;
                 self.closure_worklist.push_back((expr, closure_id));
 
-                let Some(captures) = self.captures.closures.get(&expr).cloned() else {
+                let Some(captures) = self.tcx.types.closure_captures(expr) else {
                     self.store_constant(dest, Constant::Closure(closure_id));
                     return;
                 };
 
-                let layout = self.layouts.layout(self.tcx.types.u64, &mut self.tcx.types);
-                let closure = self.new_reg(false, layout);
-                let captures = captures
-                    .into_iter()
-                    .map(|symbol| {
-                        let capture_reg = self.symbol_registers[&symbol];
-                        let layout = self.layouts.layout(self.tcx.types.u64, &mut self.tcx.types);
-                        let reg = self.new_reg(true, layout);
-                        self.push_stmt(Statement::Assign {
-                            place: Place::Reg(reg),
-                            value: RValue::Use(Operand::Place(Place::Reg(capture_reg))),
-                        });
-                        reg
-                    })
-                    .collect();
-                self.push_stmt(Statement::Assign {
-                    place: dest,
-                    value: RValue::Closure {
-                        closure_id,
-                        closure,
-                        captures,
-                    },
-                });
+                self.store_constant(dest.field(0), Constant::Closure(closure_id));
+                let env = dest.field(1);
+                for (i, symbol) in captures.iter().enumerate() {
+                    let place = self.symbol_registers[symbol].clone();
+                    self.push_stmt(Statement::Assign {
+                        place: env.field(i as u16),
+                        value: RValue::place(place),
+                    });
+                }
             }
             ast::Expr::Error => unreachable!(),
         }
@@ -651,11 +628,11 @@ impl<'a> Lowering<'a> {
         let symbol = &self.tcx.bcx.symbols[symbol_id];
         match symbol.kind {
             SymbolKind::Let | SymbolKind::Param => {
-                let reg = self.symbol_registers[&symbol_id];
-                if self.is_captured(symbol_id) {
-                    Operand::Place(Place::Deref(Box::new(Place::Reg(reg))))
+                let place = self.symbol_registers[&symbol_id].clone();
+                if self.tcx.types.is_captured(symbol_id) {
+                    Operand::Place(place.deref())
                 } else {
-                    Operand::Place(Place::Reg(reg))
+                    Operand::Place(place)
                 }
             }
             SymbolKind::Fn => {
@@ -683,35 +660,35 @@ impl<'a> Lowering<'a> {
             ast::Expr::TupleField { obj, index } => {
                 let mut typ = self.tcx.expr_types[&obj];
                 let mut obj = self.lower_place(obj);
-                while let &Typ::Heap(t) = self.tcx.types.shallow_resolve(typ) {
+                while let &Typ::Ref(t) = self.tcx.types.shallow_resolve(typ) {
                     typ = t;
-                    obj = Place::Deref(Box::new(obj));
+                    obj = obj.deref();
                 }
-                Place::Field(Box::new(obj), index)
+                obj.field(index)
             }
             ast::Expr::StructField { obj, name } => {
                 let mut typ = self.tcx.expr_types[&obj];
                 let mut obj = self.lower_place(obj);
-                while let &Typ::Heap(t) = self.tcx.types.shallow_resolve(typ) {
+                while let &Typ::Ref(t) = self.tcx.types.shallow_resolve(typ) {
                     typ = t;
-                    obj = Place::Deref(Box::new(obj));
+                    obj = obj.deref();
                 }
                 let Typ::NamedStruct(t) = self.tcx.types.shallow_resolve(typ) else {
                     unreachable!();
                 };
                 let index = t.fields.get_index_of(&name).unwrap() as u16;
-                Place::Field(Box::new(obj), index)
+                obj.field(index)
             }
             ast::Expr::ArrayIndex { array, index } => {
                 let array = self.lower_place(array);
                 let index = self.lower_expr(index);
-                Place::Index(Box::new(array), Box::new(index))
+                array.index(index)
             }
             ast::Expr::Deref(e) => {
                 let typ = self.tcx.expr_types[&e];
-                let tmp = self.new_reg_for_typ(typ);
-                self.lower_expr_into(Place::Reg(tmp), e);
-                Place::Deref(Box::new(Place::Reg(tmp)))
+                let tmp = Place::Reg(self.new_reg_for_typ(typ));
+                self.lower_expr_into(tmp.clone(), e);
+                tmp.deref()
             }
             _ => {
                 let tmp = self.new_reg_for_expr(expr);
@@ -723,12 +700,8 @@ impl<'a> Lowering<'a> {
 
     fn lower_struct_into(&mut self, dest: Place, fields: &[ast::ExprId]) {
         for i in 0..fields.len() {
-            self.lower_expr_into(Place::Field(Box::new(dest.clone()), i as u16), fields[i]);
+            self.lower_expr_into(dest.field(i as u16), fields[i]);
         }
-    }
-
-    fn is_captured(&self, symbol: SymbolId) -> bool {
-        self.captures.all.contains(&symbol)
     }
 
     fn has_ref_typ(&mut self, expr: ast::ExprId) -> bool {
@@ -743,11 +716,12 @@ impl<'a> Lowering<'a> {
             | Typ::I64
             | Typ::U64
             | Typ::Fn(..)
+            | Typ::Closure(..)
             | Typ::Never
             | Typ::NamedStruct(..)
             | Typ::NamedTuple(..)
             | Typ::Tuple(..) => false,
-            Typ::String | Typ::Array(..) | Typ::Heap(..) => true,
+            Typ::String | Typ::Array(..) | Typ::Ref(..) => true,
             Typ::Unknown(..) | Typ::TypeParam(..) => unreachable!(),
         }
     }
@@ -787,8 +761,7 @@ impl<'a> Lowering<'a> {
     }
 
     fn new_reg_for_typ(&mut self, typ: TypId) -> RegId {
-        let typ = self.concrete_typ(typ);
-        let layout = self.layouts.layout(typ, &mut self.tcx.types);
+        let layout = self.layout(typ);
         let is_ref = self.is_ref_typ(typ);
         self.new_reg(is_ref, layout)
     }
@@ -804,6 +777,15 @@ impl<'a> Lowering<'a> {
         let heap = self.new_reg(true, heap_layout);
         self.store_value(Place::Reg(heap), RValue::HeapAlloc(layout));
         heap
+    }
+
+    fn layout(&mut self, typ: TypId) -> LayoutId {
+        let typ = self.concrete_typ(typ);
+        let cx = &mut LayoutCtxt {
+            tcx: self.tcx,
+            subst: &self.subst,
+        };
+        self.layouts.layout(typ, cx)
     }
 
     fn push_stmt(&mut self, statement: Statement) {
@@ -933,6 +915,20 @@ pub enum Place {
     Deref(Box<Place>),
 }
 
+impl Place {
+    fn field(&self, index: u16) -> Self {
+        Self::Field(Box::new(self.clone()), index)
+    }
+
+    fn index(&self, index: Operand) -> Self {
+        Self::Index(Box::new(self.clone()), Box::new(index))
+    }
+
+    fn deref(&self) -> Self {
+        Self::Deref(Box::new(self.clone()))
+    }
+}
+
 #[derive(Debug)]
 pub enum Statement {
     Assign {
@@ -944,6 +940,7 @@ pub enum Statement {
     },
     Call {
         callee: Operand,
+        env_reg: RegId,
         return_reg: RegId,
         args: Vec<RegId>,
     },
@@ -989,14 +986,17 @@ pub enum RValue {
         count: Operand,
         is_ref: bool,
     },
-    Closure {
-        closure_id: ClosureId,
-        closure: RegId,
-        captures: Vec<RegId>,
-    },
 }
 
 impl RValue {
+    fn reg(reg: RegId) -> Self {
+        Self::place(Place::Reg(reg))
+    }
+
+    fn place(place: Place) -> Self {
+        Self::Use(Operand::Place(place))
+    }
+
     pub fn is_pure(&self) -> bool {
         match self {
             Self::Use(_)
@@ -1006,10 +1006,9 @@ impl RValue {
             | Self::I64Neg(_)
             | Self::String(..)
             | Self::Array { .. }
-            | Self::ArrayRepeat { .. }
-            | Self::Closure { .. } => true,
+            | Self::ArrayRepeat { .. } => true,
             Self::Binary { op, .. } => !matches!(op, BinaryOp::I64Div | BinaryOp::U64Div),
-            Self::HeapAlloc(_) => false,
+            Self::HeapAlloc(..) => false,
         }
     }
 }
@@ -1030,7 +1029,7 @@ impl Constant {
             Constant::Bool(_) => Layout {
                 size: 1,
                 align: 1,
-                kind: LayoutKind::Scaler,
+                kind: LayoutKind::Scalar,
             },
             Constant::I64(_)
             | Constant::U64(_)
@@ -1039,7 +1038,7 @@ impl Constant {
             | Constant::Closure(_) => Layout {
                 size: 8,
                 align: 8,
-                kind: LayoutKind::Scaler,
+                kind: LayoutKind::Scalar,
             },
         }
     }
@@ -1254,12 +1253,14 @@ impl<'a> Regs<'a> {
             Statement::Call {
                 callee,
                 return_reg,
+                env_reg,
                 args,
             } => {
                 self.visit_operand(callee, visitor);
                 for arg in args {
                     visitor.on_use(*arg);
                 }
+                visitor.on_use(*env_reg);
                 visitor.on_def(*return_reg);
             }
             Statement::Assert(operand) => self.visit_operand(operand, visitor),
@@ -1300,14 +1301,6 @@ impl<'a> Regs<'a> {
             RValue::ArrayRepeat { value, count, .. } => {
                 self.visit_operand(value, visitor);
                 self.visit_operand(count, visitor);
-            }
-            RValue::Closure {
-                closure, captures, ..
-            } => {
-                visitor.on_use(*closure);
-                for capture in captures {
-                    visitor.on_use(*capture);
-                }
             }
         }
     }

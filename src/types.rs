@@ -8,7 +8,9 @@ use rustc_hash::FxHashMap;
 use crate::{
     FxIndexMap, P,
     arena::{Arena, Id},
+    ast::ExprId,
     bind::SymbolId,
+    capture::CaptureInfo,
     interner::StrId,
 };
 
@@ -24,11 +26,12 @@ pub enum Typ {
     I64,
     U64,
     String,
-    Heap(TypId),
+    Ref(TypId),
     NamedStruct(NamedStructTy),
     NamedTuple(NamedTupleTy),
     TypeParam(SymbolId),
     Fn(FnTy),
+    Closure(ExprId, FnTy),
     Tuple(P<[TypId]>),
     Array(TypId),
 }
@@ -72,6 +75,7 @@ pub struct TypeContext {
     arena: Arena<Typ>,
     infer: InPlaceUnificationTable<InferId>,
     interner: FxHashMap<Typ, TypId>,
+    captures: CaptureInfo,
 
     pub bool: TypId,
     pub f64: TypId,
@@ -82,12 +86,19 @@ pub struct TypeContext {
     pub never: TypId,
 }
 
+impl Default for TypeContext {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TypeContext {
     pub fn new() -> Self {
         let mut ctx = Self {
             arena: Arena::new(),
             infer: InPlaceUnificationTable::new(),
             interner: FxHashMap::default(),
+            captures: CaptureInfo::default(),
 
             bool: TypId::MAX,
             f64: TypId::MAX,
@@ -125,8 +136,19 @@ impl TypeContext {
         }))
     }
 
+    pub fn closure(&mut self, expr: ExprId, params: P<[TypId]>, ret: TypId) -> TypId {
+        self.intern(Typ::Closure(
+            expr,
+            FnTy {
+                type_params: [].into(),
+                params,
+                ret,
+            },
+        ))
+    }
+
     pub fn reference(&mut self, typ: TypId) -> TypId {
-        self.intern(Typ::Heap(typ))
+        self.intern(Typ::Ref(typ))
     }
 
     pub fn named_struct(
@@ -169,6 +191,18 @@ impl TypeContext {
         self.arena.alloc(Typ::Unknown(var, InferConstraint::Int))
     }
 
+    pub fn capture_info_mut(&mut self) -> &mut CaptureInfo {
+        &mut self.captures
+    }
+
+    pub fn closure_captures(&self, closure: ExprId) -> Option<P<[SymbolId]>> {
+        self.captures.closures.get(&closure).cloned()
+    }
+
+    pub fn is_captured(&self, symbol: SymbolId) -> bool {
+        self.captures.all.contains(&symbol)
+    }
+
     pub fn get(&self, typ: TypId) -> &Typ {
         &self.arena[typ]
     }
@@ -201,6 +235,7 @@ impl TypeContext {
             (Typ::Fn(a), Typ::Fn(b)) => {
                 self.can_unify_list(&a.params, &b.params) && self.can_unify(a.ret, b.ret)
             }
+            (Typ::Closure(a, ..), Typ::Closure(b, ..)) => a == b,
             (Typ::NamedStruct(a), Typ::NamedStruct(b)) => {
                 a.name == b.name && self.can_unify_list(&a.type_params, &b.type_params)
             }
@@ -208,7 +243,7 @@ impl TypeContext {
                 a.name == b.name && self.can_unify_list(&a.type_params, &b.type_params)
             }
             (Typ::Array(a), Typ::Array(b)) => self.can_unify(a, b),
-            (Typ::Heap(a), Typ::Heap(b)) => self.can_unify(a, b),
+            (Typ::Ref(a), Typ::Ref(b)) => self.can_unify(a, b),
             (Typ::Unknown(..), Typ::Unknown(..)) => true,
             (Typ::Unknown(_, constraint), known) | (known, Typ::Unknown(_, constraint)) => {
                 match constraint {
@@ -237,6 +272,11 @@ impl TypeContext {
                 self.unify_list(&a.params, &b.params);
                 self.unify(a.ret, b.ret)
             }
+            (Typ::Closure(.., a), Typ::Closure(.., b)) => {
+                self.unify_list(&a.type_params, &b.type_params);
+                self.unify_list(&a.params, &b.params);
+                self.unify(a.ret, b.ret)
+            }
             (Typ::NamedStruct(a), Typ::NamedStruct(b)) => {
                 self.unify_list(&a.type_params, &b.type_params);
                 for (a, b) in a.fields.values().zip(b.fields.values()) {
@@ -244,7 +284,7 @@ impl TypeContext {
                 }
             }
             (Typ::Array(a), Typ::Array(b)) => self.unify(a, b),
-            (Typ::Heap(a), Typ::Heap(b)) => self.unify(a, b),
+            (Typ::Ref(a), Typ::Ref(b)) => self.unify(a, b),
             (Typ::Unknown(a, InferConstraint::Any), Typ::Unknown(b, InferConstraint::Any))
             | (Typ::Unknown(a, InferConstraint::Int), Typ::Unknown(b, InferConstraint::Int)) => {
                 self.infer.union(a, b);
@@ -385,7 +425,8 @@ impl TypeContext {
             | Typ::U64
             | Typ::String
             | Typ::Never
-            | Typ::TypeParam(..) => false,
+            | Typ::TypeParam(..)
+            | Typ::Closure(..) => false,
             Typ::Fn(t) => {
                 self.is_unresolved(t.ret)
                     || t.params.iter().any(|t| self.is_unresolved(*t))
@@ -400,7 +441,7 @@ impl TypeContext {
                     || t.fields.iter().any(|t| self.is_unresolved(*t))
             }
             Typ::Tuple(params) => params.iter().any(|t| self.is_unresolved(*t)),
-            Typ::Array(t) | Typ::Heap(t) => self.is_unresolved(t),
+            Typ::Array(t) | Typ::Ref(t) => self.is_unresolved(t),
         }
     }
 
@@ -499,6 +540,9 @@ impl TypeContext {
                 buf.push_str(") -> ");
                 self.write_typ(f.ret, buf);
             }
+            Typ::Closure(expr, ..) => {
+                write!(buf, "closure:{}", expr.to_idx()).unwrap();
+            }
             Typ::Unit => buf.push_str("()"),
             Typ::Bool => buf.push_str("bool"),
             Typ::F64 => buf.push_str("f64"),
@@ -523,7 +567,7 @@ impl TypeContext {
                 self.write_typ(element, buf);
                 buf.push(']');
             }
-            Typ::Heap(e) => {
+            Typ::Ref(e) => {
                 buf.push('&');
                 self.write_typ(e, buf);
             }
