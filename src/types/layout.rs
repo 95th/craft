@@ -88,7 +88,7 @@ impl Layouts {
     }
 
     fn compute_layout(&mut self, typ: TypId, cx: &mut LayoutCtxt) -> Layout {
-        match cx.tcx.types.get(typ) {
+        match *cx.tcx.types.get(typ) {
             Typ::Never | Typ::Unit => Layout {
                 size: 0,
                 align: 1,
@@ -109,23 +109,26 @@ impl Layouts {
                 align: 8,
                 kind: LayoutKind::Scalar,
             },
-            Typ::NamedStruct(t) => {
+            Typ::NamedStruct(ref t) => {
                 self.compute_struct_layout(cx, t.fields.values().copied().collect())
             }
-            Typ::NamedTuple(t) => {
+            Typ::NamedTuple(ref t) => {
                 self.compute_struct_layout(cx, t.fields.iter().copied().collect())
             }
-            Typ::Tuple(fields) => self.compute_struct_layout(cx, fields.iter().copied().collect()),
-            Typ::Array(t) => {
-                let item = self.layout(*t, cx);
+            Typ::Tuple(ref fields) => {
+                self.compute_struct_layout(cx, fields.iter().copied().collect())
+            }
+            Typ::Array(element, len) => {
+                let item = self.layout(element, cx);
+                let item_layout = &self.arena[item];
                 Layout {
-                    size: 8,
-                    align: 8,
+                    size: item_layout.size * len,
+                    align: item_layout.align,
                     kind: LayoutKind::Array(item),
                 }
             }
             Typ::Ref(t) => {
-                let item = self.layout(*t, cx);
+                let item = self.layout(t, cx);
                 Layout {
                     size: 16,
                     align: 8,
@@ -134,7 +137,7 @@ impl Layouts {
             }
             Typ::Closure(expr, ..) => {
                 let mut fields = vec![];
-                if let Some(captures) = cx.tcx.types.closure_captures(*expr) {
+                if let Some(captures) = cx.tcx.types.closure_captures(expr) {
                     for symbol in captures.iter() {
                         let mut typ = cx.tcx.symbol_types[symbol];
                         if !cx.subst.is_empty() {
@@ -258,13 +261,14 @@ mod tests {
             tcx: &mut TyCtxt::default(),
         };
         let mut layouts = Layouts::new();
-        let typ = cx.tcx.types.array(cx.tcx.types.u64);
+        let typ = cx.tcx.types.array(cx.tcx.types.u64, 10);
 
+        let u64_layout = layouts.layout(cx.tcx.types.u64, cx);
         let layout = layouts.layout(typ, cx);
         let expected_layout = layouts.intern(Layout {
-            size: 16,
+            size: 80,
             align: 8,
-            kind: LayoutKind::Scalar,
+            kind: LayoutKind::Array(u64_layout),
         });
         assert_eq!(layouts.arena[layout], layouts.arena[expected_layout]);
         assert_eq!(layout, expected_layout);
@@ -277,13 +281,14 @@ mod tests {
             tcx: &mut TyCtxt::default(),
         };
         let mut layouts = Layouts::new();
-        let typ = cx.tcx.types.array(cx.tcx.types.unit);
+        let typ = cx.tcx.types.array(cx.tcx.types.unit, 10);
 
+        let unit_layout = layouts.layout(cx.tcx.types.unit, cx);
         let layout = layouts.layout(typ, cx);
         let expected_layout = layouts.intern(Layout {
-            size: 16,
-            align: 8,
-            kind: LayoutKind::Scalar,
+            size: 0,
+            align: 1,
+            kind: LayoutKind::Array(unit_layout),
         });
         assert_eq!(layouts.arena[layout], layouts.arena[expected_layout]);
         assert_eq!(layout, expected_layout);

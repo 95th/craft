@@ -33,7 +33,7 @@ pub enum Typ {
     Fn(FnTy),
     Closure(ExprId, FnTy),
     Tuple(P<[TypId]>),
-    Array(TypId),
+    Array(TypId, u32),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -124,8 +124,8 @@ impl TypeContext {
         self.intern(Typ::Tuple(fields))
     }
 
-    pub fn array(&mut self, element_typ: TypId) -> TypId {
-        self.intern(Typ::Array(element_typ))
+    pub fn array(&mut self, element: TypId, len: u32) -> TypId {
+        self.intern(Typ::Array(element, len))
     }
 
     pub fn function(&mut self, type_params: P<[TypId]>, params: P<[TypId]>, ret: TypId) -> TypId {
@@ -242,7 +242,7 @@ impl TypeContext {
             (Typ::NamedTuple(a), Typ::NamedTuple(b)) => {
                 a.name == b.name && self.can_unify_list(&a.type_params, &b.type_params)
             }
-            (Typ::Array(a), Typ::Array(b)) => self.can_unify(a, b),
+            (Typ::Array(a, len_a), Typ::Array(b, len_b)) => len_a == len_b && self.can_unify(a, b),
             (Typ::Ref(a), Typ::Ref(b)) => self.can_unify(a, b),
             (Typ::Unknown(..), Typ::Unknown(..)) => true,
             (Typ::Unknown(_, constraint), known) | (known, Typ::Unknown(_, constraint)) => {
@@ -283,7 +283,7 @@ impl TypeContext {
                     self.unify(*a, *b);
                 }
             }
-            (Typ::Array(a), Typ::Array(b)) => self.unify(a, b),
+            (Typ::Array(a, ..), Typ::Array(b, ..)) => self.unify(a, b),
             (Typ::Ref(a), Typ::Ref(b)) => self.unify(a, b),
             (Typ::Unknown(a, InferConstraint::Any), Typ::Unknown(b, InferConstraint::Any))
             | (Typ::Unknown(a, InferConstraint::Int), Typ::Unknown(b, InferConstraint::Int)) => {
@@ -366,9 +366,9 @@ impl TypeContext {
                 let fields = fields.iter().map(|t| self.substitute(*t, subst)).collect();
                 self.tuple(fields)
             }
-            Typ::Array(t) => {
+            Typ::Array(t, len) => {
                 let t = self.substitute(t, subst);
-                self.array(t)
+                self.array(t, len)
             }
             Typ::Unknown(var, ..) => match self.infer.probe_value(var) {
                 InferTy::Known(typ) => self.substitute(typ, subst),
@@ -404,9 +404,9 @@ impl TypeContext {
                 let fields = fields.iter().map(|t| self.resolve(*t)).collect();
                 self.tuple(fields)
             }
-            Typ::Array(t) => {
+            Typ::Array(t, len) => {
                 let t = self.resolve(t);
-                self.array(t)
+                self.array(t, len)
             }
             Typ::Unknown(..) | Typ::TypeParam(..) => {
                 unreachable!("Cannot resolve an unknown type.")
@@ -441,7 +441,7 @@ impl TypeContext {
                     || t.fields.iter().any(|t| self.is_unresolved(*t))
             }
             Typ::Tuple(params) => params.iter().any(|t| self.is_unresolved(*t)),
-            Typ::Array(t) | Typ::Ref(t) => self.is_unresolved(t),
+            Typ::Array(t, ..) | Typ::Ref(t) => self.is_unresolved(t),
         }
     }
 
@@ -562,9 +562,10 @@ impl TypeContext {
                 }
                 buf.push(')')
             }
-            Typ::Array(element) => {
+            Typ::Array(element, len) => {
                 buf.push('[');
                 self.write_typ(element, buf);
+                write!(buf, "; {len}").unwrap();
                 buf.push(']');
             }
             Typ::Ref(e) => {

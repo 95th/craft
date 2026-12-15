@@ -118,6 +118,28 @@ impl VM {
         loop {
             let instr = self.frame.instr();
             match instr {
+                Opcode::Store => {
+                    let obj = self.frame.reg();
+                    let offset = self.frame.u16() as usize;
+                    let value = self.frame.reg();
+                    let len = self.frame.u16() as usize;
+
+                    let obj = self.load(obj) as usize;
+                    let dst = obj + offset;
+                    let src = self.frame.sp + value.0 as usize;
+                    self.copy(dst, src, len);
+                }
+                Opcode::Load => {
+                    let dest = self.frame.reg();
+                    let obj = self.frame.reg();
+                    let offset = self.frame.u16() as usize;
+                    let len = self.frame.u16() as usize;
+
+                    let obj = self.load(obj) as usize;
+                    let src = obj + offset;
+                    let dst = self.frame.sp + dest.0 as usize;
+                    self.copy(dst, src, len);
+                }
                 Opcode::StoreHeap => {
                     let obj = self.frame.reg();
                     let offset = self.frame.u16() as usize;
@@ -139,6 +161,15 @@ impl VM {
                     let src = obj + offset;
                     let dst = self.frame.sp + dest.0 as usize;
                     self.stack[dst..dst + len].copy_from_slice(&self.heap2[src..src + len]);
+                }
+                Opcode::Repeat => {
+                    let dest = self.frame.reg().0 as usize;
+                    let src = self.frame.reg().0 as usize;
+                    let size = self.frame.u16() as usize;
+                    let len = self.frame.u32() as usize;
+                    for i in 0..len {
+                        self.copy(dest + i * size, src, size);
+                    }
                 }
                 Opcode::ConstU8 => {
                     let dest = self.frame.reg();
@@ -207,61 +238,12 @@ impl VM {
                     let offset = self.frame.i32();
                     self.frame.jump(offset);
                 }
-                Opcode::Struct => {
-                    let layout = self.frame.u16();
-                    let dest = self.frame.reg();
-                    let first = self.frame.reg();
-                    let count = self.frame.u8();
-                    self.reserve_heap(count as usize * 8);
-                    let i = self.frame.sp + first.0 as usize;
-                    let args = &self.stack[i..i + count as usize];
-                    // let obj = self.heap.alloc_struct(args, layout);
-                    // self.store(dest, obj as u64);
-                    todo!()
-                }
-                Opcode::RepeatStruct => {
-                    let layout = self.frame.u16();
-                    let dest = self.frame.reg();
-                    let value = self.frame.reg();
-                    let count = self.frame.reg();
-                    let count = self.load(count) as usize;
-                    self.reserve_heap(count * 8);
-                    let value = self.load(value);
-                    let data = vec![value; count];
-                    let obj = self.heap.alloc_struct(&data, layout);
-                    self.store(dest, obj as u64);
-                }
                 Opcode::GetStructLen => {
                     let dest = self.frame.reg();
                     let obj = self.frame.reg();
                     let obj = self.load(obj) as usize;
                     let value = self.heap.get_len(obj) as u64;
                     self.store(dest, value);
-                }
-                Opcode::GetStructIndex => {
-                    let dest = self.frame.reg();
-                    let obj = self.frame.reg();
-                    let index = self.frame.reg();
-                    let obj = self.load(obj) as usize;
-                    let index = self.load(index) as usize;
-                    if let Some(value) = self.heap.get_index(obj, index) {
-                        self.store(dest, value);
-                    } else {
-                        eprintln!("Array index out of bounds");
-                        return Err(Error::Runtime);
-                    }
-                }
-                Opcode::SetStructIndex => {
-                    let obj = self.frame.reg();
-                    let index = self.frame.reg();
-                    let value = self.frame.reg();
-                    let obj = self.load(obj) as usize;
-                    let index = self.load(index) as usize;
-                    let value = self.load(value);
-                    if !self.heap.set_index(obj, index, value) {
-                        eprintln!("Array index out of bounds");
-                        return Err(Error::Runtime);
-                    }
                 }
                 Opcode::Return => {
                     if let Some(frame) = self.frames.pop() {
@@ -312,10 +294,10 @@ impl VM {
                     }
                 }
                 Opcode::Copy => {
-                    let dest = self.frame.reg();
-                    let src = self.frame.reg();
-                    let size = self.frame.u16();
-                    self.copy(dest, src, size);
+                    let dst = self.frame.reg().0 as usize;
+                    let src = self.frame.reg().0 as usize;
+                    let len = self.frame.u16() as usize;
+                    self.copy(dst, src, len);
                 }
                 Opcode::CopyU8 => {
                     let dest = self.frame.reg().0 as usize;
@@ -723,14 +705,10 @@ impl VM {
             .unwrap() = value.to_ne_bytes();
     }
 
-    fn copy(&mut self, dest: Reg, src: Reg, size: u16) {
+    fn copy(&mut self, dest: usize, src: usize, len: usize) {
         let sp = self.stack[self.frame.sp..].as_mut_ptr();
         unsafe {
-            std::ptr::copy(
-                sp.add(src.0 as usize),
-                sp.add(dest.0 as usize),
-                size as usize,
-            );
+            std::ptr::copy(sp.add(src), sp.add(dest), len);
         }
     }
 

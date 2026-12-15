@@ -24,6 +24,14 @@ impl AstNodes {
             types: AstArena::new(),
         }
     }
+
+    pub fn eval_len(&self, expr: ExprId) -> Result<u32, &'static str> {
+        match self.exprs[expr] {
+            Expr::Int(n) if n >= 0 && n <= u32::MAX as i128 => Ok(n as u32),
+            Expr::Int(_) => Err("literal out of range"),
+            _ => Err("expect integer literal"),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -100,7 +108,7 @@ pub enum Expr {
     Array(Box<[ExprId]>),
     ArrayRepeat {
         expr: ExprId,
-        count: ExprId,
+        len: ExprId,
     },
     ArrayIndex {
         array: ExprId,
@@ -182,7 +190,10 @@ pub enum Type {
     },
     Unit,
     Tuple(Box<[TypeId]>),
-    Array(TypeId),
+    Array {
+        element: TypeId,
+        len: ExprId,
+    },
     Ref(TypeId),
     Error,
 }

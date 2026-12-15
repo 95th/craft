@@ -65,11 +65,8 @@ impl CopyPropagation {
             ir::RValue::Not(operand) => self.rewrite_operand(operand),
             ir::RValue::F64Neg(operand) => self.rewrite_operand(operand),
             ir::RValue::I64Neg(operand) => self.rewrite_operand(operand),
-            ir::RValue::String(..) | ir::RValue::Array { .. } | ir::RValue::HeapAlloc(..) => {}
-            ir::RValue::ArrayRepeat { value, count, .. } => {
-                self.rewrite_operand(value);
-                self.rewrite_operand(count);
-            }
+            ir::RValue::Repeat(operand, ..) => self.rewrite_operand(operand),
+            ir::RValue::String(..) | ir::RValue::HeapAlloc(..) => {}
         }
     }
 

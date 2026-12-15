@@ -32,11 +32,11 @@ impl<'a> ClosureCapture<'a> {
                 println!("closure = {closure:?}, captures = {}", captures.len());
             }
             if !captures.is_empty() {
-                let mut captures: P<_> = captures.into_iter().collect();
+                let mut captures: Vec<_> = captures.into_iter().collect();
                 captures.sort();
                 let info = self.tcx.types.capture_info_mut();
                 info.all.extend(&captures);
-                info.closures.insert(closure, captures);
+                info.closures.insert(closure, captures.into());
             }
         }
     }

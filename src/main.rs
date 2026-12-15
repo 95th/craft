@@ -858,10 +858,10 @@ mod tests {
             let a = [1.0, 2.0, 3.0];
             print(a);
 
-            let b: [f64] = a;
+            let b: [f64; 3] = a;
             print(b[2]);
 
-            fn foo(n: f64) -> [f64] {
+            fn foo(n: f64) -> [f64; 20] {
                 [n; 20]
             }
             print(foo(10.0)[1]);
@@ -918,7 +918,7 @@ mod tests {
     #[test]
     fn test_repro_codegen_number_where_int_type_expected() {
         let source = r#"
-            fn foo(n: u64) -> [u64] {
+            fn foo(n: u64) -> [u64; 20] {
                 [n; 20]
             }
             print(foo(10000000012028230)[1]);
@@ -2700,6 +2700,70 @@ mod tests {
                 c: true
             };
             print(foo.b.0);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_index_deep_nesting_all_stack() {
+        let source = r#"
+            struct Foo { a: [Bar; 2] }
+            struct Bar { b: [u64; 2] }
+
+            let foo = Foo {
+                a: [Bar { b: [1,2] }, Bar { b: [3,4] } ]
+            };
+            print(foo.a[1].b[0]);
+            foo.a[1].b[0] = 20;
+            print(foo.a[1].b[0]);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_index_deep_nesting_array_on_heap() {
+        let source = r#"
+            struct Foo { a: &[Bar; 2] }
+            struct Bar { b: &[u64; 2] }
+
+            let foo = Foo {
+                a: &[Bar { b: &[1,2] }, Bar { b: &[3,4] } ]
+            };
+            print(foo.a[1].b[1]);
+            foo.a[1].b[1] = 20;
+            print(foo.a[1].b[1]);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_index_deep_nesting_only_struct_on_heap() {
+        let source = r#"
+            struct Foo { a: [&Bar; 2] }
+            struct Bar { b: [u64; 2] }
+
+            let foo = Foo {
+                a: [&Bar { b: [1,2] }, &Bar { b: [3,4] } ]
+            };
+            print(foo.a[1].b[1]);
+            foo.a[1].b[1] = 20;
+            print(foo.a[1].b[1]);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_index_deep_nesting_all_on_heap() {
+        let source = r#"
+            struct Foo { a: &[&Bar; 2] }
+            struct Bar { b: &[u64; 2] }
+
+            let foo = Foo {
+                a: &[&Bar { b: &[1,2] }, &Bar { b: &[3,4] } ]
+            };
+            print(foo.a[1].b[1]);
+            foo.a[1].b[1] = 20;
+            print(foo.a[1].b[1]);
         "#;
         run_ok(source);
     }

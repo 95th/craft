@@ -363,42 +363,18 @@ impl<'a> Lowering<'a> {
                 }
             }
             ast::Expr::Array(ref values) => {
-                // let Typ::Array(el_typ) = self.resolve_typ(typ) else {
-                //     unreachable!()
-                // };
-                // let el_layout = self.layouts.layout(el_typ, &mut self.tcx.types);
-                // let heap = self.array_alloc(
-                //     el_layout,
-                //     Operand::Constant(Constant::U64(values.len() as u64)),
-                // );
-
-                // let base = Box::new(Place::Deref(Box::new(Place::Reg(heap))));
-                // for (i, value) in values.iter().enumerate() {
-                //     self.lower_expr_into(
-                //         Place::Index(
-                //             base.clone(),
-                //             Box::new(Operand::Constant(Constant::U64(i as u64))),
-                //         ),
-                //         *value,
-                //     );
-                // }
-                todo!()
+                self.lower_struct_into(dest, values);
             }
             ast::Expr::Tuple(ref fields) => {
                 self.lower_struct_into(dest, fields);
             }
-            ast::Expr::ArrayRepeat { expr, count } => {
-                let value = self.lower_expr(expr);
-                let count = self.lower_expr(count);
-                let is_ref = self.has_ref_typ(expr);
-                self.store_value(
-                    dest,
-                    RValue::ArrayRepeat {
-                        value,
-                        count,
-                        is_ref,
-                    },
-                )
+            ast::Expr::ArrayRepeat { expr, len } => {
+                let expr = self.lower_expr(expr);
+                let len = self.ast.eval_len(len).unwrap();
+                self.push_stmt(Statement::Assign {
+                    place: dest,
+                    value: RValue::Repeat(expr, len),
+                });
             }
             ast::Expr::Struct(ref s) => {
                 let symbol = self.ast.exprs.value_binding(expr);
@@ -658,7 +634,7 @@ impl<'a> Lowering<'a> {
                 }
             }
             ast::Expr::TupleField { obj, index } => {
-                let mut typ = self.tcx.expr_types[&obj];
+                let mut typ = self.concrete_typ(self.tcx.expr_types[&obj]);
                 let mut obj = self.lower_place(obj);
                 while let &Typ::Ref(t) = self.tcx.types.shallow_resolve(typ) {
                     typ = t;
@@ -667,7 +643,7 @@ impl<'a> Lowering<'a> {
                 obj.field(index)
             }
             ast::Expr::StructField { obj, name } => {
-                let mut typ = self.tcx.expr_types[&obj];
+                let mut typ = self.concrete_typ(self.tcx.expr_types[&obj]);
                 let mut obj = self.lower_place(obj);
                 while let &Typ::Ref(t) = self.tcx.types.shallow_resolve(typ) {
                     typ = t;
@@ -680,7 +656,12 @@ impl<'a> Lowering<'a> {
                 obj.field(index)
             }
             ast::Expr::ArrayIndex { array, index } => {
-                let array = self.lower_place(array);
+                let mut typ = self.concrete_typ(self.tcx.expr_types[&array]);
+                let mut array = self.lower_place(array);
+                while let &Typ::Ref(t) = self.tcx.types.shallow_resolve(typ) {
+                    typ = t;
+                    array = array.deref();
+                }
                 let index = self.lower_expr(index);
                 array.index(index)
             }
@@ -702,10 +683,6 @@ impl<'a> Lowering<'a> {
         for i in 0..fields.len() {
             self.lower_expr_into(dest.field(i as u16), fields[i]);
         }
-    }
-
-    fn has_ref_typ(&mut self, expr: ast::ExprId) -> bool {
-        self.is_ref_typ(self.tcx.expr_types[&expr])
     }
 
     fn is_ref_typ(&mut self, typ: TypId) -> bool {
@@ -977,15 +954,7 @@ pub enum RValue {
     I64Neg(Operand),
     String(StrId),
     HeapAlloc(LayoutId),
-    Array {
-        elements: Vec<RegId>,
-        is_ref: bool,
-    },
-    ArrayRepeat {
-        value: Operand,
-        count: Operand,
-        is_ref: bool,
-    },
+    Repeat(Operand, u32),
 }
 
 impl RValue {
@@ -1004,9 +973,8 @@ impl RValue {
             | Self::Not(_)
             | Self::F64Neg(_)
             | Self::I64Neg(_)
-            | Self::String(..)
-            | Self::Array { .. }
-            | Self::ArrayRepeat { .. } => true,
+            | Self::Repeat(..)
+            | Self::String(..) => true,
             Self::Binary { op, .. } => !matches!(op, BinaryOp::I64Div | BinaryOp::U64Div),
             Self::HeapAlloc(..) => false,
         }
@@ -1291,17 +1259,9 @@ impl<'a> Regs<'a> {
             RValue::Not(operand) => self.visit_operand(operand, visitor),
             RValue::F64Neg(operand) => self.visit_operand(operand, visitor),
             RValue::I64Neg(operand) => self.visit_operand(operand, visitor),
+            RValue::Repeat(operand, ..) => self.visit_operand(operand, visitor),
             RValue::String(..) => {}
-            RValue::Array { elements, .. } => {
-                for e in elements.iter() {
-                    visitor.on_use(*e);
-                }
-            }
             RValue::HeapAlloc(..) => {}
-            RValue::ArrayRepeat { value, count, .. } => {
-                self.visit_operand(value, visitor);
-                self.visit_operand(count, visitor);
-            }
         }
     }
 

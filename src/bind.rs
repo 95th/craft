@@ -499,9 +499,9 @@ fn bind_expr(b: &mut Binder, node: ExprId) {
                 bind_expr(b, *e);
             }
         }
-        Expr::ArrayRepeat { expr, count } => {
+        Expr::ArrayRepeat { expr, len } => {
             bind_expr(b, expr);
-            bind_expr(b, count);
+            bind_expr(b, len);
         }
         Expr::ArrayIndex { array, index } => {
             bind_expr(b, array);
@@ -556,7 +556,10 @@ fn bind_typ(b: &mut Binder, node: TypeId) {
                 bind_typ(b, *t);
             }
         }
-        Type::Array(t) => bind_typ(b, t),
+        Type::Array { element, len } => {
+            bind_typ(b, element);
+            bind_expr(b, len);
+        }
         Type::Ref(t) => bind_typ(b, t),
         Type::Error => unreachable!(),
     }

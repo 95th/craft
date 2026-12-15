@@ -441,11 +441,13 @@ fn tuple_typ(p: &mut Parser) -> TypeId {
 fn array_typ(p: &mut Parser) -> TypeId {
     p.advance();
     let start = p.prev_span;
-    let element_typ = typ(p);
+    let element = typ(p);
+    p.consume(Semicolon, "expect ';'");
+    let len = expression(p);
     p.consume(CloseBracket, "expect ']'");
     p.ast
         .types
-        .alloc(Type::Array(element_typ), start.to(p.prev_span))
+        .alloc(Type::Array { element, len }, start.to(p.prev_span))
 }
 
 fn ref_typ(p: &mut Parser) -> TypeId {
@@ -501,12 +503,12 @@ fn array(p: &mut Parser) -> ExprId {
 
     let expr = expression(p);
     if p.eat(Semicolon) {
-        let count = expression(p);
+        let len = expression(p);
         p.consume(CloseBracket, "expect ']'");
         return p
             .ast
             .exprs
-            .alloc(Expr::ArrayRepeat { expr, count }, start.to(p.prev_span));
+            .alloc(Expr::ArrayRepeat { expr, len }, start.to(p.prev_span));
     }
 
     let mut exprs = vec![expr];

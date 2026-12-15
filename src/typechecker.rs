@@ -660,21 +660,25 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
                 let typ = check_expr(c, expr);
                 c.unify(element_typ, typ, c.ast.exprs.span(expr));
             }
-            c.types.array(element_typ)
+            c.types.array(element_typ, elements.len() as u32)
         }
-        Expr::ArrayRepeat { expr, count } => {
+        Expr::ArrayRepeat { expr, len } => {
             let element_typ = check_expr(c, expr);
-            let count_typ = check_expr(c, count);
-            c.unify(c.types.u64, count_typ, c.ast.exprs.span(count));
-            c.types.array(element_typ)
+            let len_typ = check_expr(c, len);
+            c.unify(c.types.u64, len_typ, c.ast.exprs.span(len));
+            let len = eval_len(c, len);
+            c.types.array(element_typ, len)
         }
         Expr::ArrayIndex { array, index } => {
-            let array_typ = check_expr(c, array);
+            let mut array_typ = check_expr(c, array);
             let index_typ = check_expr(c, index);
             c.unify(c.types.u64, index_typ, c.ast.exprs.span(index));
 
+            while let &Typ::Ref(t) = c.types.shallow_resolve(array_typ) {
+                array_typ = t;
+            }
             match c.types.shallow_resolve(array_typ) {
-                Typ::Array(element_typ) => *element_typ,
+                Typ::Array(element_typ, ..) => *element_typ,
                 _ => {
                     c.error("expect array", c.ast.exprs.span(array));
                     c.types.fresh_var()
@@ -731,9 +735,12 @@ fn check_typ(c: &mut TypeChecker, node: TypeId) -> TypId {
             let types = items.iter().map(|t| check_typ(c, *t)).collect();
             c.types.tuple(types)
         }
-        Type::Array(element) => {
-            let typ = check_typ(c, element);
-            c.types.array(typ)
+        Type::Array { element, len } => {
+            let element_typ = check_typ(c, element);
+            let len_typ = check_expr(c, len);
+            c.unify(c.types.u64, len_typ, c.ast.exprs.span(len));
+            let len = eval_len(c, len);
+            c.types.array(element_typ, len)
         }
         Type::Ref(e) => {
             let typ = check_typ(c, e);
@@ -785,6 +792,16 @@ fn check_assignable_expr(c: &mut TypeChecker, expr: ExprId) {
         let obj_ty = c.expr_types[&obj];
         if let Typ::Array(..) = c.types.shallow_resolve(obj_ty) {
             c.error("invalid assignment target", c.ast.exprs.span(expr));
+        }
+    }
+}
+
+fn eval_len(c: &mut TypeChecker, expr: ExprId) -> u32 {
+    match c.ast.eval_len(expr) {
+        Ok(n) => n,
+        Err(err) => {
+            c.error(err, c.ast.exprs.span(expr));
+            return 0;
         }
     }
 }
@@ -872,9 +889,10 @@ fn write_typ(typ: TypId, c: &mut TypeChecker, buf: &mut String) {
             }
             buf.push(')')
         }
-        Typ::Array(element) => {
+        Typ::Array(element, len) => {
             buf.push('[');
             write_typ(element, c, buf);
+            write!(buf, "; {len}").unwrap();
             buf.push(']');
         }
         Typ::Ref(e) => {

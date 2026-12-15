@@ -5,14 +5,13 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     chunk::{Address, AddressBase, Code, Opcode::*, Reg},
-    heap::HeapLayout,
     interner::{StrId, StrInterner},
     ir,
     liveness::{Interval, Liveness, LivenessAnalysis},
     typechecker::TyCtxt,
     types::{
         Typ,
-        layout::{Layout, LayoutId, LayoutKind},
+        layout::{LayoutId, LayoutKind},
     },
 };
 
@@ -366,7 +365,7 @@ impl<'a> Codegen<'a> {
                 callee,
                 return_reg,
                 env_reg,
-                args,
+                ..
             } => {
                 let return_reg = self.gen_reg(*return_reg);
                 match callee {
@@ -437,6 +436,10 @@ impl<'a> Codegen<'a> {
                 let reg = self.gen_operand(operand);
                 self.code.op_neg_i64(dest, reg);
             }
+            ir::RValue::Repeat(operand, len) => {
+                let reg = self.gen_operand(operand);
+                self.code.op_repeat(dest, reg, *len);
+            }
             ir::RValue::String(s) => {
                 let offset = self.code.len() + 1 + std::mem::size_of::<u16>();
                 self.code.op_string(dest, 0);
@@ -450,51 +453,17 @@ impl<'a> Codegen<'a> {
                 let live = self.get_live_regs();
                 self.code.add_safepoint(self.code.len(), live);
             }
-            ir::RValue::Array { elements, is_ref } => {
-                let first = elements.first().map_or(dest, |f| self.gen_reg(*f));
-                self.code.op_struct(
-                    dest,
-                    first,
-                    elements.len() as u8,
-                    HeapLayout::Array(*is_ref),
-                );
-
-                let mut live = self.get_live_regs();
-                if *is_ref {
-                    for r in elements {
-                        let reg = self.gen_reg(*r);
-                        set_bit(&mut live, reg.offset as usize);
-                    }
-                }
-                self.code.add_safepoint(self.code.len(), live);
-            }
-            ir::RValue::ArrayRepeat {
-                value,
-                count,
-                is_ref,
-            } => {
-                let value = self.gen_operand(value);
-                let count = self.gen_operand(count);
-                self.code
-                    .op_repeat_struct(dest, value, count, HeapLayout::Array(*is_ref));
-
-                let mut live = self.get_live_regs();
-                if *is_ref {
-                    set_bit(&mut live, value.offset as usize);
-                }
-                self.code.add_safepoint(self.code.len(), live);
-            }
         }
     }
 
     fn resolve_place(&mut self, place: &ir::Place) -> Address {
-        match place {
+        match *place {
             ir::Place::Reg(reg) => {
-                let layout = self.ir.reg_maps[&self.curr_fn][*reg as usize].layout;
-                let reg = self.gen_reg(*reg);
-                Address::stack(reg.offset as usize, layout)
+                let layout = self.ir.reg_maps[&self.curr_fn][reg as usize].layout;
+                let reg = self.gen_reg(reg);
+                Address::frame(reg.offset as usize, layout)
             }
-            ir::Place::Deref(place) => {
+            ir::Place::Deref(ref place) => {
                 let addr = self.resolve_place(place);
                 let LayoutKind::Heap(layout) = self.ir.layouts[addr.layout].kind else {
                     unreachable!()
@@ -505,23 +474,60 @@ impl<'a> Codegen<'a> {
                 }
                 Address::heap(reg, 0, layout)
             }
-            ir::Place::Field(base, index) => {
+            ir::Place::Field(ref base, index) => {
                 let base_addr = self.resolve_place(base);
                 let base_layout = self.resolve_place_layout(base);
-                let LayoutKind::Struct { fields } = &self.ir.layouts[base_layout].kind else {
-                    unreachable!()
-                };
-                let field = &fields[*index as usize];
-                Address {
-                    base: base_addr.base,
-                    offset: base_addr.offset + field.offset as usize,
-                    layout: field.layout,
+                match self.ir.layouts[base_layout].kind {
+                    LayoutKind::Struct { ref fields } => {
+                        let field = &fields[index as usize];
+                        Address {
+                            base: base_addr.base,
+                            offset: base_addr.offset + field.offset as usize,
+                            layout: field.layout,
+                        }
+                    }
+                    LayoutKind::Array(layout) => {
+                        let field = &self.ir.layouts[layout];
+                        Address {
+                            base: base_addr.base,
+                            offset: base_addr.offset + index as usize * field.size as usize,
+                            layout,
+                        }
+                    }
+                    _ => unreachable!(),
                 }
             }
-            ir::Place::Index(base, index) => {
-                let base = self.resolve_place(base);
+            ir::Place::Index(ref base, ref index) => {
+                let base_addr = self.resolve_place(base);
+                let base_layout = self.resolve_place_layout(base);
                 let index = self.gen_operand(index);
-                todo!("Don't know what to do here")
+                let LayoutKind::Array(el_layout) = self.ir.layouts[base_layout].kind else {
+                    unreachable!()
+                };
+                let stride = self.ir.layouts[el_layout].size as u64;
+                if stride > 1 {
+                    self.code.op_binary_imm(U64MulI, index, index, stride);
+                }
+                let bound_check = self.new_scratch_reg(1, 1);
+                let len = self.ir.layouts[base_layout].size;
+                self.code
+                    .op_binary_imm(U64LessI, bound_check, index, len as u64);
+                self.code.op_assert(bound_check);
+                if base_addr.offset > 0 {
+                    self.code
+                        .op_binary_imm(U64AddI, index, index, base_addr.offset as u64);
+                }
+                if let AddressBase::Heap(reg) | AddressBase::Stack(reg) = base_addr.base {
+                    self.code.op_binary(U64Add, index, index, reg);
+                }
+                Address {
+                    base: match base_addr.base {
+                        AddressBase::Heap(..) => AddressBase::Heap(index),
+                        _ => AddressBase::Stack(index),
+                    },
+                    offset: 0,
+                    layout: el_layout,
+                }
             }
         }
     }
@@ -538,10 +544,11 @@ impl<'a> Codegen<'a> {
             }
             ir::Place::Field(base, index) => {
                 let layout = self.resolve_place_layout(base);
-                let LayoutKind::Struct { fields } = &self.ir.layouts[layout].kind else {
-                    unreachable!()
-                };
-                fields[*index as usize].layout
+                match &self.ir.layouts[layout].kind {
+                    LayoutKind::Struct { fields } => fields[*index as usize].layout,
+                    LayoutKind::Array(layout) => *layout,
+                    _ => unreachable!(),
+                }
             }
             ir::Place::Index(base, ..) => {
                 let layout = self.resolve_place_layout(base);
@@ -712,7 +719,8 @@ impl<'a> Codegen<'a> {
     fn gen_operand(&mut self, operand: &ir::Operand) -> Reg {
         match operand {
             ir::Operand::Constant(constant) => {
-                let dest = self.new_scratch_reg(&constant.layout());
+                let layout = constant.layout();
+                let dest = self.new_scratch_reg(layout.size as u16, layout.align as u16);
                 self.gen_constant(*constant, dest);
                 dest
             }
@@ -772,13 +780,10 @@ impl<'a> Codegen<'a> {
         self.reg_map[&reg_id]
     }
 
-    fn new_scratch_reg(&mut self, layout: &Layout) -> Reg {
-        let offset = self.next_scratch_reg.next_multiple_of(layout.align as u16);
-        self.next_scratch_reg += offset + layout.size as u16;
-        Reg {
-            offset,
-            size: layout.size as u16,
-        }
+    fn new_scratch_reg(&mut self, size: u16, align: u16) -> Reg {
+        let offset = self.next_scratch_reg.next_multiple_of(align);
+        self.next_scratch_reg = offset + size;
+        Reg { offset, size }
     }
 
     fn reset_scratch_regs(&mut self) {
@@ -796,7 +801,10 @@ impl<'a> Codegen<'a> {
                 },
                 false,
             ),
-            _ => (self.new_scratch_reg(&layout), true),
+            _ => (
+                self.new_scratch_reg(layout.size as u16, layout.align as u16),
+                true,
+            ),
         }
     }
 }

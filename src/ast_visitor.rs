@@ -128,9 +128,8 @@ impl AstNodes {
                     self.visit_expr(*v, visitor);
                 }
             }
-            ast::Expr::ArrayRepeat { expr, count } => {
+            ast::Expr::ArrayRepeat { expr, .. } => {
                 self.visit_expr(expr, visitor);
-                self.visit_expr(count, visitor);
             }
             ast::Expr::ArrayIndex { array, index } => {
                 self.visit_expr(array, visitor);
