@@ -43,6 +43,21 @@ pub struct StdSymbols {
     pub assert: SymbolId,
 }
 
+impl Default for StdSymbols {
+    fn default() -> Self {
+        Self {
+            f64: SymbolId::MAX,
+            i64: SymbolId::MAX,
+            u64: SymbolId::MAX,
+            string: SymbolId::MAX,
+            bool: SymbolId::MAX,
+            print: SymbolId::MAX,
+            assert: SymbolId::MAX,
+        }
+    }
+}
+
+#[derive(Default)]
 pub struct BindCtxt {
     pub symbols: Arena<Symbol>,
     pub std: StdSymbols,
@@ -82,15 +97,7 @@ impl<'a> Binder<'a> {
             symbols: Arena::new(),
             interner,
             has_error: false,
-            std: StdSymbols {
-                f64: SymbolId::MAX,
-                i64: SymbolId::MAX,
-                u64: SymbolId::MAX,
-                string: SymbolId::MAX,
-                bool: SymbolId::MAX,
-                print: SymbolId::MAX,
-                assert: SymbolId::MAX,
-            },
+            std: StdSymbols::default(),
             loop_depth: 0,
             fn_depth: 0,
             local_count: 0,
@@ -492,9 +499,9 @@ fn bind_expr(b: &mut Binder, node: ExprId) {
                 bind_expr(b, *e);
             }
         }
-        Expr::ArrayRepeat { expr, count } => {
+        Expr::ArrayRepeat { expr, len } => {
             bind_expr(b, expr);
-            bind_expr(b, count);
+            bind_expr(b, len);
         }
         Expr::ArrayIndex { array, index } => {
             bind_expr(b, array);
@@ -517,6 +524,8 @@ fn bind_expr(b: &mut Binder, node: ExprId) {
                 b.local_count = prev_local_count;
             });
         }
+        Expr::Alloc(expr) => bind_expr(b, expr),
+        Expr::Deref(expr) => bind_expr(b, expr),
         Expr::Error => unreachable!(),
     }
 }
@@ -547,7 +556,11 @@ fn bind_typ(b: &mut Binder, node: TypeId) {
                 bind_typ(b, *t);
             }
         }
-        Type::Array(t) => bind_typ(b, t),
+        Type::Array { element, len } => {
+            bind_typ(b, element);
+            bind_expr(b, len);
+        }
+        Type::Ref(t) => bind_typ(b, t),
         Type::Error => unreachable!(),
     }
 }

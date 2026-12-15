@@ -9,6 +9,7 @@ use crate::{
     types::{FnTy, InferConstraint, Typ, TypId, TypeContext},
 };
 
+#[derive(Default)]
 pub struct TyCtxt {
     pub bcx: BindCtxt,
     pub types: TypeContext,
@@ -228,8 +229,7 @@ fn define_types(c: &mut TypeChecker, node: StmtId) {
                 let typ = check_typ(c, typ);
                 fields.insert(name, typ);
             }
-            let typ = c.types.named(symbol, type_params);
-            c.types.add_struct(symbol, typ, fields);
+            let typ = c.types.named_struct(symbol, type_params, fields);
             c.unify(c.symbol_types[&symbol], typ, c.ast.stmts.span(node));
         }
         Stmt::TupleStruct(ref s) => {
@@ -241,8 +241,9 @@ fn define_types(c: &mut TypeChecker, node: StmtId) {
                 fields.push(typ);
             }
             let fields = P::<[_]>::from(fields);
-            let typ = c.types.named(symbol, type_params.clone());
-            c.types.add_tuple_struct(symbol, typ, fields.clone());
+            let typ = c
+                .types
+                .named_tuple(symbol, type_params.clone(), fields.clone());
             c.unify(c.symbol_types[&symbol], typ, c.ast.stmts.span(node));
 
             let fn_typ = c.types.function(type_params, fields, typ);
@@ -514,9 +515,13 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
         }
         Expr::Call { callee, ref args } => {
             let callee_typ = check_expr(c, callee);
-            let Typ::Fn(f) = c.types.shallow_resolve(callee_typ).clone() else {
-                c.error("call expression requires function", c.ast.exprs.span(node));
-                return c.types.fresh_var();
+            let f = match c.types.shallow_resolve(callee_typ).clone() {
+                Typ::Fn(f) => f,
+                Typ::Closure(.., f) => f,
+                _ => {
+                    c.error("call expression requires function", c.ast.exprs.span(node));
+                    return c.types.fresh_var();
+                }
             };
             if args.len() != f.params.len() {
                 c.error(
@@ -551,12 +556,15 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
             c.types.tuple(types)
         }
         Expr::TupleField { obj, index } => {
-            let expr_typ = check_expr(c, obj);
+            let mut expr_typ = check_expr(c, obj);
+            while let &Typ::Ref(t) = c.types.shallow_resolve(expr_typ) {
+                expr_typ = t;
+            }
             let typ = match c.types.shallow_resolve(expr_typ) {
                 Typ::Tuple(types) => types.get(index as usize).copied(),
-                Typ::Named(..) => c.types.get_tuple_field_typ(expr_typ, index as usize),
+                Typ::NamedTuple(t) => t.fields.get(index as usize).copied(),
                 _ => {
-                    c.error("expect a tuple", c.ast.exprs.span(obj));
+                    c.error("unknown field", c.ast.exprs.span(obj));
                     return c.types.fresh_var();
                 }
             };
@@ -569,14 +577,18 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
         }
         Expr::Struct(ref s) => {
             let symbol = c.ast.exprs.value_binding(node);
-            let struct_typ = c.types.instantiate(c.symbol_types[&symbol]);
+            let typ = c.types.instantiate(c.symbol_types[&symbol]);
             if let Some(typ_args) = s.typ_args.as_deref() {
-                unify_typ_args(c, struct_typ, typ_args, c.ast.exprs.span(node));
+                unify_typ_args(c, typ, typ_args, c.ast.exprs.span(node));
             }
+
+            let Typ::NamedStruct(struct_typ) = c.types.shallow_resolve(typ).clone() else {
+                unreachable!()
+            };
 
             for (name, &value) in s.fields.iter() {
                 let typ = check_expr(c, value);
-                if let Some(field_typ) = c.types.get_struct_field_typ(struct_typ, *name) {
+                if let Some(&field_typ) = struct_typ.fields.get(name) {
                     c.unify(field_typ, typ, c.ast.exprs.span(value));
                 } else {
                     c.error("unknown field", c.ast.exprs.span(value));
@@ -584,9 +596,9 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
             }
 
             let mut missing = Vec::new();
-            for name in c.types.get_struct_field_names(struct_typ) {
-                if !s.fields.contains_key(&name) {
-                    missing.push(c.interner.lookup(name));
+            for name in struct_typ.fields.keys() {
+                if !s.fields.contains_key(name) {
+                    missing.push(c.interner.lookup(*name));
                 }
             }
             if !missing.is_empty() {
@@ -596,13 +608,16 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
                     c.ast.exprs.span(node),
                 );
             }
-            struct_typ
+            typ
         }
         Expr::StructField { obj, name } => {
-            let expr_typ = check_expr(c, obj);
+            let mut expr_typ = check_expr(c, obj);
+            while let &Typ::Ref(t) = c.types.shallow_resolve(expr_typ) {
+                expr_typ = t;
+            }
             match c.types.shallow_resolve(expr_typ) {
-                Typ::Named(..) => match c.types.get_struct_field_typ(expr_typ, name) {
-                    Some(typ) => typ,
+                Typ::NamedStruct(t) => match t.fields.get(&name) {
+                    Some(typ) => *typ,
                     _ => {
                         c.error("unknown field", c.ast.exprs.span(obj));
                         c.types.fresh_var()
@@ -645,21 +660,25 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
                 let typ = check_expr(c, expr);
                 c.unify(element_typ, typ, c.ast.exprs.span(expr));
             }
-            c.types.array(element_typ)
+            c.types.array(element_typ, elements.len() as u32)
         }
-        Expr::ArrayRepeat { expr, count } => {
+        Expr::ArrayRepeat { expr, len } => {
             let element_typ = check_expr(c, expr);
-            let count_typ = check_expr(c, count);
-            c.unify(c.types.u64, count_typ, c.ast.exprs.span(count));
-            c.types.array(element_typ)
+            let len_typ = check_expr(c, len);
+            c.unify(c.types.u64, len_typ, c.ast.exprs.span(len));
+            let len = eval_len(c, len);
+            c.types.array(element_typ, len)
         }
         Expr::ArrayIndex { array, index } => {
-            let array_typ = check_expr(c, array);
+            let mut array_typ = check_expr(c, array);
             let index_typ = check_expr(c, index);
             c.unify(c.types.u64, index_typ, c.ast.exprs.span(index));
 
+            while let &Typ::Ref(t) = c.types.shallow_resolve(array_typ) {
+                array_typ = t;
+            }
             match c.types.shallow_resolve(array_typ) {
-                Typ::Array(element_typ) => *element_typ,
+                Typ::Array(element_typ, ..) => *element_typ,
                 _ => {
                     c.error("expect array", c.ast.exprs.span(array));
                     c.types.fresh_var()
@@ -676,7 +695,21 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
             let body_typ = check_expr(c, f.body);
             c.unify(ret, body_typ, c.ast.exprs.span(f.body));
             c.containing_return_typ = prev_containing_return_typ;
-            c.types.function([].into(), params, ret)
+            c.types.closure(node, params, ret)
+        }
+        Expr::Alloc(e) => {
+            let typ = check_expr(c, e);
+            c.types.reference(typ)
+        }
+        Expr::Deref(e) => {
+            let typ = check_expr(c, e);
+            match c.types.shallow_resolve(typ) {
+                Typ::Ref(t) => *t,
+                _ => {
+                    c.error("expect reference", c.ast.exprs.span(e));
+                    c.types.fresh_var()
+                }
+            }
         }
         Expr::Error => unreachable!(),
     }
@@ -702,9 +735,16 @@ fn check_typ(c: &mut TypeChecker, node: TypeId) -> TypId {
             let types = items.iter().map(|t| check_typ(c, *t)).collect();
             c.types.tuple(types)
         }
-        Type::Array(element) => {
-            let typ = check_typ(c, element);
-            c.types.array(typ)
+        Type::Array { element, len } => {
+            let element_typ = check_typ(c, element);
+            let len_typ = check_expr(c, len);
+            c.unify(c.types.u64, len_typ, c.ast.exprs.span(len));
+            let len = eval_len(c, len);
+            c.types.array(element_typ, len)
+        }
+        Type::Ref(e) => {
+            let typ = check_typ(c, e);
+            c.types.reference(typ)
         }
         Type::Error => unreachable!(),
     }
@@ -756,6 +796,16 @@ fn check_assignable_expr(c: &mut TypeChecker, expr: ExprId) {
     }
 }
 
+fn eval_len(c: &mut TypeChecker, expr: ExprId) -> u32 {
+    match c.ast.eval_len(expr) {
+        Ok(n) => n,
+        Err(err) => {
+            c.error(err, c.ast.exprs.span(expr));
+            return 0;
+        }
+    }
+}
+
 impl TypId {
     pub fn display(self, c: &mut TypeChecker) -> String {
         let mut buf = String::new();
@@ -765,8 +815,23 @@ impl TypId {
 }
 
 fn write_typ(typ: TypId, c: &mut TypeChecker, buf: &mut String) {
+    use std::fmt::Write;
+
     match c.types.shallow_resolve(typ).clone() {
-        Typ::Named(t) => {
+        Typ::NamedStruct(t) => {
+            buf.push_str(c.interner.lookup(c.bcx.symbols[t.name].name));
+            if !t.type_params.is_empty() {
+                buf.push('<');
+                let mut sep = "";
+                for p in t.type_params.iter() {
+                    buf.push_str(sep);
+                    write_typ(*p, c, buf);
+                    sep = ", ";
+                }
+                buf.push('>');
+            }
+        }
+        Typ::NamedTuple(t) => {
             buf.push_str(c.interner.lookup(c.bcx.symbols[t.name].name));
             if !t.type_params.is_empty() {
                 buf.push('<');
@@ -802,6 +867,9 @@ fn write_typ(typ: TypId, c: &mut TypeChecker, buf: &mut String) {
             buf.push_str(") -> ");
             write_typ(f.ret, c, buf);
         }
+        Typ::Closure(expr, ..) => {
+            write!(buf, "closure:{}", expr.to_idx()).unwrap();
+        }
         Typ::Unit => buf.push_str("()"),
         Typ::Bool => buf.push_str("bool"),
         Typ::F64 => buf.push_str("f64"),
@@ -821,10 +889,15 @@ fn write_typ(typ: TypId, c: &mut TypeChecker, buf: &mut String) {
             }
             buf.push(')')
         }
-        Typ::Array(element) => {
+        Typ::Array(element, len) => {
             buf.push('[');
             write_typ(element, c, buf);
+            write!(buf, "; {len}").unwrap();
             buf.push(']');
+        }
+        Typ::Ref(e) => {
+            buf.push('&');
+            write_typ(e, c, buf);
         }
     }
 }

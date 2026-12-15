@@ -4,13 +4,15 @@ use bitvec::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
-    chunk::{Code, Opcode::*, Reg},
-    heap::Layout,
+    chunk::{Address, AddressBase, Code, Opcode::*, Reg},
     interner::{StrId, StrInterner},
     ir,
     liveness::{Interval, Liveness, LivenessAnalysis},
     typechecker::TyCtxt,
-    types::Typ,
+    types::{
+        Typ,
+        layout::{LayoutId, LayoutKind},
+    },
 };
 
 pub struct Codegen<'a> {
@@ -23,9 +25,9 @@ pub struct Codegen<'a> {
     closure_worklist: VecDeque<(ir::ClosureId, usize, bool)>,
     string_worklist: Vec<(StrId, usize)>,
     reg_map: FxHashMap<u32, Reg>,
-    next_reg: Reg,
-    next_scratch_reg: Reg,
-    max_scratch_reg: Reg,
+    next_reg: u16,
+    next_scratch_reg: u16,
+    max_scratch_reg: u16,
     stmt_idx: usize,
     curr_fn: ir::BasicBlockId,
     curr_liveness: Liveness,
@@ -148,25 +150,28 @@ impl<'a> Codegen<'a> {
 
         self.reg_map.clear();
         let mut active_ir_regs = FxHashSet::default();
-        let mut active = FxHashMap::<Reg, (ir::RegId, usize)>::default();
-        let mut live = BitVec::<usize>::new();
+        let mut active = FxHashMap::<Reg, Used>::default();
         let mut just_freed = Vec::new();
+        let mut live = BitVec::<usize>::new();
 
+        let regs = &self.ir.reg_maps[&self.curr_fn];
         for (ir_reg, interval) in intervals {
             if active_ir_regs.contains(&ir_reg) {
                 continue;
             }
 
-            for (reg, (ir_reg, end)) in active.iter() {
-                if *end <= interval.start {
-                    just_freed.push(*reg);
-                    active_ir_regs.remove(ir_reg);
+            for (&reg, used) in active.iter() {
+                if used.end <= interval.start {
+                    just_freed.push(reg);
+                    active_ir_regs.remove(&used.reg);
                 }
             }
 
-            while let Some(reg) = just_freed.pop() {
-                active.remove(&reg);
-                live.set(reg as usize, false);
+            while let Some(free) = just_freed.pop() {
+                active.remove(&free);
+                for i in free.offset..free.offset + free.size {
+                    live.set(i as usize, false);
+                }
             }
 
             if let Some(&(ir_start, ir_end)) = reg_groups.get(&ir_reg) {
@@ -178,34 +183,67 @@ impl<'a> Codegen<'a> {
                     live.len()
                 };
 
+                let mut base = start_reg;
                 for j in 0..len {
-                    let reg = start_reg + j;
                     let ir_reg = ir_start + j as u32;
-                    if reg < live.len() {
-                        live.set(reg, true);
-                    } else {
-                        live.push(true);
+                    let layout = &self.ir.layouts[regs[ir_reg as usize].layout];
+                    base = base.next_multiple_of(layout.align as usize);
+                    let reg = Reg {
+                        offset: base as u16,
+                        size: layout.size as u16,
+                    };
+                    for _ in 0..layout.size {
+                        set_bit(&mut live, base);
+                        base += 1;
                     }
-                    self.reg_map.insert(ir_reg, reg as Reg);
+                    self.reg_map.insert(ir_reg, reg);
                     let interval = self.curr_liveness.reg_interval[ir_reg as usize];
-                    active.insert(reg as Reg, (ir_reg, interval.end));
+                    active.insert(
+                        reg,
+                        Used {
+                            reg: ir_reg,
+                            end: interval.end,
+                        },
+                    );
                     active_ir_regs.insert(ir_reg);
                 }
             } else {
-                let reg = if let Some(reg) = live.iter_zeros().next() {
-                    live.set(reg, true);
-                    reg as Reg
-                } else {
-                    let reg = live.len();
-                    live.push(true);
-                    reg as Reg
+                let layout = regs[ir_reg as usize].layout;
+                let layout = &self.ir.layouts[layout];
+                let mut base = live.len();
+                for i in live.iter_zeros() {
+                    let i = i.next_multiple_of(layout.align as usize);
+                    if live
+                        .get(i..i + layout.size as usize)
+                        .is_some_and(|x| x.not_any())
+                    {
+                        base = i;
+                        break;
+                    }
+                }
+
+                base = base.next_multiple_of(layout.align as usize);
+                let reg = Reg {
+                    offset: base as u16,
+                    size: layout.size as u16,
                 };
+
+                for _ in 0..layout.size {
+                    set_bit(&mut live, base);
+                    base += 1;
+                }
                 self.reg_map.insert(ir_reg, reg);
-                active.insert(reg, (ir_reg, interval.end));
+                active.insert(
+                    reg,
+                    Used {
+                        reg: ir_reg,
+                        end: interval.end,
+                    },
+                );
                 active_ir_regs.insert(ir_reg);
             }
         }
-        self.next_reg = live.len() as Reg;
+        self.next_reg = live.len() as u16;
         self.next_scratch_reg = self.next_reg;
         self.max_scratch_reg = self.next_reg;
     }
@@ -216,34 +254,14 @@ impl<'a> Codegen<'a> {
         for block in self.ir.reachable_postorder(self.curr_fn) {
             for stmt in self.ir.basic_blocks[block].statements.iter() {
                 match *stmt {
-                    ir::Statement::Assign { ref value, .. } => match value {
-                        ir::RValue::Struct { fields, .. } => {
-                            if let Some(start) = fields.first().copied() {
-                                let end = fields.last().copied().unwrap_or(start);
-                                for reg in start..=end {
-                                    out.insert(reg, (start, end));
-                                }
-                            }
-                        }
-                        ir::RValue::Closure {
-                            closure, captures, ..
-                        } => {
-                            if let Some(end) = captures.last().copied() {
-                                let start = *closure;
-                                for reg in start..=end {
-                                    out.insert(reg, (start, end));
-                                }
-                            }
-                        }
-                        _ => {}
-                    },
                     ir::Statement::Call {
                         return_reg,
+                        env_reg,
                         ref args,
                         ..
                     } => {
                         let start = return_reg;
-                        let end = args.last().copied().unwrap_or(return_reg);
+                        let end = args.last().copied().unwrap_or(env_reg);
                         for reg in start..=end {
                             out.insert(reg, (start, end));
                         }
@@ -283,12 +301,15 @@ impl<'a> Codegen<'a> {
                 }
             }
             ir::Terminator::Branch {
-                cond,
+                ref cond,
                 then_block,
                 else_block,
             } => {
                 let cond = match cond {
-                    ir::Operand::Reg(reg) => self.gen_reg(reg),
+                    ir::Operand::Place(place) => {
+                        let addr = self.resolve_place(place);
+                        self.gen_load_address(addr)
+                    }
                     ir::Operand::Constant(..) => {
                         unreachable!("simplify branch opt pass should handle this");
                     }
@@ -315,26 +336,19 @@ impl<'a> Codegen<'a> {
     }
 
     fn gen_stmt(&mut self, stmt: &ir::Statement) {
-        match *stmt {
-            ir::Statement::Assign { reg, ref value } => {
-                let reg = self.gen_reg(reg);
+        match stmt {
+            ir::Statement::Assign { place, value } => {
+                let addr = self.resolve_place(place);
+                let (reg, is_temp) = self.addr_to_reg(addr);
                 self.gen_rvalue(value, reg);
-            }
-            ir::Statement::SetField { base, index, value } => {
-                let reg = self.gen_operand(base);
-                let value = self.gen_operand(value);
-                self.code.op_set_struct_property(reg, index as u8, value);
-            }
-            ir::Statement::SetIndex { base, index, value } => {
-                let reg = self.gen_operand(base);
-                let index = self.gen_operand(index);
-                let value = self.gen_operand(value);
-                self.code.op_set_struct_index(reg, index, value);
+                if is_temp {
+                    self.code.op_store(addr, reg);
+                }
             }
             ir::Statement::Param { .. } => {}
             ir::Statement::Print(operand, typ) => {
                 let value = self.gen_operand(operand);
-                match self.tcx.types.shallow_resolve(typ) {
+                match self.tcx.types.shallow_resolve(*typ) {
                     Typ::F64 => self.code.op_print_f64(value),
                     Typ::I64 => self.code.op_print_i64(value),
                     Typ::U64 => self.code.op_print_u64(value),
@@ -350,27 +364,50 @@ impl<'a> Codegen<'a> {
             ir::Statement::Call {
                 callee,
                 return_reg,
-                ref args,
+                env_reg,
+                ..
             } => {
-                let return_reg = self.gen_reg(return_reg);
+                let return_reg = self.gen_reg(*return_reg);
                 match callee {
                     ir::Operand::Constant(constant) => {
-                        let offset = self.code.len() + 1 + std::mem::size_of::<Reg>();
+                        let offset = self.code.len() + 1 + std::mem::size_of::<u16>();
                         self.code.op_call_imm(return_reg, 0);
                         match constant {
                             ir::Constant::Function(id) => {
-                                self.function_worklist.push_back((id, offset, true));
+                                self.function_worklist.push_back((*id, offset, true));
                             }
                             ir::Constant::Closure(id) => {
-                                self.closure_worklist.push_back((id, offset, true));
+                                self.closure_worklist.push_back((*id, offset, true));
                             }
                             _ => unreachable!(),
                         }
                     }
-                    ir::Operand::Reg(reg) => {
-                        let callee = self.gen_reg(reg);
-                        self.code.op_copy(return_reg, callee);
-                        self.code.op_call(return_reg, args.len() as u8);
+                    ir::Operand::Place(place) => {
+                        let addr = self.resolve_place(place);
+                        match &self.ir.layouts[addr.layout].kind {
+                            LayoutKind::Scalar => {
+                                let callee = self.gen_load_address(addr);
+                                self.code.op_call(return_reg, callee);
+                            }
+                            LayoutKind::Struct { fields } => {
+                                let callee_addr = Address {
+                                    base: addr.base,
+                                    offset: addr.offset + fields[0].offset as usize,
+                                    layout: fields[0].layout,
+                                };
+                                let callee = self.gen_load_address(callee_addr);
+                                let env_addr = Address {
+                                    base: addr.base,
+                                    offset: addr.offset + fields[1].offset as usize,
+                                    layout: fields[1].layout,
+                                };
+                                let env = self.gen_load_address(env_addr);
+                                let env_reg = self.gen_reg(*env_reg);
+                                self.code.op_copy(env_reg, env);
+                                self.code.op_call(return_reg, callee);
+                            }
+                            _ => unreachable!(),
+                        }
                     }
                 }
                 let live = self.get_live_regs();
@@ -380,22 +417,13 @@ impl<'a> Codegen<'a> {
     }
 
     fn gen_rvalue(&mut self, value: &ir::RValue, dest: Reg) {
-        match *value {
+        match value {
             ir::RValue::Use(operand) => self.gen_operand_into(operand, dest),
-            ir::RValue::Field { base, index } => {
-                let reg = self.gen_operand(base);
-                self.code.op_get_struct_property(dest, reg, index as u8);
-            }
             ir::RValue::ArrayLength { array } => {
                 let reg = self.gen_operand(array);
                 self.code.op_get_struct_len(dest, reg);
             }
-            ir::RValue::Index { base, index } => {
-                let reg = self.gen_operand(base);
-                let index = self.gen_operand(index);
-                self.code.op_get_struct_index(dest, reg, index);
-            }
-            ir::RValue::Binary { op, lhs, rhs } => self.gen_binary(op, lhs, rhs, dest),
+            ir::RValue::Binary { op, lhs, rhs } => self.gen_binary(*op, lhs, rhs, dest),
             ir::RValue::Not(operand) => {
                 let reg = self.gen_operand(operand);
                 self.code.op_not(dest, reg);
@@ -408,111 +436,157 @@ impl<'a> Codegen<'a> {
                 let reg = self.gen_operand(operand);
                 self.code.op_neg_i64(dest, reg);
             }
+            ir::RValue::Repeat(operand, len) => {
+                let reg = self.gen_operand(operand);
+                self.code.op_repeat(dest, reg, *len);
+            }
             ir::RValue::String(s) => {
-                let offset = self.code.len() + 1 + std::mem::size_of::<Reg>();
+                let offset = self.code.len() + 1 + std::mem::size_of::<u16>();
                 self.code.op_string(dest, 0);
-                self.string_worklist.push((s, offset));
+                self.string_worklist.push((*s, offset));
                 let live = self.get_live_regs();
                 self.code.add_safepoint(self.code.len(), live);
             }
-            ir::RValue::Struct {
-                ref fields,
-                ref ref_map,
-            } => {
-                let first = fields.first().map_or(dest, |f| self.gen_reg(*f));
-                self.code.op_struct(
-                    dest,
-                    first,
-                    fields.len() as u8,
-                    Layout::Struct(ref_map.clone()),
-                );
-                let mut live = self.get_live_regs();
-                for (i, r) in fields.iter().enumerate() {
-                    if ref_map[i] {
-                        set_bit(&mut live, self.gen_reg(*r) as usize);
-                    }
-                }
-                self.code.add_safepoint(self.code.len(), live);
-            }
-            ir::RValue::Array {
-                ref elements,
-                is_ref,
-            } => {
-                let first = elements.first().map_or(dest, |f| self.gen_reg(*f));
-                self.code
-                    .op_struct(dest, first, elements.len() as u8, Layout::Array(is_ref));
-
-                let mut live = self.get_live_regs();
-                if is_ref {
-                    for r in elements {
-                        set_bit(&mut live, self.gen_reg(*r) as usize);
-                    }
-                }
-                self.code.add_safepoint(self.code.len(), live);
-            }
-            ir::RValue::ArrayRepeat {
-                value,
-                count,
-                is_ref,
-            } => {
-                let value = self.gen_operand(value);
-                let count = self.gen_operand(count);
-                self.code
-                    .op_repeat_struct(dest, value, count, Layout::Array(is_ref));
-
-                let mut live = self.get_live_regs();
-                if is_ref {
-                    set_bit(&mut live, value as usize);
-                }
-                self.code.add_safepoint(self.code.len(), live);
-            }
-            ir::RValue::Closure {
-                closure_id,
-                closure,
-                ref captures,
-            } => {
-                let closure = self.gen_reg(closure);
-                let offset = self.code.len() + 1 + std::mem::size_of::<Reg>();
-                self.code.op_const(closure, 0);
-                self.closure_worklist.push_back((closure_id, offset, false));
-
-                let mut ref_map = BitVec::repeat(true, captures.len() + 1);
-                ref_map.set(0, false);
-                self.code.op_struct(
-                    dest,
-                    closure,
-                    captures.len() as u8 + 1,
-                    Layout::Struct(ref_map),
-                );
-                let mut live = self.get_live_regs();
-                for r in captures.iter() {
-                    set_bit(&mut live, self.gen_reg(*r) as usize);
-                }
+            ir::RValue::HeapAlloc(layout) => {
+                let size = self.ir.layouts[*layout].size;
+                self.code.op_heap_alloc(dest, size, *layout);
+                let live = self.get_live_regs();
                 self.code.add_safepoint(self.code.len(), live);
             }
         }
     }
 
-    fn gen_binary(&mut self, op: ir::BinaryOp, lhs: ir::Operand, rhs: ir::Operand, dest: Reg) {
+    fn resolve_place(&mut self, place: &ir::Place) -> Address {
+        match *place {
+            ir::Place::Reg(reg) => {
+                let layout = self.ir.reg_maps[&self.curr_fn][reg as usize].layout;
+                let reg = self.gen_reg(reg);
+                Address::frame(reg.offset as usize, layout)
+            }
+            ir::Place::Deref(ref place) => {
+                let addr = self.resolve_place(place);
+                let LayoutKind::Heap(layout) = self.ir.layouts[addr.layout].kind else {
+                    unreachable!()
+                };
+                let (reg, is_temp) = self.addr_to_reg(addr);
+                if is_temp {
+                    self.code.op_load(reg, addr);
+                }
+                Address::heap(reg, 0, layout)
+            }
+            ir::Place::Field(ref base, index) => {
+                let base_addr = self.resolve_place(base);
+                let base_layout = self.resolve_place_layout(base);
+                match self.ir.layouts[base_layout].kind {
+                    LayoutKind::Struct { ref fields } => {
+                        let field = &fields[index as usize];
+                        Address {
+                            base: base_addr.base,
+                            offset: base_addr.offset + field.offset as usize,
+                            layout: field.layout,
+                        }
+                    }
+                    LayoutKind::Array(layout) => {
+                        let field = &self.ir.layouts[layout];
+                        Address {
+                            base: base_addr.base,
+                            offset: base_addr.offset + index as usize * field.size as usize,
+                            layout,
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            ir::Place::Index(ref base, ref index) => {
+                let base_addr = self.resolve_place(base);
+                let base_layout = self.resolve_place_layout(base);
+                let index = self.gen_operand(index);
+                let LayoutKind::Array(el_layout) = self.ir.layouts[base_layout].kind else {
+                    unreachable!()
+                };
+                let stride = self.ir.layouts[el_layout].size as u64;
+                if stride > 1 {
+                    self.code.op_binary_imm(U64MulI, index, index, stride);
+                }
+                let bound_check = self.new_scratch_reg(1, 1);
+                let len = self.ir.layouts[base_layout].size;
+                self.code
+                    .op_binary_imm(U64LessI, bound_check, index, len as u64);
+                self.code.op_assert(bound_check);
+                if base_addr.offset > 0 {
+                    self.code
+                        .op_binary_imm(U64AddI, index, index, base_addr.offset as u64);
+                }
+                if let AddressBase::Heap(reg) | AddressBase::Stack(reg) = base_addr.base {
+                    self.code.op_binary(U64Add, index, index, reg);
+                }
+                Address {
+                    base: match base_addr.base {
+                        AddressBase::Heap(..) => AddressBase::Heap(index),
+                        _ => AddressBase::Stack(index),
+                    },
+                    offset: 0,
+                    layout: el_layout,
+                }
+            }
+        }
+    }
+
+    fn resolve_place_layout(&self, place: &ir::Place) -> LayoutId {
+        match place {
+            ir::Place::Reg(reg) => self.ir.reg_maps[&self.curr_fn][*reg as usize].layout,
+            ir::Place::Deref(place) => {
+                let layout = self.resolve_place_layout(place);
+                let LayoutKind::Heap(layout) = self.ir.layouts[layout].kind else {
+                    unreachable!()
+                };
+                layout
+            }
+            ir::Place::Field(base, index) => {
+                let layout = self.resolve_place_layout(base);
+                match &self.ir.layouts[layout].kind {
+                    LayoutKind::Struct { fields } => fields[*index as usize].layout,
+                    LayoutKind::Array(layout) => *layout,
+                    _ => unreachable!(),
+                }
+            }
+            ir::Place::Index(base, ..) => {
+                let layout = self.resolve_place_layout(base);
+                let LayoutKind::Array(item) = &self.ir.layouts[layout].kind else {
+                    unreachable!()
+                };
+                *item
+            }
+        }
+    }
+
+    fn gen_load_address(&mut self, addr: Address) -> Reg {
+        let (reg, is_temp) = self.addr_to_reg(addr);
+        if is_temp {
+            self.code.op_load(reg, addr);
+        }
+        reg
+    }
+
+    fn gen_binary(&mut self, op: ir::BinaryOp, lhs: &ir::Operand, rhs: &ir::Operand, dest: Reg) {
         match rhs {
             ir::Operand::Constant(ir::Constant::U64(rhs)) => {
-                self.gen_binary_u64(op, lhs, rhs, dest)
+                self.gen_binary_u64(op, lhs, *rhs, dest)
             }
             ir::Operand::Constant(ir::Constant::I64(rhs)) => {
-                self.gen_binary_i64(op, lhs, rhs, dest)
+                self.gen_binary_i64(op, lhs, *rhs, dest)
             }
             ir::Operand::Constant(ir::Constant::F64(rhs)) => {
-                self.gen_binary_f64(op, lhs, rhs, dest)
+                self.gen_binary_f64(op, lhs, *rhs, dest)
             }
             ir::Operand::Constant(ir::Constant::Bool(rhs)) => {
-                self.gen_binary_other(op, lhs, rhs as u64, dest)
+                self.gen_binary_other(op, lhs, *rhs as u64, dest)
             }
-            ir::Operand::Constant(ir::Constant::Unit) => self.gen_binary_other(op, lhs, 0, dest),
             _ => self.gen_binary_reg(op, lhs, rhs, dest),
         }
     }
 
-    fn gen_binary_u64(&mut self, op: ir::BinaryOp, lhs: ir::Operand, rhs: u64, dest: Reg) {
+    fn gen_binary_u64(&mut self, op: ir::BinaryOp, lhs: &ir::Operand, rhs: u64, dest: Reg) {
         let lhs = self.gen_operand(lhs);
         match op {
             ir::BinaryOp::U64Add => self.code.op_binary_imm(U64AddI, dest, lhs, rhs),
@@ -533,7 +607,7 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    fn gen_binary_other(&mut self, op: ir::BinaryOp, lhs: ir::Operand, rhs: u64, dest: Reg) {
+    fn gen_binary_other(&mut self, op: ir::BinaryOp, lhs: &ir::Operand, rhs: u64, dest: Reg) {
         let lhs = self.gen_operand(lhs);
         match op {
             ir::BinaryOp::Equal => self.code.op_binary_imm(EqualI, dest, lhs, rhs),
@@ -542,7 +616,7 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    fn gen_binary_i64(&mut self, op: ir::BinaryOp, lhs: ir::Operand, rhs: i64, dest: Reg) {
+    fn gen_binary_i64(&mut self, op: ir::BinaryOp, lhs: &ir::Operand, rhs: i64, dest: Reg) {
         let lhs = self.gen_operand(lhs);
         let rhs = u64::from_ne_bytes(rhs.to_ne_bytes());
         match op {
@@ -564,7 +638,7 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    fn gen_binary_f64(&mut self, op: ir::BinaryOp, lhs: ir::Operand, rhs: f64, dest: Reg) {
+    fn gen_binary_f64(&mut self, op: ir::BinaryOp, lhs: &ir::Operand, rhs: f64, dest: Reg) {
         let lhs = self.gen_operand(lhs);
         let rhs = rhs.to_bits();
         match op {
@@ -584,7 +658,13 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    fn gen_binary_reg(&mut self, op: ir::BinaryOp, lhs: ir::Operand, rhs: ir::Operand, dest: Reg) {
+    fn gen_binary_reg(
+        &mut self,
+        op: ir::BinaryOp,
+        lhs: &ir::Operand,
+        rhs: &ir::Operand,
+        dest: Reg,
+    ) {
         let lhs = self.gen_operand(lhs);
         let rhs = self.gen_operand(rhs);
         match op {
@@ -624,35 +704,40 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    fn gen_operand_into(&mut self, operand: ir::Operand, dest: Reg) {
+    fn gen_operand_into(&mut self, operand: &ir::Operand, dest: Reg) {
         match operand {
             ir::Operand::Constant(constant) => {
-                self.gen_constant(constant, dest);
+                self.gen_constant(*constant, dest);
             }
-            ir::Operand::Reg(reg) => {
-                let reg = self.gen_reg(reg);
-                if reg != dest {
-                    self.code.op_copy(dest, reg);
-                }
+            ir::Operand::Place(place) => {
+                let addr = self.resolve_place(place);
+                self.code.op_load(dest, addr);
             }
         }
     }
 
-    fn gen_operand(&mut self, operand: ir::Operand) -> Reg {
+    fn gen_operand(&mut self, operand: &ir::Operand) -> Reg {
         match operand {
             ir::Operand::Constant(constant) => {
-                let dest = self.new_scratch_reg();
-                self.gen_constant(constant, dest);
+                let layout = constant.layout();
+                let dest = self.new_scratch_reg(layout.size as u16, layout.align as u16);
+                self.gen_constant(*constant, dest);
                 dest
             }
-            ir::Operand::Reg(reg) => self.gen_reg(reg),
+            ir::Operand::Place(place) => {
+                let addr = self.resolve_place(place);
+                let (reg, is_temp) = self.addr_to_reg(addr);
+                if is_temp {
+                    self.code.op_load(reg, addr);
+                }
+                reg
+            }
         }
     }
 
     fn gen_constant(&mut self, constant: ir::Constant, dest: Reg) {
         match constant {
-            ir::Constant::Unit => self.code.op_const(dest, 0),
-            ir::Constant::Bool(x) => self.code.op_const(dest, if x { 1 } else { 0 }),
+            ir::Constant::Bool(x) => self.code.op_const_u8(dest, if x { 1 } else { 0 }),
             ir::Constant::I64(x) => {
                 let x = u64::from_ne_bytes(x.to_ne_bytes());
                 self.code.op_const(dest, x);
@@ -663,18 +748,14 @@ impl<'a> Codegen<'a> {
                 self.code.op_const(dest, x);
             }
             ir::Constant::Function(id) => {
-                let offset = self.code.len() + 1 + std::mem::size_of::<Reg>();
+                let offset = self.code.len() + 1 + std::mem::size_of::<u16>();
                 self.code.op_const(dest, 0);
                 self.function_worklist.push_back((id, offset, false));
-                self.code
-                    .op_struct(dest, dest, 1, Layout::Struct(BitVec::repeat(false, 1)));
             }
             ir::Constant::Closure(id) => {
-                let offset = self.code.len() + 1 + std::mem::size_of::<Reg>();
+                let offset = self.code.len() + 1 + std::mem::size_of::<u16>();
                 self.code.op_const(dest, 0);
                 self.closure_worklist.push_back((id, offset, false));
-                self.code
-                    .op_struct(dest, dest, 1, Layout::Struct(BitVec::repeat(false, 1)));
             }
         }
     }
@@ -684,12 +765,12 @@ impl<'a> Codegen<'a> {
         let mut live = BitVec::new();
         for (i, interval) in self.curr_liveness.reg_interval.iter().enumerate() {
             if interval.start < self.stmt_idx && interval.end > self.stmt_idx {
-                if !ref_map[i] {
+                if !ref_map[i].is_ref {
                     // not a reference slot
                     continue;
                 }
-                let reg = self.gen_reg(i as ir::RegId) as usize;
-                set_bit(&mut live, reg);
+                let reg = self.gen_reg(i as ir::RegId);
+                set_bit(&mut live, reg.offset as usize);
             }
         }
         live
@@ -699,15 +780,32 @@ impl<'a> Codegen<'a> {
         self.reg_map[&reg_id]
     }
 
-    fn new_scratch_reg(&mut self) -> Reg {
-        let reg = self.next_scratch_reg;
-        self.next_scratch_reg += 1;
-        reg
+    fn new_scratch_reg(&mut self, size: u16, align: u16) -> Reg {
+        let offset = self.next_scratch_reg.next_multiple_of(align);
+        self.next_scratch_reg = offset + size;
+        Reg { offset, size }
     }
 
     fn reset_scratch_regs(&mut self) {
         self.max_scratch_reg = self.max_scratch_reg.max(self.next_scratch_reg);
         self.next_scratch_reg = self.next_reg;
+    }
+
+    fn addr_to_reg(&mut self, addr: Address) -> (Reg, bool) {
+        let layout = &self.ir.layouts[addr.layout];
+        match addr.base {
+            AddressBase::FramePointer => (
+                Reg {
+                    offset: addr.offset as u16,
+                    size: layout.size as u16,
+                },
+                false,
+            ),
+            _ => (
+                self.new_scratch_reg(layout.size as u16, layout.align as u16),
+                true,
+            ),
+        }
     }
 }
 
@@ -716,4 +814,10 @@ fn set_bit(vec: &mut BitVec, index: usize) {
         vec.push(false);
     }
     vec.set(index, true);
+}
+
+#[derive(Clone, Copy)]
+struct Used {
+    reg: ir::RegId,
+    end: usize,
 }

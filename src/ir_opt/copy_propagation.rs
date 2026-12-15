@@ -1,9 +1,6 @@
 use rustc_hash::FxHashMap;
 
-use crate::{
-    ir::{self, RValue},
-    ir_opt::IrOptimizationPass,
-};
+use crate::{ir, ir_opt::IrOptimizationPass};
 
 pub struct CopyPropagation {
     map: FxHashMap<ir::RegId, ir::RegId>,
@@ -32,29 +29,24 @@ impl CopyPropagation {
 
     fn rewrite_stmt(&mut self, stmt: &mut ir::Statement) {
         match stmt {
-            ir::Statement::Assign { reg, value } => {
+            ir::Statement::Assign { place, value } => {
                 self.rewrite_rvalue(value);
+                match place {
+                    ir::Place::Reg(reg) => {
+                        self.map.remove(reg);
+                        self.map.retain(|_, v| v != reg);
 
-                self.map.remove(reg);
-                self.map.retain(|_, v| v != reg);
-
-                if let ir::RValue::Use(ir::Operand::Reg(src)) = value
-                    && src != reg
-                {
-                    self.map.insert(*reg, *src);
+                        if let ir::RValue::Use(ir::Operand::Place(ir::Place::Reg(src))) = value
+                            && src != reg
+                        {
+                            self.map.insert(*reg, *src);
+                        }
+                    }
+                    _ => self.rewrite_place(place),
                 }
             }
             ir::Statement::Call { callee, .. } => {
                 self.rewrite_operand(callee);
-            }
-            ir::Statement::SetField { base, value, .. } => {
-                self.rewrite_operand(base);
-                self.rewrite_operand(value);
-            }
-            ir::Statement::SetIndex { base, index, value } => {
-                self.rewrite_operand(base);
-                self.rewrite_operand(index);
-                self.rewrite_operand(value);
             }
             ir::Statement::Param { .. } => {}
             ir::Statement::Print(operand, ..) => self.rewrite_operand(operand),
@@ -64,45 +56,50 @@ impl CopyPropagation {
 
     fn rewrite_rvalue(&mut self, value: &mut ir::RValue) {
         match value {
-            RValue::Use(operand) => self.rewrite_operand(operand),
-            RValue::Field { base, .. } => {
-                self.rewrite_operand(base);
-            }
-            RValue::ArrayLength { array } => {
-                self.rewrite_operand(array);
-            }
-            RValue::Index { base, index } => {
-                self.rewrite_operand(base);
-                self.rewrite_operand(index);
-            }
-            RValue::Binary { lhs, rhs, .. } => {
+            ir::RValue::Use(operand) => self.rewrite_operand(operand),
+            ir::RValue::ArrayLength { array } => self.rewrite_operand(array),
+            ir::RValue::Binary { lhs, rhs, .. } => {
                 self.rewrite_operand(lhs);
                 self.rewrite_operand(rhs);
             }
-            RValue::Not(operand) => self.rewrite_operand(operand),
-            RValue::F64Neg(operand) => self.rewrite_operand(operand),
-            RValue::I64Neg(operand) => self.rewrite_operand(operand),
-            RValue::String(..) | RValue::Struct { .. } | RValue::Array { .. } => {}
-            RValue::ArrayRepeat { value, count, .. } => {
-                self.rewrite_operand(value);
-                self.rewrite_operand(count);
-            }
-            RValue::Closure { .. } => {}
+            ir::RValue::Not(operand) => self.rewrite_operand(operand),
+            ir::RValue::F64Neg(operand) => self.rewrite_operand(operand),
+            ir::RValue::I64Neg(operand) => self.rewrite_operand(operand),
+            ir::RValue::Repeat(operand, ..) => self.rewrite_operand(operand),
+            ir::RValue::String(..) | ir::RValue::HeapAlloc(..) => {}
         }
     }
 
     fn rewrite_operand(&mut self, operand: &mut ir::Operand) {
         match operand {
             ir::Operand::Constant(..) => {}
-            ir::Operand::Reg(reg) => {
-                let mut new_reg = *reg;
-                while let Some(&x) = self.map.get(&new_reg) {
-                    new_reg = x;
-                }
-                if new_reg != *reg {
-                    *reg = new_reg;
-                    self.changed = true;
-                }
+            ir::Operand::Place(place) => self.rewrite_place(place),
+        }
+    }
+
+    fn rewrite_reg(&mut self, reg: &mut ir::RegId) {
+        let mut new_reg = *reg;
+        while let Some(&x) = self.map.get(&new_reg) {
+            new_reg = x;
+        }
+        if new_reg != *reg {
+            *reg = new_reg;
+            self.changed = true;
+        }
+    }
+
+    fn rewrite_place(&mut self, place: &mut ir::Place) {
+        match place {
+            ir::Place::Reg(reg) => {
+                self.rewrite_reg(reg);
+            }
+            ir::Place::Field(base, ..) => self.rewrite_place(base),
+            ir::Place::Index(base, index) => {
+                self.rewrite_place(base);
+                self.rewrite_operand(index);
+            }
+            ir::Place::Deref(place) => {
+                self.rewrite_place(place);
             }
         }
     }

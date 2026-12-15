@@ -98,6 +98,12 @@ impl<T> IndexMut<Id<T>> for Arena<T> {
     }
 }
 
+impl<T> Default for Arena<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub type AstId<T> = Id<(T, Span)>;
 
 pub struct AstArena<T> {
@@ -171,5 +177,11 @@ impl<T> Index<AstId<T>> for AstArena<T> {
 impl<T> IndexMut<AstId<T>> for AstArena<T> {
     fn index_mut(&mut self, index: AstId<T>) -> &mut Self::Output {
         &mut self.nodes[index.idx as usize]
+    }
+}
+
+impl<T> Default for AstArena<T> {
+    fn default() -> Self {
+        Self::new()
     }
 }
