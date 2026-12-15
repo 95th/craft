@@ -1,12 +1,9 @@
 use std::{
-    debug_assert_matches, fmt, mem,
+    mem,
     ops::{Deref, DerefMut},
 };
 
-use bitvec::prelude::*;
-use rustc_hash::FxHashMap;
-
-use crate::arena::{Arena, Id};
+use crate::types::layout::{LayoutId, LayoutKind, Layouts};
 
 const INITIAL_HEAP_SIZE: usize = 100 * 1024;
 
@@ -23,113 +20,85 @@ impl Heap {
         }
     }
 
+    pub fn len_of(&self, layout: LayoutId) -> usize {
+        self.layouts.get(layout).size as usize
+    }
+
     pub fn can_allocate(&self, len: usize) -> bool {
         self.storage.can_allocate(len)
     }
 
-    pub fn alloc_struct(&mut self, data: &[u64], layout: HeapLayoutId) -> usize {
-        let data =
-            unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 8) };
-        self.storage.alloc(data, layout)
+    pub fn alloc(&mut self, layout: LayoutId) -> usize {
+        let len = self.layouts.get(layout).size as usize;
+        self.storage.alloc(len, layout)
     }
 
     pub fn alloc_string(&mut self, data: &[u8]) -> usize {
-        self.storage.alloc(data, self.layouts.common.string)
+        let item = self.layouts.u8();
+        let array = self.layouts.array(item, data.len());
+        let obj = self.storage.alloc(data.len(), array);
+        self.data_mut(obj).copy_from_slice(data);
+        obj
     }
 
     pub fn data(&self, obj: usize) -> &[u8] {
         let header = self.storage.header(obj);
         let i = obj + HEADER_LEN;
-        let len = header.len_bytes as usize;
+        let len = self.layouts.get(header.layout).size as usize;
         &self.storage[i..i + len]
+    }
+
+    pub fn data_mut(&mut self, obj: usize) -> &mut [u8] {
+        let header = self.storage.header(obj);
+        let i = obj + HEADER_LEN;
+        let len = self.layouts.get(header.layout).size as usize;
+        &mut self.storage[i..i + len]
     }
 
     pub fn get_len(&self, obj: usize) -> u32 {
         let header = self.storage.header(obj);
-        debug_assert_matches!(
-            self.layouts.of(header.layout),
-            HeapLayout::Array(..) | HeapLayout::Struct(..)
-        );
-        header.len_bytes / 8
-    }
-
-    pub fn get_field(&self, obj: usize, field: usize) -> u64 {
-        debug_assert_matches!(
-            self.layouts.of(self.storage.header(obj).layout),
-            HeapLayout::Struct(fields) if field < fields.len()
-        );
-        self.storage.get_field(obj, field)
-    }
-
-    pub fn set_field(&mut self, obj: usize, field: usize, value: u64) {
-        debug_assert_matches!(
-            self.layouts.of(self.storage.header(obj).layout),
-            HeapLayout::Struct(fields) if field < fields.len()
-        );
-        self.storage.set_field(obj, field, value);
-    }
-
-    pub fn get_index(&self, obj: usize, index: usize) -> Option<u64> {
-        let header = self.storage.header(obj);
-        debug_assert_matches!(self.layouts.of(header.layout), HeapLayout::Array(..));
-        if index * 8 >= header.len_bytes as usize {
-            return None;
+        let layout = self.layouts.get(header.layout);
+        let LayoutKind::Array(el) = layout.kind else {
+            unreachable!()
+        };
+        let size = layout.size;
+        let el_size = self.layouts.get(el).size;
+        if el_size == 0 {
+            return 0;
         }
-        Some(self.storage.get_field(obj, index))
-    }
-
-    #[must_use]
-    pub fn set_index(&mut self, obj: usize, index: usize, value: u64) -> bool {
-        let header = self.storage.header(obj);
-        debug_assert_matches!(self.layouts.of(header.layout), HeapLayout::Array(..));
-        if index * 8 >= header.len_bytes as usize {
-            return false;
-        }
-        self.storage.set_field(obj, index, value);
-        true
+        size / el_size
     }
 
     pub fn gc_and_reserve(
         &mut self,
-        additional_len: usize,
+        additional: usize,
         roots: Vec<(u64, GcRoot)>,
         mut callback: impl FnMut(u64, GcRoot),
     ) {
         let mut storage = HeapStorage::with_capacity(INITIAL_HEAP_SIZE);
         for (obj, root) in roots {
-            let new_obj = self.storage.forward_obj(obj as usize, &mut storage);
+            let new_obj = self
+                .storage
+                .forward_obj(obj as usize, &mut storage, &self.layouts);
             callback(new_obj, root);
         }
 
         let mut curr = 0;
         while curr < storage.len() {
             let header = storage.header(curr);
-            let layout = self.layouts.of(header.layout);
-            match layout {
-                HeapLayout::String => {}
-                HeapLayout::Array(is_ref) => {
-                    if *is_ref {
-                        for i in 0..header.len_bytes as usize / 8 {
-                            let old = storage.get_field(curr, i);
-                            let new = self.storage.forward_obj(old as usize, &mut storage);
-                            storage.set_field(curr, i, new);
-                        }
-                    }
-                }
-                HeapLayout::Struct(ref_map) => {
-                    for i in 0..header.len_bytes as usize / 8 {
-                        if ref_map[i] {
-                            let old = storage.get_field(curr, i);
-                            let new = self.storage.forward_obj(old as usize, &mut storage);
-                            storage.set_field(curr, i, new);
-                        }
-                    }
-                }
-            }
-            curr += HEADER_LEN + header.len_bytes as usize;
+
+            forward_recursively(
+                curr + HEADER_LEN,
+                header.layout,
+                &self.layouts,
+                &mut self.storage,
+                &mut storage,
+            );
+            let layout = self.layouts.get(header.layout);
+            curr += HEADER_LEN + layout.size as usize;
         }
 
-        let needed = storage.len() + additional_len + HEADER_LEN;
+        let needed = storage.len() + additional + HEADER_LEN;
         let new_capacity = if needed * 2 > self.storage.capacity() {
             std::cmp::max(needed * 2, self.storage.capacity() * 2)
         } else if needed * 2 < self.storage.capacity() / 4 {
@@ -154,6 +123,47 @@ impl Heap {
     }
 }
 
+fn forward_recursively(
+    offset: usize,
+    layout: LayoutId,
+    layouts: &Layouts,
+    old: &mut HeapStorage,
+    new: &mut HeapStorage,
+) {
+    let layout = layouts.get(layout);
+    match layout.kind {
+        LayoutKind::Scalar => {}
+        LayoutKind::Array(item) => {
+            let item_layout = layouts.get(item);
+            let len = if item_layout.size == 0 {
+                0
+            } else {
+                layout.size / item_layout.size
+            };
+            for i in 0..len {
+                let index_offset = i * item_layout.size;
+                forward_recursively(offset + index_offset as usize, item, layouts, old, new);
+            }
+        }
+        LayoutKind::Struct { ref fields } => {
+            for field in fields.iter() {
+                forward_recursively(
+                    offset + field.offset as usize,
+                    field.layout,
+                    layouts,
+                    old,
+                    new,
+                );
+            }
+        }
+        LayoutKind::Heap(..) => {
+            let obj = old.read_u64(offset) as usize;
+            let new_obj = old.forward_obj(obj, new, layouts);
+            new.write_u64(offset, new_obj);
+        }
+    }
+}
+
 struct HeapStorage {
     data: Vec<u8>,
 }
@@ -174,46 +184,42 @@ impl HeapStorage {
         ObjHeader::from_data(data)
     }
 
-    fn forward_obj(&mut self, obj: usize, target: &mut Self) -> u64 {
+    fn forward_obj(&mut self, obj: usize, target: &mut Self, layouts: &Layouts) -> u64 {
         let header = self.header(obj);
         if header.forwarded {
             return self.forward_address(obj);
         }
 
         let new_obj = target.len() as u64;
-        target.extend_from_slice(&self[obj..obj + HEADER_LEN + header.len_bytes as usize]);
+        let len = layouts.get(header.layout).size as usize;
+        target.extend_from_slice(&self[obj..obj + HEADER_LEN + len]);
         new_obj
     }
 
     fn forward_address(&self, obj: usize) -> u64 {
         debug_assert!(self.header(obj).forwarded);
-        let address = self[obj + 1..obj + HEADER_LEN].first_chunk().unwrap();
-        u64::from_ne_bytes(*address)
+        self.read_u64(obj + 1)
     }
 
-    fn set_field(&mut self, obj: usize, index: usize, value: u64) {
-        let i = obj + HEADER_LEN + index * 8;
-        let bytes = self[i..].first_chunk_mut().unwrap();
-        *bytes = value.to_ne_bytes();
+    fn read_u64(&self, i: usize) -> u64 {
+        let chunk = self[i..i + 8].first_chunk().unwrap();
+        u64::from_ne_bytes(*chunk)
     }
 
-    fn get_field(&self, obj: usize, index: usize) -> u64 {
-        let i = obj + HEADER_LEN + index * 8;
-        let bytes = self[i..].first_chunk().unwrap();
-        u64::from_ne_bytes(*bytes)
+    fn write_u64(&mut self, i: usize, value: u64) {
+        let chunk = self[i..i + 8].first_chunk_mut().unwrap();
+        *chunk = value.to_ne_bytes();
     }
 
-    fn alloc(&mut self, data: &[u8], layout: HeapLayoutId) -> usize {
+    fn alloc(&mut self, len: usize, layout: LayoutId) -> usize {
         let header = ObjHeader {
             forwarded: false,
             layout,
-            len_bytes: data.len() as u32,
-            _padding: 0,
         };
         let index = self.data.len();
-        self.data.reserve(HEADER_LEN + data.len());
+        self.data.reserve(HEADER_LEN + len);
         self.data.extend_from_slice(&header.to_data());
-        self.data.extend_from_slice(data);
+        self.data.resize(index + HEADER_LEN + len, 0);
         index
     }
 }
@@ -235,7 +241,7 @@ impl DerefMut for HeapStorage {
 const HEADER_LEN: usize = mem::size_of::<ObjHeader>();
 
 const _: () = {
-    assert!(HEADER_LEN == 9);
+    assert!(HEADER_LEN == 8);
 };
 
 #[derive(Clone, Copy)]
@@ -245,12 +251,10 @@ pub enum GcRoot {
 }
 
 #[derive(Clone, Copy)]
-#[repr(C, packed)]
+#[repr(C)]
 struct ObjHeader {
     forwarded: bool,
-    layout: HeapLayoutId,
-    len_bytes: u32,
-    _padding: u16,
+    layout: LayoutId,
 }
 
 impl ObjHeader {
@@ -261,105 +265,4 @@ impl ObjHeader {
     fn from_data(data: [u8; HEADER_LEN]) -> Self {
         unsafe { mem::transmute(data) }
     }
-}
-
-pub type HeapLayoutId = u16;
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub enum HeapLayout {
-    String,
-    Array(bool),
-    Struct(BitVec),
-}
-
-struct CommonLayouts {
-    string: HeapLayoutId,
-}
-
-pub struct HeapLayoutBuilder {
-    arena: Arena<HeapLayout>,
-    common: CommonLayouts,
-    cache: FxHashMap<HeapLayout, HeapLayoutId>,
-}
-
-pub struct Layouts {
-    arena: Arena<HeapLayout>,
-    common: CommonLayouts,
-}
-
-impl HeapLayoutBuilder {
-    pub fn new() -> Self {
-        let mut arena = Arena::new();
-        let common = CommonLayouts {
-            string: arena.alloc(HeapLayout::String).to_idx() as HeapLayoutId,
-        };
-        Self {
-            arena,
-            common,
-            cache: FxHashMap::default(),
-        }
-    }
-
-    pub fn alloc(&mut self, layout: HeapLayout) -> HeapLayoutId {
-        if let Some(&id) = self.cache.get(&layout) {
-            return id;
-        }
-        let id = self.arena.alloc(layout.clone());
-        let id = id.to_idx() as u16;
-        self.cache.insert(layout, id);
-        id
-    }
-
-    pub fn build(self) -> Layouts {
-        Layouts {
-            arena: self.arena,
-            common: self.common,
-        }
-    }
-
-    pub fn of(&self, id: HeapLayoutId) -> &HeapLayout {
-        &self.arena[Id::from_idx(id as u32)]
-    }
-}
-
-impl Layouts {
-    fn of(&self, id: HeapLayoutId) -> &HeapLayout {
-        &self.arena[Id::from_idx(id as u32)]
-    }
-}
-
-impl fmt::Debug for HeapLayout {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::String => write!(f, "String"),
-            Self::Array(is_ref) => write!(f, "[{}]", *is_ref as u8),
-            Self::Struct(refs) => write!(f, "struct {refs}"),
-        }
-    }
-}
-
-#[test]
-fn test_heap() {
-    let mut builder = HeapLayoutBuilder::new();
-    let struct_layout = builder.alloc(HeapLayout::Struct(bitvec![0; 1]));
-    let array_layout = builder.alloc(HeapLayout::Array(false));
-    let layouts = builder.build();
-
-    let mut heap = Heap::new(layouts);
-
-    let obj = heap.alloc_string(b"abc");
-    assert_eq!(std::str::from_utf8(&heap.data(obj)), Ok("abc"));
-
-    let obj2 = heap.alloc_string(b"als");
-    assert_eq!(std::str::from_utf8(&heap.data(obj2)), Ok("als"));
-
-    let obj3 = heap.alloc_struct(&[10], struct_layout);
-    heap.set_field(obj3, 0, 20);
-    assert_eq!(heap.get_field(obj3, 0), 20);
-
-    let obj4 = heap.alloc_struct(&[10], array_layout);
-    assert_eq!(heap.set_index(obj4, 0, 20), true);
-    assert_eq!(heap.set_index(obj4, 1, 20), false);
-    assert_eq!(heap.get_index(obj4, 0), Some(20));
-    assert_eq!(heap.get_index(obj4, 1), None);
 }

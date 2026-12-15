@@ -5,6 +5,7 @@ use crate::{
     Error,
     chunk::{Code, Opcode},
     heap::{GcRoot, Heap},
+    types::layout::{LayoutId, Layouts},
 };
 
 const TRUE: u8 = 1;
@@ -90,7 +91,6 @@ pub struct VM {
     code: Vec<u8>,
     stack: Vec<u8>,
     heap: Heap,
-    heap2: Vec<u8>,
     frame: CallFrame,
     frames: Vec<CallFrame>,
     string_pool: FxHashMap<usize, u64>,
@@ -98,8 +98,8 @@ pub struct VM {
 }
 
 impl VM {
-    pub fn new(code: Code) -> Self {
-        let (code, layouts, safepoints) = code.into_parts();
+    pub fn new(code: Code, layouts: Layouts) -> Self {
+        let (code, safepoints) = code.into_parts();
         let frame = CallFrame::new(&code, 0, 0);
         Self {
             stack: vec![0; frame.size as usize],
@@ -107,7 +107,6 @@ impl VM {
             frames: Vec::new(),
             code,
             heap: Heap::new(layouts),
-            heap2: Vec::new(),
             safepoints,
             string_pool: FxHashMap::default(),
         }
@@ -147,9 +146,9 @@ impl VM {
                     let len = self.frame.u16() as usize;
 
                     let obj = self.load(obj) as usize;
-                    let dst = obj + offset;
+                    let obj = self.heap.data_mut(obj);
                     let src = self.frame.sp + value.0 as usize;
-                    self.heap2[dst..dst + len].copy_from_slice(&self.stack[src..src + len]);
+                    obj[offset..offset + len].copy_from_slice(&self.stack[src..src + len]);
                 }
                 Opcode::LoadHeap => {
                     let dest = self.frame.reg();
@@ -158,9 +157,9 @@ impl VM {
                     let len = self.frame.u16() as usize;
 
                     let obj = self.load(obj) as usize;
-                    let src = obj + offset;
+                    let obj = self.heap.data(obj);
                     let dst = self.frame.sp + dest.0 as usize;
-                    self.stack[dst..dst + len].copy_from_slice(&self.heap2[src..src + len]);
+                    self.stack[dst..dst + len].copy_from_slice(&obj[offset..offset + len]);
                 }
                 Opcode::Repeat => {
                     let dest = self.frame.reg().0 as usize;
@@ -199,13 +198,13 @@ impl VM {
                 }
                 Opcode::HeapAlloc => {
                     let dest = self.frame.reg();
-                    let size = self.frame.u32();
                     let layout = self.frame.u32();
+                    let layout = LayoutId::from_idx(layout);
 
-                    let obj = self.heap2.len();
-                    self.heap2.resize(obj + size as usize, 0);
+                    let len = self.heap.len_of(layout);
+                    self.reserve_heap(len);
+                    let obj = self.heap.alloc(layout);
                     self.store(dest, obj as u64);
-                    self.store(Reg(dest.0 + 8), layout as u64);
                 }
                 Opcode::Call => {
                     let dest = self.frame.reg();
@@ -693,16 +692,11 @@ impl VM {
     }
 
     fn load(&self, reg: Reg) -> u64 {
-        let chunk = *self.stack[self.frame.sp + reg.0 as usize..]
-            .first_chunk()
-            .unwrap();
-        u64::from_ne_bytes(chunk)
+        read_u64(&self.stack, self.frame.sp + reg.0 as usize)
     }
 
     fn store(&mut self, reg: Reg, value: u64) {
-        *self.stack[self.frame.sp + reg.0 as usize..]
-            .first_chunk_mut()
-            .unwrap() = value.to_ne_bytes();
+        write_u64(&mut self.stack, self.frame.sp + reg.0 as usize, value);
     }
 
     fn copy(&mut self, dest: usize, src: usize, len: usize) {
@@ -723,34 +717,45 @@ impl VM {
         }
     }
 
-    fn reserve_heap(&mut self, additional: usize) {
-        // if self.heap.can_allocate(additional) {
-        //     return;
-        // }
+    fn reserve_heap(&mut self, len: usize) {
+        if self.heap.can_allocate(len) && !cfg!(feature = "stress-gc") {
+            return;
+        }
 
-        // let mut roots = Vec::new();
-        // let mut collect_roots = |frame: &CallFrame| {
-        //     let ip = frame.ip as usize - self.code.as_ptr() as usize;
-        //     for i in self.safepoints[&ip].iter_ones() {
-        //         let offset = frame.sp + i;
-        //         roots.push((self.stack[offset], GcRoot::Stack(offset)));
-        //     }
-        // };
-        // collect_roots(&self.frame);
-        // for frame in self.frames.iter() {
-        //     collect_roots(frame);
-        // }
-        // for (str_offset, obj) in self.string_pool.iter() {
-        //     roots.push((*obj, GcRoot::StringPool(*str_offset)))
-        // }
-        // self.heap
-        //     .gc_and_reserve(additional, roots, |new_obj, root| match root {
-        //         GcRoot::StringPool(i) => {
-        //             self.string_pool.insert(i, new_obj);
-        //         }
-        //         GcRoot::Stack(i) => {
-        //             self.stack[i] = new_obj;
-        //         }
-        //     });
+        let mut roots = Vec::new();
+        let mut collect_roots = |frame: &CallFrame| {
+            let ip = frame.ip as usize - self.code.as_ptr() as usize;
+            for i in self.safepoints[&ip].iter_ones() {
+                let offset = frame.sp + i;
+                let obj = read_u64(&self.stack, offset);
+                roots.push((obj, GcRoot::Stack(offset)));
+            }
+        };
+        collect_roots(&self.frame);
+        for frame in self.frames.iter() {
+            collect_roots(frame);
+        }
+        for (str_offset, obj) in self.string_pool.iter() {
+            roots.push((*obj, GcRoot::StringPool(*str_offset)))
+        }
+        self.heap
+            .gc_and_reserve(len, roots, |new_obj, root| match root {
+                GcRoot::StringPool(i) => {
+                    self.string_pool.insert(i, new_obj);
+                }
+                GcRoot::Stack(i) => {
+                    write_u64(&mut self.stack, i, new_obj);
+                }
+            });
     }
+}
+
+fn read_u64(stack: &[u8], i: usize) -> u64 {
+    let chunk = stack[i..].first_chunk().unwrap();
+    u64::from_ne_bytes(*chunk)
+}
+
+fn write_u64(stack: &mut [u8], i: usize, n: u64) {
+    let chunk = stack[i..].first_chunk_mut().unwrap();
+    *chunk = n.to_ne_bytes();
 }

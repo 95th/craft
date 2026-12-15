@@ -25,7 +25,7 @@ use rustc_hash::FxBuildHasher;
 use crate::{
     ast::AstNodes, bind::Binder, capture::ClosureCapture, codegen::Codegen,
     diagnostics::Diagnostics, interner::StrInterner, ir::Lowering, parser::Parser,
-    typechecker::TypeChecker,
+    typechecker::TypeChecker, types::layout::Layouts,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +50,10 @@ fn stack_safe<T>(f: impl FnOnce() -> T) -> T {
     stacker::maybe_grow(32 * 1024, 1024 * 1024, f)
 }
 
-fn lower_and_compile(source: &str, diagnostics: &mut Diagnostics) -> Result<chunk::Code, Error> {
+fn lower_and_compile(
+    source: &str,
+    diagnostics: &mut Diagnostics,
+) -> Result<(chunk::Code, Layouts), Error> {
     let ast = &mut AstNodes::new();
     let interner = &mut StrInterner::new();
     let mut parser = Parser::new(source, ast, interner, diagnostics);
@@ -73,7 +76,7 @@ fn lower_and_compile(source: &str, diagnostics: &mut Diagnostics) -> Result<chun
     let codegen = Codegen::new(&body, &mut ty_ctx, interner);
     let code = codegen.generate();
 
-    Ok(code)
+    Ok((code, body.layouts))
 }
 
 fn main() {
@@ -82,8 +85,8 @@ fn main() {
     let start = Instant::now();
     let mut diagnostics = Diagnostics::new();
     match lower_and_compile(source, &mut diagnostics) {
-        Ok(code) => {
-            let mut vm = vm::VM::new(code);
+        Ok((code, layouts)) => {
+            let mut vm = vm::VM::new(code, layouts);
             vm.run().expect("OK");
         }
         Err(_) => {
@@ -99,9 +102,10 @@ mod tests {
 
     fn run(source: &str) -> Result<(), Error> {
         let mut diagnostics = Diagnostics::new();
-        let code = lower_and_compile(source, &mut diagnostics);
+        let result = lower_and_compile(source, &mut diagnostics);
         diagnostics.print(source);
-        let mut vm = vm::VM::new(code?);
+        let (code, layouts) = result?;
+        let mut vm = vm::VM::new(code, layouts);
         vm.run()
     }
 
@@ -1625,8 +1629,8 @@ mod tests {
         let source = r#"
             struct Pair { a: u64, b: string }
 
-            fn make(i: u64) -> Pair {
-                Pair { a: i, b: "tmp" }
+            fn make(i: u64) -> &Pair {
+                &Pair { a: i, b: "tmp" }
             }
 
             let keep = Pair { a: 42, b: "keeper" };
@@ -1691,6 +1695,7 @@ mod tests {
             assert(a.length == 3);
             let b = [a; 20];
             assert(b.length == 20);
+            print(b.length);
         "#;
         run_ok(source);
     }

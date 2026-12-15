@@ -2,10 +2,7 @@ use Opcode::*;
 use bitvec::vec::BitVec;
 use rustc_hash::FxHashMap;
 
-use crate::{
-    heap::{HeapLayoutBuilder, Layouts},
-    types::layout::LayoutId,
-};
+use crate::types::layout::LayoutId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -176,7 +173,6 @@ pub struct Reg {
 
 pub struct Code {
     code: Vec<u8>,
-    layouts: HeapLayoutBuilder,
     safepoints: FxHashMap<usize, BitVec>,
 }
 
@@ -184,13 +180,12 @@ impl Code {
     pub fn new() -> Self {
         Self {
             code: Vec::new(),
-            layouts: HeapLayoutBuilder::new(),
             safepoints: FxHashMap::default(),
         }
     }
 
-    pub fn into_parts(self) -> (Vec<u8>, Layouts, FxHashMap<usize, BitVec>) {
-        (self.code, self.layouts.build(), self.safepoints)
+    pub fn into_parts(self) -> (Vec<u8>, FxHashMap<usize, BitVec>) {
+        (self.code, self.safepoints)
     }
 
     pub fn len(&self) -> usize {
@@ -299,10 +294,9 @@ impl Code {
         self.write_u64(value);
     }
 
-    pub fn op_heap_alloc(&mut self, dest: Reg, size: u32, layout: LayoutId) {
+    pub fn op_heap_alloc(&mut self, dest: Reg, layout: LayoutId) {
         self.op(HeapAlloc);
         self.write_u16(dest.offset);
-        self.write_u32(size);
         self.write_u32(layout.to_idx());
     }
 
@@ -573,9 +567,8 @@ impl<'a> Disassembler<'a> {
                 }
                 HeapAlloc => {
                     let dest = self.read_u16();
-                    let size = self.read_u32();
                     let layout = self.read_u32();
-                    println!(" r{dest} = {size} (Layout={layout})");
+                    println!(" r{dest} = alloc(Layout={layout})");
                 }
                 Call => {
                     let dest = self.read_u16();

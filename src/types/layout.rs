@@ -49,10 +49,6 @@ impl Layouts {
         }
     }
 
-    pub fn into_inner(self) -> Arena<Layout> {
-        self.arena
-    }
-
     pub fn get(&self, layout: LayoutId) -> &Layout {
         &self.arena[layout]
     }
@@ -71,9 +67,26 @@ impl Layouts {
 
     pub fn heap_cell(&mut self, layout: LayoutId) -> LayoutId {
         self.intern(Layout {
-            size: 16,
+            size: 8,
             align: 8,
             kind: LayoutKind::Heap(layout),
+        })
+    }
+
+    pub fn u8(&mut self) -> LayoutId {
+        self.intern(Layout {
+            size: 1,
+            align: 1,
+            kind: LayoutKind::Scalar,
+        })
+    }
+
+    pub fn array(&mut self, item: LayoutId, len: usize) -> LayoutId {
+        let layout = &self.arena[item];
+        self.intern(Layout {
+            size: layout.size * len as u32,
+            align: layout.align,
+            kind: LayoutKind::Array(item),
         })
     }
 
@@ -130,7 +143,7 @@ impl Layouts {
             Typ::Ref(t) => {
                 let item = self.layout(t, cx);
                 Layout {
-                    size: 16,
+                    size: 8,
                     align: 8,
                     kind: LayoutKind::Heap(item),
                 }
@@ -147,14 +160,14 @@ impl Layouts {
                         fields.push(typ);
                     }
                 }
-                let ptr_layout = self.intern(Layout {
+                let addr_layout = self.intern(Layout {
                     size: 8,
                     align: 8,
                     kind: LayoutKind::Scalar,
                 });
                 let env_layout = self.compute_struct_layout(cx, fields);
                 let env_layout = self.intern(env_layout);
-                self.build_struct_layout(vec![ptr_layout, env_layout])
+                self.build_struct_layout(vec![addr_layout, env_layout])
             }
             Typ::Unknown(..) | Typ::TypeParam(..) => unreachable!(),
         }

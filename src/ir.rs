@@ -93,7 +93,7 @@ impl<'a> Lowering<'a> {
             closures,
             basic_blocks: self.basic_blocks,
             reg_maps: self.reg_maps,
-            layouts: self.layouts.into_inner(),
+            layouts: self.layouts,
         }
     }
 
@@ -649,11 +649,20 @@ impl<'a> Lowering<'a> {
                     typ = t;
                     obj = obj.deref();
                 }
-                let Typ::NamedStruct(t) = self.tcx.types.shallow_resolve(typ) else {
-                    unreachable!();
-                };
-                let index = t.fields.get_index_of(&name).unwrap() as u16;
-                obj.field(index)
+                match self.tcx.types.shallow_resolve(typ) {
+                    Typ::NamedStruct(t) => {
+                        let index = t.fields.get_index_of(&name).unwrap() as u16;
+                        obj.field(index)
+                    }
+                    &Typ::Array(.., len) => {
+                        let reg = self.new_reg_for_typ(self.tcx.types.u64);
+                        self.store_constant(Place::Reg(reg), Constant::U64(len as u64));
+                        Place::Reg(reg)
+                    }
+                    _ => {
+                        unreachable!();
+                    }
+                }
             }
             ast::Expr::ArrayIndex { array, index } => {
                 let mut typ = self.concrete_typ(self.tcx.expr_types[&array]);
@@ -876,7 +885,7 @@ pub struct Ir {
     pub closures: FxHashMap<ClosureId, BasicBlockId>,
     pub basic_blocks: Arena<BasicBlock>,
     pub reg_maps: FxHashMap<BasicBlockId, Vec<Reg>>,
-    pub layouts: Arena<Layout>,
+    pub layouts: Layouts,
 }
 
 pub struct BasicBlock {
