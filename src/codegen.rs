@@ -11,13 +11,14 @@ use crate::{
     typechecker::TyCtxt,
     types::{
         Typ,
-        layout::{LayoutId, LayoutKind},
+        layout::{LayoutId, LayoutKind, Layouts},
     },
 };
 
 pub struct Codegen<'a> {
     ir: &'a ir::Ir,
     tcx: &'a mut TyCtxt,
+    layouts: &'a Layouts,
     interner: &'a StrInterner,
     code: Code,
     jump_worklist: Vec<(ir::BasicBlockId, usize)>,
@@ -31,13 +32,20 @@ pub struct Codegen<'a> {
     stmt_idx: usize,
     curr_fn: ir::BasicBlockId,
     curr_liveness: Liveness,
+    refs: FxHashSet<Reg>,
 }
 
 impl<'a> Codegen<'a> {
-    pub fn new(ir: &'a ir::Ir, tcx: &'a mut TyCtxt, interner: &'a StrInterner) -> Self {
+    pub fn new(
+        ir: &'a ir::Ir,
+        tcx: &'a mut TyCtxt,
+        layouts: &'a Layouts,
+        interner: &'a StrInterner,
+    ) -> Self {
         Self {
             ir,
             tcx,
+            layouts,
             interner,
             code: Code::new(),
             jump_worklist: Vec::new(),
@@ -51,6 +59,7 @@ impl<'a> Codegen<'a> {
             stmt_idx: 0,
             curr_fn: ir::BasicBlockId::MAX,
             curr_liveness: Liveness::default(),
+            refs: FxHashSet::default(),
         }
     }
 
@@ -186,7 +195,7 @@ impl<'a> Codegen<'a> {
                 let mut base = start_reg;
                 for j in 0..len {
                     let ir_reg = ir_start + j as u32;
-                    let layout = self.ir.layouts.get(regs[ir_reg as usize].layout);
+                    let layout = self.layouts.get(regs[ir_reg as usize].layout);
                     base = base.next_multiple_of(layout.align as usize);
                     let reg = Reg {
                         offset: base as u16,
@@ -209,7 +218,7 @@ impl<'a> Codegen<'a> {
                 }
             } else {
                 let layout = regs[ir_reg as usize].layout;
-                let layout = self.ir.layouts.get(layout);
+                let layout = self.layouts.get(layout);
                 let mut base = live.len();
                 for i in live.iter_zeros() {
                     let i = i.next_multiple_of(layout.align as usize);
@@ -384,12 +393,12 @@ impl<'a> Codegen<'a> {
                     }
                     ir::Operand::Place(place) => {
                         let addr = self.resolve_place(place);
-                        match self.ir.layouts.get(addr.layout).kind {
+                        match self.layouts.get(addr.layout).kind.clone() {
                             LayoutKind::Scalar => {
                                 let callee = self.gen_load_address(addr);
                                 self.code.op_call(return_reg, callee);
                             }
-                            LayoutKind::Struct { ref fields } => {
+                            LayoutKind::Struct { fields } => {
                                 let callee_addr = Address {
                                     base: addr.base,
                                     offset: addr.offset + fields[0].offset as usize,
@@ -446,11 +455,14 @@ impl<'a> Codegen<'a> {
                 self.string_worklist.push((*s, offset));
                 let live = self.get_live_regs();
                 self.code.add_safepoint(self.code.len(), live);
+                self.refs.insert(dest);
             }
-            ir::RValue::HeapAlloc(layout) => {
-                self.code.op_heap_alloc(dest, *layout);
+            ir::RValue::HeapAlloc(operand, layout) => {
+                let reg = self.gen_operand(operand);
+                self.code.op_heap_alloc(dest, reg, *layout);
                 let live = self.get_live_regs();
                 self.code.add_safepoint(self.code.len(), live);
+                self.refs.insert(dest);
             }
         }
     }
@@ -464,7 +476,7 @@ impl<'a> Codegen<'a> {
             }
             ir::Place::Deref(ref place) => {
                 let addr = self.resolve_place(place);
-                let LayoutKind::Heap(layout) = self.ir.layouts.get(addr.layout).kind else {
+                let LayoutKind::Heap(layout) = self.layouts.get(addr.layout).kind else {
                     unreachable!()
                 };
                 let (reg, is_temp) = self.addr_to_reg(addr);
@@ -476,7 +488,7 @@ impl<'a> Codegen<'a> {
             ir::Place::Field(ref base, index) => {
                 let base_addr = self.resolve_place(base);
                 let base_layout = self.resolve_place_layout(base);
-                match self.ir.layouts.get(base_layout).kind {
+                match self.layouts.get(base_layout).kind {
                     LayoutKind::Struct { ref fields } => {
                         let field = &fields[index as usize];
                         Address {
@@ -486,7 +498,7 @@ impl<'a> Codegen<'a> {
                         }
                     }
                     LayoutKind::Array(layout) => {
-                        let field = self.ir.layouts.get(layout);
+                        let field = self.layouts.get(layout);
                         Address {
                             base: base_addr.base,
                             offset: base_addr.offset + index as usize * field.size as usize,
@@ -500,15 +512,15 @@ impl<'a> Codegen<'a> {
                 let base_addr = self.resolve_place(base);
                 let base_layout = self.resolve_place_layout(base);
                 let index = self.gen_operand(index);
-                let LayoutKind::Array(el_layout) = self.ir.layouts.get(base_layout).kind else {
+                let LayoutKind::Array(el_layout) = self.layouts.get(base_layout).kind else {
                     unreachable!()
                 };
-                let stride = self.ir.layouts.get(el_layout).size as u64;
+                let stride = self.layouts.get(el_layout).size as u64;
                 if stride > 1 {
                     self.code.op_binary_imm(U64MulI, index, index, stride);
                 }
                 let bound_check = self.new_scratch_reg(1, 1);
-                let len = self.ir.layouts.get(base_layout).size;
+                let len = self.layouts.get(base_layout).size;
                 self.code
                     .op_binary_imm(U64LessI, bound_check, index, len as u64);
                 self.code.op_assert(bound_check);
@@ -536,14 +548,14 @@ impl<'a> Codegen<'a> {
             ir::Place::Reg(reg) => self.ir.reg_maps[&self.curr_fn][*reg as usize].layout,
             ir::Place::Deref(place) => {
                 let layout = self.resolve_place_layout(place);
-                let LayoutKind::Heap(layout) = self.ir.layouts.get(layout).kind else {
+                let LayoutKind::Heap(layout) = self.layouts.get(layout).kind else {
                     unreachable!()
                 };
                 layout
             }
             ir::Place::Field(base, index) => {
                 let layout = self.resolve_place_layout(base);
-                match self.ir.layouts.get(layout).kind {
+                match self.layouts.get(layout).kind {
                     LayoutKind::Struct { ref fields } => fields[*index as usize].layout,
                     LayoutKind::Array(layout) => layout,
                     _ => unreachable!(),
@@ -551,7 +563,7 @@ impl<'a> Codegen<'a> {
             }
             ir::Place::Index(base, ..) => {
                 let layout = self.resolve_place_layout(base);
-                let LayoutKind::Array(item) = self.ir.layouts.get(layout).kind else {
+                let LayoutKind::Array(item) = self.layouts.get(layout).kind else {
                     unreachable!()
                 };
                 item
@@ -759,19 +771,26 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    fn get_live_regs(&mut self) -> BitVec {
+    fn get_live_regs(&mut self) -> Vec<u16> {
         let ref_map = &self.ir.reg_maps[&self.curr_fn];
-        let mut live = BitVec::new();
+        let mut live = Vec::new();
+        let mut keep_refs = FxHashSet::default();
         for (i, interval) in self.curr_liveness.reg_interval.iter().enumerate() {
             if interval.start < self.stmt_idx && interval.end > self.stmt_idx {
-                if !ref_map[i].is_ref {
-                    // not a reference slot
-                    continue;
-                }
                 let reg = self.gen_reg(i as ir::RegId);
-                set_bit(&mut live, reg.offset as usize);
+                if ref_map[i].is_ref {
+                    live.push(reg.offset);
+                } else {
+                    for r in self.refs.iter() {
+                        if r.offset >= reg.offset && r.offset + r.size <= reg.offset + reg.size {
+                            keep_refs.insert(*r);
+                            live.push(r.offset);
+                        }
+                    }
+                }
             }
         }
+        self.refs = keep_refs;
         live
     }
 
@@ -791,7 +810,7 @@ impl<'a> Codegen<'a> {
     }
 
     fn addr_to_reg(&mut self, addr: Address) -> (Reg, bool) {
-        let layout = self.ir.layouts.get(addr.layout);
+        let layout = self.layouts.get(addr.layout);
         match addr.base {
             AddressBase::FramePointer => (
                 Reg {

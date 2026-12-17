@@ -65,14 +65,6 @@ impl Layouts {
         id
     }
 
-    pub fn heap_cell(&mut self, layout: LayoutId) -> LayoutId {
-        self.intern(Layout {
-            size: 8,
-            align: 8,
-            kind: LayoutKind::Heap(layout),
-        })
-    }
-
     pub fn u8(&mut self) -> LayoutId {
         self.intern(Layout {
             size: 1,

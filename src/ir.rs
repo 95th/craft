@@ -23,6 +23,7 @@ struct LoopContext {
 pub struct Lowering<'a> {
     ast: &'a ast::AstNodes,
     tcx: &'a mut TyCtxt,
+    layouts: &'a mut Layouts,
     basic_blocks: Arena<BasicBlock>,
     reg_map: Vec<Reg>,
     current_block: BasicBlockId,
@@ -35,11 +36,10 @@ pub struct Lowering<'a> {
     fn_registry: FnRegistry,
     subst: FxHashMap<TypId, TypId>,
     next_closure_id: ClosureId,
-    layouts: Layouts,
 }
 
 impl<'a> Lowering<'a> {
-    pub fn new(ast: &'a ast::AstNodes, tcx: &'a mut TyCtxt) -> Self {
+    pub fn new(ast: &'a ast::AstNodes, tcx: &'a mut TyCtxt, layouts: &'a mut Layouts) -> Self {
         Self {
             ast,
             tcx,
@@ -55,7 +55,7 @@ impl<'a> Lowering<'a> {
             fn_registry: FnRegistry::new(),
             subst: FxHashMap::default(),
             next_closure_id: 0,
-            layouts: Layouts::new(),
+            layouts,
         }
     }
 
@@ -93,7 +93,6 @@ impl<'a> Lowering<'a> {
             closures,
             basic_blocks: self.basic_blocks,
             reg_maps: self.reg_maps,
-            layouts: self.layouts,
         }
     }
 
@@ -177,9 +176,10 @@ impl<'a> Lowering<'a> {
                 let typ = self.tcx.symbol_types[&symbol];
                 let reg = if self.tcx.types.is_captured(symbol) {
                     let layout = self.layout(typ);
-                    let heap = Place::Reg(self.heap_alloc(layout));
-                    self.lower_expr_into(heap.deref(), init);
-                    heap
+                    let operand = self.lower_expr(init);
+                    let dest = self.new_reg(true, layout);
+                    self.store_value(Place::Reg(dest), RValue::HeapAlloc(operand, layout));
+                    Place::Reg(dest)
                 } else {
                     let reg = Place::Reg(self.new_reg_for_typ(typ));
                     self.lower_expr_into(reg.clone(), init);
@@ -196,9 +196,10 @@ impl<'a> Lowering<'a> {
                 self.push_stmt(Statement::Param { reg });
                 if self.tcx.types.is_captured(symbol) {
                     let layout = self.layout(typ);
-                    let heap = self.heap_alloc(layout);
-                    self.store_value(Place::Reg(heap).deref(), RValue::reg(reg));
-                    reg = heap;
+                    let dest = self.new_reg(true, layout);
+                    let operand = Operand::Place(Place::Reg(reg));
+                    self.store_value(Place::Reg(dest), RValue::HeapAlloc(operand, layout));
+                    reg = dest;
                 }
                 self.symbol_registers.insert(symbol, Place::Reg(reg));
             }
@@ -390,9 +391,8 @@ impl<'a> Lowering<'a> {
             ast::Expr::Alloc(e) => {
                 let typ = self.tcx.expr_types[&e];
                 let layout = self.layout(typ);
-                let heap = Place::Reg(self.heap_alloc(layout));
-                self.lower_expr_into(heap.deref(), e);
-                self.store_value(dest, RValue::place(heap));
+                let operand = self.lower_expr(e);
+                self.store_value(dest, RValue::HeapAlloc(operand, layout));
             }
             ast::Expr::Deref(e) => {
                 self.lower_expr_into(dest.deref(), e);
@@ -706,8 +706,9 @@ impl<'a> Lowering<'a> {
             | Typ::Never
             | Typ::NamedStruct(..)
             | Typ::NamedTuple(..)
-            | Typ::Tuple(..) => false,
-            Typ::String | Typ::Array(..) | Typ::Ref(..) => true,
+            | Typ::Tuple(..)
+            | Typ::Array(..) => false,
+            Typ::String | Typ::Ref(..) => true,
             Typ::Unknown(..) | Typ::TypeParam(..) => unreachable!(),
         }
     }
@@ -756,13 +757,6 @@ impl<'a> Lowering<'a> {
         let reg = self.reg_map.len() as RegId;
         self.reg_map.push(Reg { is_ref, layout });
         reg
-    }
-
-    fn heap_alloc(&mut self, layout: LayoutId) -> RegId {
-        let heap_layout = self.layouts.heap_cell(layout);
-        let heap = self.new_reg(true, heap_layout);
-        self.store_value(Place::Reg(heap), RValue::HeapAlloc(layout));
-        heap
     }
 
     fn layout(&mut self, typ: TypId) -> LayoutId {
@@ -885,7 +879,6 @@ pub struct Ir {
     pub closures: FxHashMap<ClosureId, BasicBlockId>,
     pub basic_blocks: Arena<BasicBlock>,
     pub reg_maps: FxHashMap<BasicBlockId, Vec<Reg>>,
-    pub layouts: Layouts,
 }
 
 pub struct BasicBlock {
@@ -962,7 +955,7 @@ pub enum RValue {
     F64Neg(Operand),
     I64Neg(Operand),
     String(StrId),
-    HeapAlloc(LayoutId),
+    HeapAlloc(Operand, LayoutId),
     Repeat(Operand, u32),
 }
 
@@ -1270,7 +1263,7 @@ impl<'a> Regs<'a> {
             RValue::I64Neg(operand) => self.visit_operand(operand, visitor),
             RValue::Repeat(operand, ..) => self.visit_operand(operand, visitor),
             RValue::String(..) => {}
-            RValue::HeapAlloc(..) => {}
+            RValue::HeapAlloc(operand, ..) => self.visit_operand(operand, visitor),
         }
     }
 

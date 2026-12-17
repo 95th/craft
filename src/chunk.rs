@@ -1,5 +1,4 @@
 use Opcode::*;
-use bitvec::vec::BitVec;
 use rustc_hash::FxHashMap;
 
 use crate::types::layout::LayoutId;
@@ -173,7 +172,7 @@ pub struct Reg {
 
 pub struct Code {
     code: Vec<u8>,
-    safepoints: FxHashMap<usize, BitVec>,
+    safepoints: FxHashMap<usize, Vec<u16>>,
 }
 
 impl Code {
@@ -184,7 +183,7 @@ impl Code {
         }
     }
 
-    pub fn into_parts(self) -> (Vec<u8>, FxHashMap<usize, BitVec>) {
+    pub fn into_parts(self) -> (Vec<u8>, FxHashMap<usize, Vec<u16>>) {
         (self.code, self.safepoints)
     }
 
@@ -294,9 +293,10 @@ impl Code {
         self.write_u64(value);
     }
 
-    pub fn op_heap_alloc(&mut self, dest: Reg, layout: LayoutId) {
+    pub fn op_heap_alloc(&mut self, dest: Reg, src: Reg, layout: LayoutId) {
         self.op(HeapAlloc);
         self.write_u16(dest.offset);
+        self.write_u16(src.offset);
         self.write_u32(layout.to_idx());
     }
 
@@ -449,7 +449,7 @@ impl Code {
         self.code.extend_from_slice(s.as_bytes());
     }
 
-    pub fn add_safepoint(&mut self, offset: usize, live: BitVec) {
+    pub fn add_safepoint(&mut self, offset: usize, live: Vec<u16>) {
         self.safepoints.insert(offset, live);
     }
 
@@ -488,12 +488,12 @@ impl Code {
 
 struct Disassembler<'a> {
     code: &'a [u8],
-    safepoints: &'a FxHashMap<usize, BitVec>,
+    safepoints: &'a FxHashMap<usize, Vec<u16>>,
     i: usize,
 }
 
 impl<'a> Disassembler<'a> {
-    fn new(code: &'a [u8], safepoints: &'a FxHashMap<usize, BitVec>) -> Self {
+    fn new(code: &'a [u8], safepoints: &'a FxHashMap<usize, Vec<u16>>) -> Self {
         Self {
             code,
             safepoints,
@@ -567,8 +567,9 @@ impl<'a> Disassembler<'a> {
                 }
                 HeapAlloc => {
                     let dest = self.read_u16();
+                    let src = self.read_u16();
                     let layout = self.read_u32();
-                    println!(" r{dest} = alloc(Layout={layout})");
+                    println!(" r{dest} = alloc(r{src}, layout={layout})");
                 }
                 Call => {
                     let dest = self.read_u16();
@@ -646,7 +647,7 @@ impl<'a> Disassembler<'a> {
 
         println!("-- safepoints --");
         for (i, live) in self.safepoints {
-            println!("{i} => {live}");
+            println!("{i} => {live:?}");
         }
         println!("----");
     }

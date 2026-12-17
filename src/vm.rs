@@ -1,4 +1,3 @@
-use bitvec::vec::BitVec;
 use rustc_hash::FxHashMap;
 
 use crate::{
@@ -94,7 +93,7 @@ pub struct VM {
     frame: CallFrame,
     frames: Vec<CallFrame>,
     string_pool: FxHashMap<usize, u64>,
-    safepoints: FxHashMap<usize, BitVec>,
+    safepoints: FxHashMap<usize, Vec<u16>>,
 }
 
 impl VM {
@@ -198,12 +197,14 @@ impl VM {
                 }
                 Opcode::HeapAlloc => {
                     let dest = self.frame.reg();
+                    let src = self.frame.reg();
                     let layout = self.frame.u32();
                     let layout = LayoutId::from_idx(layout);
 
                     let len = self.heap.len_of(layout);
                     self.reserve_heap(len);
-                    let obj = self.heap.alloc(layout);
+                    let src = self.frame.sp + src.0 as usize;
+                    let obj = self.heap.alloc(&self.stack[src..src + len], layout);
                     self.store(dest, obj as u64);
                 }
                 Opcode::Call => {
@@ -725,8 +726,8 @@ impl VM {
         let mut roots = Vec::new();
         let mut collect_roots = |frame: &CallFrame| {
             let ip = frame.ip as usize - self.code.as_ptr() as usize;
-            for i in self.safepoints[&ip].iter_ones() {
-                let offset = frame.sp + i;
+            for &i in self.safepoints[&ip].iter() {
+                let offset = frame.sp + i as usize;
                 let obj = read_u64(&self.stack, offset);
                 roots.push((obj, GcRoot::Stack(offset)));
             }

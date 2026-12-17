@@ -158,7 +158,8 @@ impl ConstPropagation {
                 self.rewrite_operand(operand);
             }
             ir::RValue::Repeat(operand, ..) => self.rewrite_operand(operand),
-            ir::RValue::String(..) | ir::RValue::HeapAlloc(..) => {}
+            ir::RValue::HeapAlloc(operand, ..) => self.rewrite_operand(operand),
+            ir::RValue::String(..) => {}
         }
     }
 

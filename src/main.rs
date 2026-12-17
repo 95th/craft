@@ -52,8 +52,9 @@ fn stack_safe<T>(f: impl FnOnce() -> T) -> T {
 
 fn lower_and_compile(
     source: &str,
+    layouts: &mut Layouts,
     diagnostics: &mut Diagnostics,
-) -> Result<(chunk::Code, Layouts), Error> {
+) -> Result<chunk::Code, Error> {
     let ast = &mut AstNodes::new();
     let interner = &mut StrInterner::new();
     let mut parser = Parser::new(source, ast, interner, diagnostics);
@@ -68,15 +69,15 @@ fn lower_and_compile(
     let mut captures = ClosureCapture::new(ast, &mut ty_ctx);
     captures.collect(&nodes);
 
-    let lowering = Lowering::new(ast, &mut ty_ctx);
+    let lowering = Lowering::new(ast, &mut ty_ctx, layouts);
     let mut body = lowering.lower(&nodes);
 
     ir_opt::optimize(&mut body);
 
-    let codegen = Codegen::new(&body, &mut ty_ctx, interner);
+    let codegen = Codegen::new(&body, &mut ty_ctx, layouts, interner);
     let code = codegen.generate();
 
-    Ok((code, body.layouts))
+    Ok(code)
 }
 
 fn main() {
@@ -84,8 +85,9 @@ fn main() {
 
     let start = Instant::now();
     let mut diagnostics = Diagnostics::new();
-    match lower_and_compile(source, &mut diagnostics) {
-        Ok((code, layouts)) => {
+    let mut layouts = Layouts::new();
+    match lower_and_compile(source, &mut layouts, &mut diagnostics) {
+        Ok(code) => {
             let mut vm = vm::VM::new(code, layouts);
             vm.run().expect("OK");
         }
@@ -102,10 +104,10 @@ mod tests {
 
     fn run(source: &str) -> Result<(), Error> {
         let mut diagnostics = Diagnostics::new();
-        let result = lower_and_compile(source, &mut diagnostics);
+        let mut layouts = Layouts::new();
+        let code = lower_and_compile(source, &mut layouts, &mut diagnostics);
         diagnostics.print(source);
-        let (code, layouts) = result?;
-        let mut vm = vm::VM::new(code, layouts);
+        let mut vm = vm::VM::new(code?, layouts);
         vm.run()
     }
 
@@ -1657,8 +1659,8 @@ mod tests {
             struct Outer { id: u64, inner: Inner }
             struct Pair { a: u64, b: string }
 
-            fn make(i: u64) -> Pair {
-                Pair { a: i, b: "tmp" }
+            fn make(i: u64) -> &Pair {
+                &Pair { a: i, b: "tmp" }
             }
 
             let keep = Outer { id: 7, inner: Inner { text: "deep survivor" } };
@@ -1681,9 +1683,12 @@ mod tests {
     #[test]
     fn test_huge_arrays() {
         let source = r#"
+            let x = 0;
             for (let i = 0; i < 100000; i += 1) {
-                let a = [0; i];
+                let a = [0; 100000];
+                x += a[99999];
             }
+            print(x);
         "#;
         run_ok(source);
     }
@@ -2728,6 +2733,22 @@ mod tests {
     #[test]
     fn test_index_deep_nesting_array_on_heap() {
         let source = r#"
+            struct Foo { a: [Bar; 2] }
+            struct Bar { b: &[u64; 2] }
+
+            let foo = Foo {
+                a: [Bar { b: &[1,2] }, Bar { b: &[3,4] } ]
+            };
+            print(foo.a[1].b[1]);
+            foo.a[1].b[1] = 20;
+            print(foo.a[1].b[1]);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_index_deep_nesting_array_on_heap_2() {
+        let source = r#"
             struct Foo { a: &[Bar; 2] }
             struct Bar { b: &[u64; 2] }
 
@@ -2744,6 +2765,24 @@ mod tests {
     #[test]
     fn test_index_deep_nesting_only_struct_on_heap() {
         let source = r#"
+            struct Foo { a: &Bar, b: &Bar }
+            struct Bar { b: [u64; 2] }
+
+            let foo = Foo {
+                a: &Bar { b: [1,2] },
+                b: &Bar { b: [3,4] }
+            };
+            assert(foo.a.b[1] == 2);
+            foo.a.b[1] = 20;
+            assert(foo.a.b[1] == 20);
+            assert(foo.b.b[1] == 4);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_index_deep_nesting_only_struct_on_heap_2() {
+        let source = r#"
             struct Foo { a: [&Bar; 2] }
             struct Bar { b: [u64; 2] }
 
@@ -2752,7 +2791,8 @@ mod tests {
             };
             print(foo.a[1].b[1]);
             foo.a[1].b[1] = 20;
-            print(foo.a[1].b[1]);
+            assert(foo.a[1].b[1] == 20);
+            assert(foo.a[0].b[1] == 2);
         "#;
         run_ok(source);
     }
@@ -2769,6 +2809,50 @@ mod tests {
             print(foo.a[1].b[1]);
             foo.a[1].b[1] = 20;
             print(foo.a[1].b[1]);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_heap_safepoints() {
+        let source = r#"
+            let a = &1;
+            let b = &2;
+            print(*a);
+            print(*b);
+            let c = &3;
+            print(*c);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_heap_safepoints_2() {
+        let source = r#"
+            let x = &10;
+
+            let a = *x;
+            let b = &20;
+
+            let c = *x;
+            let d = &30;
+
+            assert(a == 10);
+            assert(*b == 20);
+            assert(c == 10);
+            assert(*d == 30);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_heap_safepoints_in_struct() {
+        let source = r#"
+            struct X { a: &u64, b: &u64 }
+
+            let a = X { a: &1, b: &2 };
+            assert(*a.a == 1);
+            assert(*a.b == 2);
         "#;
         run_ok(source);
     }

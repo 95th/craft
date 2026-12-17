@@ -28,21 +28,19 @@ impl Heap {
         self.storage.can_allocate(len)
     }
 
-    pub fn alloc(&mut self, layout: LayoutId) -> usize {
-        let len = self.layouts.get(layout).size as usize;
-        self.storage.alloc(len, layout)
+    pub fn alloc(&mut self, data: &[u8], layout: LayoutId) -> usize {
+        self.storage.alloc(data, layout)
     }
 
     pub fn alloc_string(&mut self, data: &[u8]) -> usize {
         let item = self.layouts.u8();
         let array = self.layouts.array(item, data.len());
-        let obj = self.storage.alloc(data.len(), array);
-        self.data_mut(obj).copy_from_slice(data);
-        obj
+        self.storage.alloc(data, array)
     }
 
     pub fn data(&self, obj: usize) -> &[u8] {
         let header = self.storage.header(obj);
+        debug_assert!(self.layouts.get(header.layout).size > 0);
         let i = obj + HEADER_LEN;
         let len = self.layouts.get(header.layout).size as usize;
         &self.storage[i..i + len]
@@ -50,6 +48,7 @@ impl Heap {
 
     pub fn data_mut(&mut self, obj: usize) -> &mut [u8] {
         let header = self.storage.header(obj);
+        debug_assert!(self.layouts.get(header.layout).size > 0);
         let i = obj + HEADER_LEN;
         let len = self.layouts.get(header.layout).size as usize;
         &mut self.storage[i..i + len]
@@ -211,15 +210,15 @@ impl HeapStorage {
         *chunk = value.to_ne_bytes();
     }
 
-    fn alloc(&mut self, len: usize, layout: LayoutId) -> usize {
+    fn alloc(&mut self, data: &[u8], layout: LayoutId) -> usize {
         let header = ObjHeader {
             forwarded: false,
             layout,
         };
         let index = self.data.len();
-        self.data.reserve(HEADER_LEN + len);
+        self.data.reserve(HEADER_LEN + data.len());
         self.data.extend_from_slice(&header.to_data());
-        self.data.resize(index + HEADER_LEN + len, 0);
+        self.data.extend_from_slice(data);
         index
     }
 }
