@@ -76,17 +76,18 @@ impl Heap {
 
         let mut curr = 0;
         while curr < storage.len() {
+            curr += HEADER_LEN;
             let header = storage.header(curr);
 
             forward_recursively(
-                curr + HEADER_LEN,
+                curr,
                 header.layout,
                 &self.layouts,
                 &mut self.storage,
                 &mut storage,
             );
             let layout = self.layouts.get(header.layout);
-            curr += HEADER_LEN + layout.size as usize;
+            curr += layout.size as usize;
         }
 
         let needed = storage.len() + additional + HEADER_LEN;
@@ -181,10 +182,10 @@ impl HeapStorage {
             return self.forward_address(obj);
         }
 
-        let new_obj = target.len() as u64;
+        let new_obj = target.len();
         let len = layouts.get(header.layout).size as usize;
-        target.extend_from_slice(&self[obj..obj + HEADER_LEN + len]);
-        new_obj
+        target.extend_from_slice(&self[obj - HEADER_LEN..obj + len]);
+        (new_obj + HEADER_LEN) as u64
     }
 
     fn forward_address(&self, obj: usize) -> u64 {
