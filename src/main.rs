@@ -2814,6 +2814,18 @@ mod tests {
     }
 
     #[test]
+    fn test_index_deep_nesting_all_on_heap_minimize() {
+        let source = r#"
+            struct Foo<T>(T);
+
+            let foo = Foo(&10);
+            let bar = Foo(&foo);
+            print(*(*bar.0).0);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
     fn test_heap_safepoints() {
         let source = r#"
             let a = &1;

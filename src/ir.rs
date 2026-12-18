@@ -152,7 +152,7 @@ impl<'a> Lowering<'a> {
             unreachable!()
         };
         let env_layout = fields[1].layout;
-        let env_reg = self.new_reg(false, env_layout);
+        let env_reg = self.new_reg(env_layout);
         self.push_stmt(Statement::Param { reg: env_reg });
         let env = Place::Reg(env_reg);
         if let Some(captures) = self.tcx.types.closure_captures(closure) {
@@ -170,11 +170,12 @@ impl<'a> Lowering<'a> {
         match self.ast.stmts[stmt] {
             ast::Stmt::Let { init, .. } => {
                 let symbol = self.ast.stmts.value_binding(stmt);
-                let typ = self.tcx.symbol_types[&symbol];
+                let typ = self.concrete_typ(self.tcx.symbol_types[&symbol]);
                 let reg = if self.tcx.types.is_captured(symbol) {
+                    let typ = self.tcx.types.reference(typ);
                     let layout = self.layout(typ);
                     let operand = self.lower_expr(init);
-                    let dest = self.new_reg(true, layout);
+                    let dest = self.new_reg(layout);
                     self.store_value(Place::Reg(dest), RValue::HeapAlloc(operand, layout));
                     Place::Reg(dest)
                 } else {
@@ -192,8 +193,9 @@ impl<'a> Lowering<'a> {
                 let typ = self.tcx.symbol_types[&symbol];
                 self.push_stmt(Statement::Param { reg });
                 if self.tcx.types.is_captured(symbol) {
+                    let typ = self.tcx.types.reference(typ);
                     let layout = self.layout(typ);
-                    let dest = self.new_reg(true, layout);
+                    let dest = self.new_reg(layout);
                     let operand = Operand::Place(Place::Reg(reg));
                     self.store_value(Place::Reg(dest), RValue::HeapAlloc(operand, layout));
                     reg = dest;
@@ -345,7 +347,7 @@ impl<'a> Lowering<'a> {
                         LayoutKind::Scalar => self.layout(self.tcx.types.unit),
                         _ => unreachable!(),
                     };
-                    let env_reg = self.new_reg(false, env_layout);
+                    let env_reg = self.new_reg(env_layout);
 
                     let regs: Vec<_> = args.iter().map(|arg| self.new_reg_for_expr(*arg)).collect();
                     for i in 0..args.len() {
@@ -686,25 +688,6 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    fn is_ref_typ(&mut self, typ: TypId) -> bool {
-        match self.resolve_typ(typ) {
-            Typ::Unit
-            | Typ::Bool
-            | Typ::F64
-            | Typ::I64
-            | Typ::U64
-            | Typ::Fn(..)
-            | Typ::Closure(..)
-            | Typ::Never
-            | Typ::NamedStruct(..)
-            | Typ::NamedTuple(..)
-            | Typ::Tuple(..)
-            | Typ::Array(..) => false,
-            Typ::String | Typ::Ref(..) => true,
-            Typ::Unknown(..) | Typ::TypeParam(..) => unreachable!(),
-        }
-    }
-
     fn store_constant(&mut self, dest: Place, constant: Constant) {
         self.store_value(dest, RValue::Use(Operand::Constant(constant)));
     }
@@ -741,13 +724,12 @@ impl<'a> Lowering<'a> {
 
     fn new_reg_for_typ(&mut self, typ: TypId) -> RegId {
         let layout = self.layout(typ);
-        let is_ref = self.is_ref_typ(typ);
-        self.new_reg(is_ref, layout)
+        self.new_reg(layout)
     }
 
-    fn new_reg(&mut self, is_ref: bool, layout: LayoutId) -> RegId {
+    fn new_reg(&mut self, layout: LayoutId) -> RegId {
         let reg = self.reg_map.len() as RegId;
-        self.reg_map.push(Reg { is_ref, layout });
+        self.reg_map.push(Reg { layout });
         reg
     }
 
@@ -796,7 +778,6 @@ pub type FunctionId = u32;
 pub type ClosureId = u32;
 
 pub struct Reg {
-    pub is_ref: bool,
     pub layout: LayoutId,
 }
 

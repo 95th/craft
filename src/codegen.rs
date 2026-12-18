@@ -32,7 +32,6 @@ pub struct Codegen<'a> {
     stmt_idx: usize,
     curr_fn: ir::BasicBlockId,
     curr_liveness: Liveness,
-    refs: FxHashSet<Reg>,
 }
 
 impl<'a> Codegen<'a> {
@@ -59,7 +58,6 @@ impl<'a> Codegen<'a> {
             stmt_idx: 0,
             curr_fn: ir::BasicBlockId::MAX,
             curr_liveness: Liveness::default(),
-            refs: FxHashSet::default(),
         }
     }
 
@@ -455,14 +453,12 @@ impl<'a> Codegen<'a> {
                 self.string_worklist.push((*s, offset));
                 let live = self.get_live_regs();
                 self.code.add_safepoint(self.code.len(), live);
-                self.refs.insert(dest);
             }
             ir::RValue::HeapAlloc(operand, layout) => {
                 let reg = self.gen_operand(operand);
                 self.code.op_heap_alloc(dest, reg, *layout);
                 let live = self.get_live_regs();
                 self.code.add_safepoint(self.code.len(), live);
-                self.refs.insert(dest);
             }
         }
     }
@@ -772,26 +768,42 @@ impl<'a> Codegen<'a> {
     }
 
     fn get_live_regs(&mut self) -> Vec<u16> {
-        let ref_map = &self.ir.reg_maps[&self.curr_fn];
+        let reg_map = &self.ir.reg_maps[&self.curr_fn];
         let mut live = Vec::new();
-        let mut keep_refs = FxHashSet::default();
         for (i, interval) in self.curr_liveness.reg_interval.iter().enumerate() {
             if interval.start < self.stmt_idx && interval.end > self.stmt_idx {
                 let reg = self.gen_reg(i as ir::RegId);
-                if ref_map[i].is_ref {
-                    live.push(reg.offset);
-                } else {
-                    for r in self.refs.iter() {
-                        if r.offset >= reg.offset && r.offset + r.size <= reg.offset + reg.size {
-                            keep_refs.insert(*r);
-                            live.push(r.offset);
-                        }
-                    }
-                }
+                let layout = reg_map[i].layout;
+                self.for_each_ref_offset(layout, reg.offset, &mut live);
             }
         }
-        self.refs = keep_refs;
         live
+    }
+
+    fn for_each_ref_offset(&self, layout: LayoutId, offset: u16, collector: &mut Vec<u16>) {
+        let layout = self.layouts.get(layout);
+        match layout.kind {
+            LayoutKind::Scalar => {}
+            LayoutKind::Struct { ref fields } => {
+                for f in fields {
+                    self.for_each_ref_offset(f.layout, offset + f.offset as u16, collector);
+                }
+            }
+            LayoutKind::Array(element) => {
+                let element_layout = self.layouts.get(element);
+                if element_layout.size == 0 {
+                    return;
+                }
+                for i in 0..layout.size / element_layout.size {
+                    self.for_each_ref_offset(
+                        element,
+                        offset + i as u16 * element_layout.size as u16,
+                        collector,
+                    );
+                }
+            }
+            LayoutKind::Heap(..) => collector.push(offset),
+        }
     }
 
     fn gen_reg(&self, reg_id: ir::RegId) -> Reg {
