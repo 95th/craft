@@ -145,9 +145,9 @@ impl VM {
                     let len = self.frame.u16() as usize;
 
                     let obj = self.load(obj) as usize;
-                    let obj = self.heap.data_mut(obj);
+                    let obj = self.heap.data_mut(obj + offset, len);
                     let src = self.frame.sp + value.0 as usize;
-                    obj[offset..offset + len].copy_from_slice(&self.stack[src..src + len]);
+                    obj.copy_from_slice(&self.stack[src..src + len]);
                 }
                 Opcode::LoadHeap => {
                     let dest = self.frame.reg();
@@ -156,9 +156,9 @@ impl VM {
                     let len = self.frame.u16() as usize;
 
                     let obj = self.load(obj) as usize;
-                    let obj = self.heap.data(obj);
+                    let obj = self.heap.data(obj + offset, len);
                     let dst = self.frame.sp + dest.0 as usize;
-                    self.stack[dst..dst + len].copy_from_slice(&obj[offset..offset + len]);
+                    self.stack[dst..dst + len].copy_from_slice(obj);
                 }
                 Opcode::Repeat => {
                     let dest = self.frame.reg().0 as usize;
@@ -182,11 +182,11 @@ impl VM {
                 Opcode::String => {
                     let dest = self.frame.reg();
                     let index = self.frame.u64() as usize;
+                    let len = self.code[index..].first_chunk().unwrap();
+                    let len = u32::from_ne_bytes(*len) as usize;
                     let obj = if let Some(&obj) = self.string_pool.get(&index) {
                         obj
                     } else {
-                        let len = self.code[index..].first_chunk().unwrap();
-                        let len = u32::from_ne_bytes(*len) as usize;
                         self.reserve_heap(len);
                         let index = index + 4;
                         let data = &self.code[index..index + len];
@@ -194,6 +194,7 @@ impl VM {
                         obj as u64
                     };
                     self.store(dest, obj);
+                    self.store(Reg(dest.0 + 8), len as u64);
                 }
                 Opcode::HeapAlloc => {
                     let dest = self.frame.reg();
@@ -271,8 +272,10 @@ impl VM {
                 }
                 Opcode::PrintString => {
                     let reg = self.frame.reg();
-                    let value = self.load(reg);
-                    let bytes = self.heap.data(value as usize);
+                    let len = Reg(reg.0 + 8);
+                    let value = self.load(reg) as usize;
+                    let len = self.load(len) as usize;
+                    let bytes = self.heap.data(value, len);
                     let value = std::str::from_utf8(bytes).unwrap();
                     println!("{value}");
                 }

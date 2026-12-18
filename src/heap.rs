@@ -38,20 +38,12 @@ impl Heap {
         self.storage.alloc(data, array)
     }
 
-    pub fn data(&self, obj: usize) -> &[u8] {
-        let header = self.storage.header(obj);
-        debug_assert!(self.layouts.get(header.layout).size > 0);
-        let i = obj + HEADER_LEN;
-        let len = self.layouts.get(header.layout).size as usize;
-        &self.storage[i..i + len]
+    pub fn data(&self, obj: usize, len: usize) -> &[u8] {
+        &self.storage[obj..obj + len]
     }
 
-    pub fn data_mut(&mut self, obj: usize) -> &mut [u8] {
-        let header = self.storage.header(obj);
-        debug_assert!(self.layouts.get(header.layout).size > 0);
-        let i = obj + HEADER_LEN;
-        let len = self.layouts.get(header.layout).size as usize;
-        &mut self.storage[i..i + len]
+    pub fn data_mut(&mut self, obj: usize, len: usize) -> &mut [u8] {
+        &mut self.storage[obj..obj + len]
     }
 
     pub fn get_len(&self, obj: usize) -> u32 {
@@ -179,7 +171,7 @@ impl HeapStorage {
     }
 
     fn header(&self, obj: usize) -> ObjHeader {
-        let data: [u8; HEADER_LEN] = *self[obj..].first_chunk().unwrap();
+        let data: [u8; HEADER_LEN] = *self[obj - HEADER_LEN..].first_chunk().unwrap();
         ObjHeader::from_data(data)
     }
 
@@ -219,7 +211,7 @@ impl HeapStorage {
         self.data.reserve(HEADER_LEN + data.len());
         self.data.extend_from_slice(&header.to_data());
         self.data.extend_from_slice(data);
-        index
+        index + HEADER_LEN
     }
 }
 
