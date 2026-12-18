@@ -120,10 +120,7 @@ impl<'a> Lowering<'a> {
                 for (i, &typ) in t.fields.iter().enumerate() {
                     let reg = self.new_reg_for_typ(typ);
                     self.push_stmt(Statement::Param { reg });
-                    self.push_stmt(Statement::Assign {
-                        place: dest.field(i as u16),
-                        value: RValue::reg(reg),
-                    });
+                    self.store_value(dest.field(i as u16), RValue::reg(reg));
                 }
             }
             _ => unreachable!(),
@@ -297,14 +294,14 @@ impl<'a> Lowering<'a> {
                 let op = BinaryOp::from_ast_assign(op, self.resolve_typ(lhs_typ));
                 let place = self.lower_place(lhs);
                 let rhs = self.lower_expr(rhs);
-                self.push_stmt(Statement::Assign {
-                    place: place.clone(),
-                    value: RValue::Binary {
+                self.store_value(
+                    place.clone(),
+                    RValue::Binary {
                         op,
                         lhs: Operand::Place(place),
                         rhs,
                     },
-                });
+                );
             }
             ast::Expr::Not(e) => {
                 let reg = self.lower_expr(e);
@@ -372,10 +369,7 @@ impl<'a> Lowering<'a> {
             ast::Expr::ArrayRepeat { expr, len } => {
                 let expr = self.lower_expr(expr);
                 let len = self.ast.eval_len(len).unwrap();
-                self.push_stmt(Statement::Assign {
-                    place: dest,
-                    value: RValue::Repeat(expr, len),
-                });
+                self.store_value(dest, RValue::Repeat(expr, len));
             }
             ast::Expr::Struct(ref s) => {
                 let symbol = self.ast.exprs.value_binding(expr);
@@ -395,7 +389,8 @@ impl<'a> Lowering<'a> {
                 self.store_value(dest, RValue::HeapAlloc(operand, layout));
             }
             ast::Expr::Deref(e) => {
-                self.lower_expr_into(dest.deref(), e);
+                let value = self.lower_place(e);
+                self.store_value(dest, RValue::place(value.deref()));
             }
             ast::Expr::StructField { obj, name } => {
                 let obj_typ = self.tcx.expr_types[&obj];
@@ -589,10 +584,7 @@ impl<'a> Lowering<'a> {
                 let env = dest.field(1);
                 for (i, symbol) in captures.iter().enumerate() {
                     let place = self.symbol_registers[symbol].clone();
-                    self.push_stmt(Statement::Assign {
-                        place: env.field(i as u16),
-                        value: RValue::place(place),
-                    });
+                    self.store_value(env.field(i as u16), RValue::place(place));
                 }
             }
             ast::Expr::Error => unreachable!(),
