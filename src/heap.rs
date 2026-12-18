@@ -182,10 +182,12 @@ impl HeapStorage {
             return self.forward_address(obj);
         }
 
-        let new_obj = target.len();
+        let new_obj = (target.len() + HEADER_LEN) as u64;
         let len = layouts.get(header.layout).size as usize;
         target.extend_from_slice(&self[obj - HEADER_LEN..obj + len]);
-        (new_obj + HEADER_LEN) as u64
+        self[obj - HEADER_LEN] = 1;
+        self.write_u64(obj - HEADER_LEN + 1, new_obj);
+        new_obj
     }
 
     fn forward_address(&self, obj: usize) -> u64 {

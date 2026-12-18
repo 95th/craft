@@ -430,7 +430,7 @@ impl<'a> Codegen<'a> {
             ir::RValue::Use(operand) => self.gen_operand_into(operand, dest),
             ir::RValue::ArrayLength { array } => {
                 let reg = self.gen_operand(array);
-                self.code.op_get_struct_len(dest, reg);
+                self.code.op_array_len(dest, reg);
             }
             ir::RValue::Binary { op, lhs, rhs } => self.gen_binary(*op, lhs, rhs, dest),
             ir::RValue::Not(operand) => {

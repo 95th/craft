@@ -34,7 +34,7 @@ pub enum Opcode {
     Jump,
 
     // Operand_Dest + Operand_Array
-    GetStructLen,
+    ArrayLen,
 
     // No operands
     Return,
@@ -337,8 +337,8 @@ impl Code {
         self.write_i32_at(from, offset as i32);
     }
 
-    pub fn op_get_struct_len(&mut self, dest: Reg, obj: Reg) {
-        self.op(GetStructLen);
+    pub fn op_array_len(&mut self, dest: Reg, obj: Reg) {
+        self.op(ArrayLen);
         self.write_u16(dest.offset);
         self.write_u16(obj.offset);
     }
@@ -592,7 +592,7 @@ impl<'a> Disassembler<'a> {
                     let target = self.i as isize + offset;
                     println!(" {offset} (target: {target})");
                 }
-                GetStructLen => {
+                ArrayLen => {
                     let dest = self.read_u16();
                     let obj = self.read_u16();
                     println!(" r{dest} = r{obj}.length");

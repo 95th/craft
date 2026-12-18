@@ -194,7 +194,6 @@ impl VM {
                         obj as u64
                     };
                     self.store(dest, obj);
-                    self.store(Reg(dest.0 + 8), len as u64);
                 }
                 Opcode::HeapAlloc => {
                     let dest = self.frame.reg();
@@ -239,7 +238,7 @@ impl VM {
                     let offset = self.frame.i32();
                     self.frame.jump(offset);
                 }
-                Opcode::GetStructLen => {
+                Opcode::ArrayLen => {
                     let dest = self.frame.reg();
                     let obj = self.frame.reg();
                     let obj = self.load(obj) as usize;
@@ -272,9 +271,8 @@ impl VM {
                 }
                 Opcode::PrintString => {
                     let reg = self.frame.reg();
-                    let len = Reg(reg.0 + 8);
                     let value = self.load(reg) as usize;
-                    let len = self.load(len) as usize;
+                    let len = self.heap.get_len(value) as usize;
                     let bytes = self.heap.data(value, len);
                     let value = std::str::from_utf8(bytes).unwrap();
                     println!("{value}");
