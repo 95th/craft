@@ -6,7 +6,7 @@ use crate::{
     arena::{Arena, Id},
     ast,
     bind::{SymbolId, SymbolKind},
-    interner::StrId,
+    interner::{StrId, StrInterner},
     typechecker::TyCtxt,
     types::{
         Typ, TypId,
@@ -24,6 +24,7 @@ pub struct Lowering<'a> {
     ast: &'a ast::AstNodes,
     tcx: &'a mut TyCtxt,
     layouts: &'a mut Layouts,
+    interner: &'a mut StrInterner,
     basic_blocks: Arena<BasicBlock>,
     reg_map: Vec<Reg>,
     current_block: BasicBlockId,
@@ -31,18 +32,25 @@ pub struct Lowering<'a> {
     closure_worklist: VecDeque<(ast::ExprId, ClosureId)>,
     loop_contexts: Vec<LoopContext>,
     symbol_registers: FxHashMap<SymbolId, Place>,
-    return_reg: RegId,
     reg_maps: FxHashMap<BasicBlockId, Vec<Reg>>,
     fn_registry: FnRegistry,
     subst: FxHashMap<TypId, TypId>,
     next_closure_id: ClosureId,
+    param_count: u32,
 }
 
 impl<'a> Lowering<'a> {
-    pub fn new(ast: &'a ast::AstNodes, tcx: &'a mut TyCtxt, layouts: &'a mut Layouts) -> Self {
+    pub fn new(
+        ast: &'a ast::AstNodes,
+        tcx: &'a mut TyCtxt,
+        layouts: &'a mut Layouts,
+        interner: &'a mut StrInterner,
+    ) -> Self {
         Self {
             ast,
             tcx,
+            layouts,
+            interner,
             basic_blocks: Arena::new(),
             reg_map: Vec::new(),
             current_block: BasicBlockId::MAX,
@@ -50,12 +58,11 @@ impl<'a> Lowering<'a> {
             closure_worklist: VecDeque::new(),
             loop_contexts: Vec::new(),
             symbol_registers: FxHashMap::default(),
-            return_reg: RegId::MAX,
             reg_maps: FxHashMap::default(),
             fn_registry: FnRegistry::new(),
             subst: FxHashMap::default(),
             next_closure_id: 0,
-            layouts,
+            param_count: 0,
         }
     }
 
@@ -77,10 +84,21 @@ impl<'a> Lowering<'a> {
             }
             let (symbol, subst) = self.fn_registry.vec[function_id as usize].clone();
             let function = self.tcx.bcx.symbols[symbol].declaration;
+            let ast::Stmt::Fn(f) = &self.ast.stmts[function] else {
+                unreachable!()
+            };
             let entry = self.create_block();
-            functions.insert(function_id, entry);
             self.current_block = entry;
             self.subst = subst;
+            let fn_typ = self.concrete_typ(self.tcx.symbol_types[&symbol]);
+            functions.insert(
+                function_id,
+                FunctionDef {
+                    entry,
+                    typ: fn_typ,
+                    name: f.name,
+                },
+            );
             self.lower_function(function);
             self.reg_maps
                 .insert(entry, std::mem::take(&mut self.reg_map));
@@ -97,18 +115,14 @@ impl<'a> Lowering<'a> {
     }
 
     fn lower_function(&mut self, function: ast::StmtId) {
-        let symbol = self.ast.stmts.value_binding(function);
-        let typ = self.tcx.symbol_types[&symbol];
-        let Typ::Fn(typ) = self.resolve_typ(typ) else {
-            unreachable!()
-        };
-        self.return_reg = self.new_reg_for_typ(typ.ret);
+        self.param_count = 0;
         match &self.ast.stmts[function] {
             ast::Stmt::Fn(f) => {
                 for &p in f.params.iter() {
                     self.lower_stmt(p);
                 }
-                self.lower_expr_into(Place::Reg(self.return_reg), f.body);
+                let body = self.lower_expr(f.body);
+                self.set_terminator(Terminator::Return(Some(body)));
             }
             ast::Stmt::TupleStruct(..) => {
                 let symbol = self.ast.stmts.type_binding(function);
@@ -116,21 +130,30 @@ impl<'a> Lowering<'a> {
                 let Typ::NamedTuple(t) = self.tcx.types.shallow_resolve(typ).clone() else {
                     unreachable!()
                 };
-                let dest = Place::Reg(self.return_reg);
+                let dest = Place::Reg(self.new_reg_for_typ(typ, None));
                 for (i, &typ) in t.fields.iter().enumerate() {
-                    let reg = self.new_reg_for_typ(typ);
-                    self.push_stmt(Statement::Param { reg });
+                    let reg = self.new_reg_for_typ(typ, Some(i as u32));
                     self.store_value(dest.field(i as u16), RValue::reg(reg));
                 }
+                self.set_terminator(Terminator::Return(Some(Operand::Place(dest))));
             }
             _ => unreachable!(),
         }
     }
 
-    fn lower_closures(&mut self, closures: &mut FxHashMap<ClosureId, BasicBlockId>) {
+    fn lower_closures(&mut self, closures: &mut FxHashMap<ClosureId, FunctionDef>) {
         while let Some((closure_expr, closure_id)) = self.closure_worklist.pop_front() {
             let entry = self.create_block();
-            closures.insert(closure_id, entry);
+            let fn_typ = self.concrete_typ(self.tcx.expr_types[&closure_expr]);
+            let name = self.interner.intern(&format!("closure_{closure_id}"));
+            closures.insert(
+                closure_id,
+                FunctionDef {
+                    entry,
+                    typ: fn_typ,
+                    name,
+                },
+            );
             self.current_block = entry;
             self.lower_closure(closure_expr);
             self.reg_maps
@@ -140,10 +163,6 @@ impl<'a> Lowering<'a> {
 
     fn lower_closure(&mut self, closure: ast::ExprId) {
         let typ = self.tcx.expr_types[&closure];
-        let Typ::Closure(.., f) = self.resolve_typ(typ) else {
-            unreachable!()
-        };
-        self.return_reg = self.new_reg_for_typ(f.ret);
         let ast::Expr::Closure(ref c) = self.ast.exprs[closure] else {
             unreachable!();
         };
@@ -152,8 +171,8 @@ impl<'a> Lowering<'a> {
             unreachable!()
         };
         let env_layout = fields[1].layout;
-        let env_reg = self.new_reg(env_layout);
-        self.push_stmt(Statement::Param { reg: env_reg });
+        // let env_reg = self.new_reg(env_layout);
+        let env_reg = todo!();
         let env = Place::Reg(env_reg);
         if let Some(captures) = self.tcx.types.closure_captures(closure) {
             for (i, symbol) in captures.iter().enumerate() {
@@ -163,7 +182,8 @@ impl<'a> Lowering<'a> {
         for param in c.params.iter() {
             self.lower_stmt(*param);
         }
-        self.lower_expr_into(Place::Reg(self.return_reg), c.body);
+        let body = self.lower_expr(c.body);
+        self.set_terminator(Terminator::Return(Some(body)));
     }
 
     fn lower_stmt(&mut self, stmt: ast::StmtId) {
@@ -175,11 +195,11 @@ impl<'a> Lowering<'a> {
                     let typ = self.tcx.types.reference(typ);
                     let layout = self.layout(typ);
                     let operand = self.lower_expr(init);
-                    let dest = self.new_reg(layout);
+                    let dest = self.new_reg_for_typ(typ, None);
                     self.store_value(Place::Reg(dest), RValue::HeapAlloc(operand, layout));
                     Place::Reg(dest)
                 } else {
-                    let reg = Place::Reg(self.new_reg_for_typ(typ));
+                    let reg = Place::Reg(self.new_reg_for_typ(typ, None));
                     self.lower_expr_into(reg.clone(), init);
                     reg
                 };
@@ -189,13 +209,16 @@ impl<'a> Lowering<'a> {
                 self.lower_expr(expr);
             }
             ast::Stmt::Param { .. } => {
-                let (mut reg, symbol) = self.new_reg_for_decl(stmt);
+                let index = self.param_count;
+                self.param_count += 1;
+                let symbol = self.ast.stmts.value_binding(stmt);
                 let typ = self.tcx.symbol_types[&symbol];
-                self.push_stmt(Statement::Param { reg });
+                let mut reg = self.new_reg_for_typ(typ, Some(index));
+                let typ = self.tcx.symbol_types[&symbol];
                 if self.tcx.types.is_captured(symbol) {
                     let typ = self.tcx.types.reference(typ);
                     let layout = self.layout(typ);
-                    let dest = self.new_reg(layout);
+                    let dest = self.new_reg(layout, typ, None);
                     let operand = Operand::Place(Place::Reg(reg));
                     self.store_value(Place::Reg(dest), RValue::HeapAlloc(operand, layout));
                     reg = dest;
@@ -339,27 +362,23 @@ impl<'a> Lowering<'a> {
                 {
                     self.lower_struct_into(dest, args);
                 } else {
-                    let callee_layout = self.layout(self.tcx.expr_types[&callee]);
+                    let callee_typ = self.concrete_typ(self.tcx.expr_types[&callee]);
+                    let callee_layout = self.layout(callee_typ);
                     let callee = self.lower_expr(callee);
-                    let return_reg = self.new_reg_for_expr(expr);
-                    let env_layout = match &self.layouts.get(callee_layout).kind {
-                        LayoutKind::Struct { fields } => fields[1].layout,
-                        LayoutKind::Scalar => self.layout(self.tcx.types.unit),
-                        _ => unreachable!(),
-                    };
-                    let env_reg = self.new_reg(env_layout);
-
-                    let regs: Vec<_> = args.iter().map(|arg| self.new_reg_for_expr(*arg)).collect();
-                    for i in 0..args.len() {
-                        self.lower_expr_into(Place::Reg(regs[i]), args[i]);
+                    let args = args.iter().map(|x| self.lower_expr(*x)).collect();
+                    match callee {
+                        Operand::Constant(Constant::Function(f)) => {
+                            self.store_value(dest, RValue::CallDirect { function: f, args })
+                        }
+                        callee => self.store_value(
+                            dest,
+                            RValue::Call {
+                                callee,
+                                callee_typ,
+                                args,
+                            },
+                        ),
                     }
-                    self.push_stmt(Statement::Call {
-                        callee,
-                        return_reg,
-                        env_reg,
-                        args: regs,
-                    });
-                    self.store_value(dest, RValue::reg(return_reg))
                 }
             }
             ast::Expr::Array(ref values) => {
@@ -565,10 +584,8 @@ impl<'a> Lowering<'a> {
                 self.current_block = self.create_block();
             }
             ast::Expr::Return(expr) => {
-                if let Some(expr) = expr {
-                    self.lower_expr_into(Place::Reg(self.return_reg), expr);
-                }
-                self.set_terminator(Terminator::Return);
+                let expr = expr.map(|expr| self.lower_expr(expr));
+                self.set_terminator(Terminator::Return(expr));
                 self.current_block = self.create_block();
             }
             ast::Expr::Unit => {}
@@ -649,7 +666,7 @@ impl<'a> Lowering<'a> {
                         obj.field(index)
                     }
                     &Typ::Array(.., len) => {
-                        let reg = self.new_reg_for_typ(self.tcx.types.u64);
+                        let reg = self.new_reg_for_typ(self.tcx.types.u64, None);
                         self.store_constant(Place::Reg(reg), Constant::U64(len as u64));
                         Place::Reg(reg)
                     }
@@ -670,7 +687,7 @@ impl<'a> Lowering<'a> {
             }
             ast::Expr::Deref(e) => {
                 let typ = self.tcx.expr_types[&e];
-                let tmp = Place::Reg(self.new_reg_for_typ(typ));
+                let tmp = Place::Reg(self.new_reg_for_typ(typ, None));
                 self.lower_expr_into(tmp.clone(), e);
                 tmp.deref()
             }
@@ -706,30 +723,25 @@ impl<'a> Lowering<'a> {
     fn create_block(&mut self) -> BasicBlockId {
         self.basic_blocks.alloc(BasicBlock {
             statements: Vec::new(),
-            terminator: Terminator::Return,
+            terminator: Terminator::Return(None),
         })
-    }
-
-    fn new_reg_for_decl(&mut self, stmt: ast::StmtId) -> (RegId, SymbolId) {
-        let symbol = self.ast.stmts.value_binding(stmt);
-        let typ = self.tcx.symbol_types[&symbol];
-        let reg = self.new_reg_for_typ(typ);
-        (reg, symbol)
     }
 
     fn new_reg_for_expr(&mut self, expr: ast::ExprId) -> RegId {
         let typ = self.tcx.expr_types[&expr];
-        self.new_reg_for_typ(typ)
+        self.new_reg_for_typ(typ, None)
     }
 
-    fn new_reg_for_typ(&mut self, typ: TypId) -> RegId {
+    fn new_reg_for_typ(&mut self, typ: TypId, param: Option<u32>) -> RegId {
         let layout = self.layout(typ);
-        self.new_reg(layout)
+        self.new_reg(layout, typ, param)
     }
 
-    fn new_reg(&mut self, layout: LayoutId) -> RegId {
+    fn new_reg(&mut self, layout: LayoutId, typ: TypId, param: Option<u32>) -> RegId {
+        let typ = self.concrete_typ(typ);
         let reg = self.reg_map.len() as RegId;
-        self.reg_map.push(Reg { layout });
+        self.reg_map.push(Reg { layout, typ, param });
+        self.push_stmt(Statement::Def(reg));
         reg
     }
 
@@ -779,6 +791,8 @@ pub type ClosureId = u32;
 
 pub struct Reg {
     pub layout: LayoutId,
+    pub typ: TypId,
+    pub param: Option<u32>,
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -848,10 +862,17 @@ impl FnRegistry {
 
 pub struct Ir {
     pub main: BasicBlockId,
-    pub functions: FxHashMap<FunctionId, BasicBlockId>,
-    pub closures: FxHashMap<ClosureId, BasicBlockId>,
+    pub functions: FxHashMap<FunctionId, FunctionDef>,
+    pub closures: FxHashMap<ClosureId, FunctionDef>,
     pub basic_blocks: Arena<BasicBlock>,
     pub reg_maps: FxHashMap<BasicBlockId, Vec<Reg>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FunctionDef {
+    pub name: StrId,
+    pub typ: TypId,
+    pub entry: BasicBlockId,
 }
 
 pub struct BasicBlock {
@@ -883,19 +904,8 @@ impl Place {
 
 #[derive(Debug)]
 pub enum Statement {
-    Assign {
-        place: Place,
-        value: RValue,
-    },
-    Param {
-        reg: RegId,
-    },
-    Call {
-        callee: Operand,
-        env_reg: RegId,
-        return_reg: RegId,
-        args: Vec<RegId>,
-    },
+    Def(RegId),
+    Assign { place: Place, value: RValue },
     Print(Operand, TypId),
     Assert(Operand),
 }
@@ -910,7 +920,7 @@ pub enum Terminator {
         then_block: BasicBlockId,
         else_block: BasicBlockId,
     },
-    Return,
+    Return(Option<Operand>),
 }
 
 #[derive(Debug)]
@@ -930,6 +940,15 @@ pub enum RValue {
     String(StrId),
     HeapAlloc(Operand, LayoutId),
     Repeat(Operand, u32),
+    Call {
+        callee: Operand,
+        callee_typ: TypId,
+        args: Vec<Operand>,
+    },
+    CallDirect {
+        function: FunctionId,
+        args: Vec<Operand>,
+    },
 }
 
 impl RValue {
@@ -951,7 +970,7 @@ impl RValue {
             | Self::Repeat(..)
             | Self::String(..) => true,
             Self::Binary { op, .. } => !matches!(op, BinaryOp::I64Div | BinaryOp::U64Div),
-            Self::HeapAlloc(..) => false,
+            Self::HeapAlloc(..) | Self::Call { .. } | Self::CallDirect { .. } => false,
         }
     }
 }
@@ -1142,7 +1161,7 @@ impl Ir {
                 f(else_block);
             }
             Terminator::Jump { target } => f(target),
-            Terminator::Return => {}
+            Terminator::Return(..) => {}
         }
     }
 
@@ -1185,27 +1204,12 @@ pub struct Regs<'a> {
 impl<'a> Regs<'a> {
     pub fn visit_stmt(&self, stmt: &Statement, visitor: &mut impl RegVisitor) {
         match stmt {
+            Statement::Def(reg) => visitor.on_def(*reg),
             Statement::Assign { place, value } => {
                 self.visit_rvalue(value, visitor);
-                self.visit_place(place, true, visitor);
-            }
-            Statement::Param { reg } => {
-                visitor.on_def(*reg);
+                self.visit_place(place, visitor);
             }
             Statement::Print(operand, ..) => self.visit_operand(operand, visitor),
-            Statement::Call {
-                callee,
-                return_reg,
-                env_reg,
-                args,
-            } => {
-                self.visit_operand(callee, visitor);
-                for arg in args {
-                    visitor.on_use(*arg);
-                }
-                visitor.on_use(*env_reg);
-                visitor.on_def(*return_reg);
-            }
             Statement::Assert(operand) => self.visit_operand(operand, visitor),
         }
     }
@@ -1214,10 +1218,9 @@ impl<'a> Regs<'a> {
         match &self.ir.basic_blocks[block].terminator {
             Terminator::Jump { .. } => {}
             Terminator::Branch { cond, .. } => self.visit_operand(cond, visitor),
-            Terminator::Return => {
-                if self.entry != self.ir.main {
-                    // Return variable is required even though there is no explicit read.
-                    visitor.on_use(0);
+            Terminator::Return(operand) => {
+                if let Some(operand) = operand {
+                    self.visit_operand(operand, visitor);
                 }
             }
         }
@@ -1237,34 +1240,41 @@ impl<'a> Regs<'a> {
             RValue::Repeat(operand, ..) => self.visit_operand(operand, visitor),
             RValue::String(..) => {}
             RValue::HeapAlloc(operand, ..) => self.visit_operand(operand, visitor),
+            RValue::Call { callee, args, .. } => {
+                self.visit_operand(callee, visitor);
+                for arg in args {
+                    self.visit_operand(arg, visitor);
+                }
+            }
+            RValue::CallDirect { args, .. } => {
+                for arg in args {
+                    self.visit_operand(arg, visitor);
+                }
+            }
         }
     }
 
     pub fn visit_operand(&self, operand: &Operand, visitor: &mut impl RegVisitor) {
         match operand {
             Operand::Constant(..) => {}
-            Operand::Place(place) => self.visit_place(place, false, visitor),
+            Operand::Place(place) => self.visit_place(place, visitor),
         }
     }
 
-    fn visit_place(&self, place: &Place, assign: bool, visitor: &mut impl RegVisitor) {
+    fn visit_place(&self, place: &Place, visitor: &mut impl RegVisitor) {
         match place {
             Place::Reg(reg) => {
-                if assign {
-                    visitor.on_def(*reg)
-                } else {
-                    visitor.on_use(*reg);
-                }
+                visitor.on_use(*reg);
             }
             Place::Field(base, ..) => {
-                self.visit_place(base, false, visitor);
+                self.visit_place(base, visitor);
             }
             Place::Index(base, index) => {
-                self.visit_place(base, false, visitor);
+                self.visit_place(base, visitor);
                 self.visit_operand(index, visitor);
             }
             Place::Deref(place) => {
-                self.visit_place(place, false, visitor);
+                self.visit_place(place, visitor);
             }
         }
     }

@@ -3,23 +3,21 @@ mod ast;
 mod ast_visitor;
 mod bind;
 mod capture;
-mod chunk;
 mod codegen;
 mod diagnostics;
 mod heap;
 mod interner;
 mod ir;
-mod ir_opt;
 mod liveness;
 mod parser;
 mod scanner;
 mod typechecker;
 mod types;
-mod vm;
 
 use std::time::Instant;
 
 use indexmap::IndexMap;
+use inkwell::{builder::BuilderError, context::Context, support::LLVMString};
 use rustc_hash::FxBuildHasher;
 
 use crate::{
@@ -28,12 +26,25 @@ use crate::{
     typechecker::TypeChecker, types::layout::Layouts,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Error {
     Parse,
     Bind,
     TypeCheck,
+    Codegen(String),
     Runtime,
+}
+
+impl From<BuilderError> for Error {
+    fn from(value: BuilderError) -> Self {
+        Self::Codegen(value.to_string())
+    }
+}
+
+impl From<LLVMString> for Error {
+    fn from(value: LLVMString) -> Self {
+        Self::Codegen(value.to_string())
+    }
 }
 
 type FxIndexMap<K, V> = IndexMap<K, V, FxBuildHasher>;
@@ -54,7 +65,7 @@ fn lower_and_compile(
     source: &str,
     layouts: &mut Layouts,
     diagnostics: &mut Diagnostics,
-) -> Result<chunk::Code, Error> {
+) -> Result<(), Error> {
     let ast = &mut AstNodes::new();
     let interner = &mut StrInterner::new();
     let mut parser = Parser::new(source, ast, interner, diagnostics);
@@ -69,15 +80,13 @@ fn lower_and_compile(
     let mut captures = ClosureCapture::new(ast, &mut ty_ctx);
     captures.collect(&nodes);
 
-    let lowering = Lowering::new(ast, &mut ty_ctx, layouts);
-    let mut body = lowering.lower(&nodes);
+    let lowering = Lowering::new(ast, &mut ty_ctx, layouts, interner);
+    let body = lowering.lower(&nodes);
 
-    ir_opt::optimize(&mut body);
-
-    let codegen = Codegen::new(&body, &mut ty_ctx, layouts, interner);
-    let code = codegen.generate();
-
-    Ok(code)
+    let context = Context::create();
+    let codegen = Codegen::new(&body, &mut ty_ctx, layouts, interner, &context);
+    codegen.generate()?;
+    Ok(())
 }
 
 fn main() {
@@ -87,10 +96,7 @@ fn main() {
     let mut diagnostics = Diagnostics::new();
     let mut layouts = Layouts::new();
     match lower_and_compile(source, &mut layouts, &mut diagnostics) {
-        Ok(code) => {
-            let mut vm = vm::VM::new(code, layouts);
-            vm.run().expect("OK");
-        }
+        Ok(()) => {}
         Err(_) => {
             diagnostics.print(source);
         }
@@ -107,8 +113,8 @@ mod tests {
         let mut layouts = Layouts::new();
         let code = lower_and_compile(source, &mut layouts, &mut diagnostics);
         diagnostics.print(source);
-        let mut vm = vm::VM::new(code?, layouts);
-        vm.run()
+        code?;
+        Ok(())
     }
 
     fn run_ok(source: &str) {
@@ -160,7 +166,7 @@ mod tests {
                 }
                 a + b
             }
-            foo(foo(1, 2), x);
+            print(foo(foo(1, 2), x));
         "#;
         run_ok(source)
     }
@@ -182,7 +188,7 @@ mod tests {
         let source = r#"
             fn foo(x: f64) -> f64 { x + 1.0 }
             let x = 1.0;
-            1.0 + foo(x);
+            print(1.0 + foo(x));
         "#;
         run_ok(source)
     }
