@@ -183,9 +183,6 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 
     fn gen_stmt(&mut self, stmt: &ir::Statement) -> Result<(), BuilderError> {
         match stmt {
-            ir::Statement::Def(reg) => {
-                self.define_reg(*reg)?;
-            }
             ir::Statement::Assign { place, value } => {
                 let ptr = self.resolve_place(place)?;
                 let value = self.gen_rvalue(value)?;
@@ -204,8 +201,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 self.builder.build_call(func, &[value.into()], "")?;
             }
             ir::Statement::Assert(operand) => {
-                let _value = self.gen_operand(operand)?;
-                todo!()
+                let value = self.gen_operand(operand)?;
+                self.builder
+                    .build_call(self.builtin_functions["assert"], &[value.into()], "")?;
             }
         }
         Ok(())
@@ -545,14 +543,11 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     }
 
     fn gen_reg(&mut self, reg: ir::RegId) -> Result<PointerValue<'ctx>, BuilderError> {
-        Ok(self.reg_map[&reg])
-    }
-
-    fn define_reg(&mut self, reg: ir::RegId) -> Result<(), BuilderError> {
-        let r = &self.ir.reg_maps[&self.curr_fn][reg as usize];
-        if self.layouts.get(r.layout).size == 0 {
-            return Ok(());
+        if let Some(&ptr) = self.reg_map.get(&reg) {
+            return Ok(ptr);
         }
+
+        let r = &self.ir.reg_maps[&self.curr_fn][reg as usize];
         let ty = self.typ(r.typ);
         let ptr = self.builder.build_alloca(ty, "")?;
 
@@ -563,7 +558,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 
         let prev = self.reg_map.insert(reg, ptr);
         debug_assert!(prev.is_none());
-        Ok(())
+        Ok(ptr)
     }
 
     fn place_typ(&mut self, place: &ir::Place) -> BasicTypeEnum<'ctx> {
