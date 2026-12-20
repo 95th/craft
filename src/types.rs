@@ -8,7 +8,6 @@ use crate::{
     arena::{Arena, Id},
     ast::ExprId,
     bind::SymbolId,
-    capture::CaptureInfo,
     interner::StrId,
 };
 
@@ -29,7 +28,7 @@ pub enum Typ {
     NamedTuple(NamedTupleTy),
     TypeParam(SymbolId),
     Fn(FnTy),
-    Closure(ExprId, FnTy),
+    Closure(FnTy, ExprId, P<[(SymbolId, TypId)]>),
     Tuple(P<[TypId]>),
     Array(TypId, u32),
 }
@@ -73,7 +72,6 @@ pub struct TypeContext {
     arena: Arena<Typ>,
     infer: InPlaceUnificationTable<InferId>,
     interner: FxHashMap<Typ, TypId>,
-    captures: CaptureInfo,
 
     pub bool: TypId,
     pub f64: TypId,
@@ -96,7 +94,6 @@ impl TypeContext {
             arena: Arena::new(),
             infer: InPlaceUnificationTable::new(),
             interner: FxHashMap::default(),
-            captures: CaptureInfo::default(),
 
             bool: TypId::MAX,
             f64: TypId::MAX,
@@ -134,14 +131,21 @@ impl TypeContext {
         }))
     }
 
-    pub fn closure(&mut self, expr: ExprId, params: P<[TypId]>, ret: TypId) -> TypId {
+    pub fn closure(
+        &mut self,
+        expr: ExprId,
+        params: P<[TypId]>,
+        ret: TypId,
+        captures: P<[(SymbolId, TypId)]>,
+    ) -> TypId {
         self.intern(Typ::Closure(
-            expr,
             FnTy {
                 type_params: [].into(),
                 params,
                 ret,
             },
+            expr,
+            captures,
         ))
     }
 
@@ -187,18 +191,6 @@ impl TypeContext {
     pub fn fresh_int_var(&mut self) -> TypId {
         let var = self.infer.new_key(InferTy::Unknown);
         self.arena.alloc(Typ::Unknown(var, InferConstraint::Int))
-    }
-
-    pub fn capture_info_mut(&mut self) -> &mut CaptureInfo {
-        &mut self.captures
-    }
-
-    pub fn closure_captures(&self, closure: ExprId) -> Option<P<[SymbolId]>> {
-        self.captures.closures.get(&closure).cloned()
-    }
-
-    pub fn is_captured(&self, symbol: SymbolId) -> bool {
-        self.captures.all.contains(&symbol)
     }
 
     pub fn get(&self, typ: TypId) -> &Typ {
@@ -270,7 +262,7 @@ impl TypeContext {
                 self.unify_list(&a.params, &b.params);
                 self.unify(a.ret, b.ret)
             }
-            (Typ::Closure(.., a), Typ::Closure(.., b)) => {
+            (Typ::Closure(a, ..), Typ::Closure(b, ..)) => {
                 self.unify_list(&a.type_params, &b.type_params);
                 self.unify_list(&a.params, &b.params);
                 self.unify(a.ret, b.ret)
@@ -538,7 +530,7 @@ impl TypeContext {
                 buf.push_str(") -> ");
                 self.write_typ(f.ret, buf);
             }
-            Typ::Closure(expr, ..) => {
+            Typ::Closure(_, expr, _) => {
                 write!(buf, "closure:{}", expr.to_idx()).unwrap();
             }
             Typ::Unit => buf.push_str("()"),

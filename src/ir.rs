@@ -154,28 +154,31 @@ impl<'a> Lowering<'a> {
     }
 
     fn lower_closure(&mut self, closure: ast::ExprId) {
-        let typ = self.tcx.expr_types[&closure];
+        self.param_count = 0;
+        let typ = self.concrete_typ(self.tcx.expr_types[&closure]);
         let ast::Expr::Closure(ref c) = self.ast.exprs[closure] else {
             unreachable!();
         };
-        // let Layout::Struct(fields) = self.layout(typ) else {
-        //     unreachable!()
-        // };
-        // let env_layout = &fields[1];
-        // // let env_reg = self.new_reg(env_layout);
-        // let env_reg = todo!();
-        // let env = Place::Reg(env_reg);
-        // if let Some(captures) = self.tcx.types.closure_captures(closure) {
-        //     for (i, symbol) in captures.iter().enumerate() {
-        //         self.symbol_registers.insert(*symbol, env.field(i as u16));
-        //     }
-        // }
-        // for param in c.params.iter() {
-        //     self.lower_stmt(*param);
-        // }
-        // let body = self.lower_expr(c.body);
-        // self.set_terminator(Terminator::Return(Some(body)));
-        todo!()
+        let Typ::Closure(.., captures) = self.tcx.types.shallow_resolve(typ).clone() else {
+            unreachable!()
+        };
+        if !captures.is_empty() {
+            let env_typ = self
+                .tcx
+                .types
+                .tuple(captures.iter().map(|(_, t)| *t).collect());
+            let env_reg = self.new_reg(env_typ, Some(0));
+            let env = Place::Reg(env_reg);
+            for (i, (symbol, _)) in captures.iter().enumerate() {
+                self.symbol_registers.insert(*symbol, env.field(i as u16));
+            }
+            self.param_count += 1;
+        }
+        for param in c.params.iter() {
+            self.lower_stmt(*param);
+        }
+        let body = self.lower_expr(c.body);
+        self.set_terminator(Terminator::Return(Some(body)));
     }
 
     fn lower_stmt(&mut self, stmt: ast::StmtId) {
@@ -183,7 +186,7 @@ impl<'a> Lowering<'a> {
             ast::Stmt::Let { init, .. } => {
                 let symbol = self.ast.stmts.value_binding(stmt);
                 let typ = self.concrete_typ(self.tcx.symbol_types[&symbol]);
-                let reg = if self.tcx.types.is_captured(symbol) {
+                let reg = if self.tcx.captured_symbols.contains(&symbol) {
                     let typ = self.tcx.types.reference(typ);
                     let operand = self.lower_expr(init);
                     let dest = self.new_reg(typ, None);
@@ -206,7 +209,7 @@ impl<'a> Lowering<'a> {
                 let typ = self.tcx.symbol_types[&symbol];
                 let mut reg = self.new_reg(typ, Some(index));
                 let typ = self.tcx.symbol_types[&symbol];
-                if self.tcx.types.is_captured(symbol) {
+                if self.tcx.captured_symbols.contains(&symbol) {
                     let typ = self.tcx.types.reference(typ);
                     let dest = self.new_reg(typ, None);
                     let operand = Operand::Place(Place::Reg(reg));
@@ -588,14 +591,19 @@ impl<'a> Lowering<'a> {
                 self.next_closure_id += 1;
                 self.closure_worklist.push_back((expr, closure_id));
 
-                let Some(captures) = self.tcx.types.closure_captures(expr) else {
+                let typ = self.concrete_typ(self.tcx.expr_types[&expr]);
+                let Typ::Closure(.., captures) = self.tcx.types.shallow_resolve(typ).clone() else {
+                    unreachable!();
+                };
+
+                if captures.is_empty() {
                     self.store_constant(dest, Constant::Closure(closure_id));
                     return;
                 };
 
                 self.store_constant(dest.field(0), Constant::Closure(closure_id));
                 let env = dest.field(1);
-                for (i, symbol) in captures.iter().enumerate() {
+                for (i, (symbol, _)) in captures.iter().enumerate() {
                     let place = self.symbol_registers[symbol].clone();
                     self.store_value(env.field(i as u16), RValue::place(place));
                 }
@@ -610,7 +618,7 @@ impl<'a> Lowering<'a> {
         match symbol.kind {
             SymbolKind::Let | SymbolKind::Param => {
                 let place = self.symbol_registers[&symbol_id].clone();
-                if self.tcx.types.is_captured(symbol_id) {
+                if self.tcx.captured_symbols.contains(&symbol_id) {
                     Operand::Place(place.deref())
                 } else {
                     Operand::Place(place)

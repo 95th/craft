@@ -73,9 +73,6 @@ fn lower_and_compile(source: &str, diagnostics: &mut Diagnostics) -> Result<(), 
     let checker = TypeChecker::new(ast, interner, diagnostics, bind_ctx);
     let mut ty_ctx = checker.check(&nodes)?;
 
-    let mut captures = ClosureCapture::new(ast, &mut ty_ctx);
-    captures.collect(&nodes);
-
     let lowering = Lowering::new(ast, &mut ty_ctx, interner);
     let body = lowering.lower(&nodes);
 

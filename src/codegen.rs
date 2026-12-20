@@ -87,8 +87,11 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 self.gen_function(def.entry, func)?;
             }
 
-            while let Some(..) = self.closure_worklist.pop_front() {
-                todo!()
+            while let Some(closure) = self.closure_worklist.pop_front() {
+                let func = self.closure(closure);
+                self.curr_fn_value = Some(func);
+                let def = self.ir.closures[&closure];
+                self.gen_function(def.entry, func)?;
             }
         }
 
@@ -524,7 +527,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 
     fn gen_operand(&mut self, operand: &ir::Operand) -> Result<BasicValueEnum<'ctx>, BuilderError> {
         let value = match operand {
-            ir::Operand::Constant(constant) => self.gen_constant(*constant),
+            ir::Operand::Constant(constant) => self.gen_constant(*constant)?,
             ir::Operand::Place(place) => {
                 let typ = self.place_typ(place);
                 let ptr = self.gen_place(place)?;
@@ -535,8 +538,11 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         Ok(value)
     }
 
-    fn gen_constant(&mut self, constant: ir::Constant) -> BasicValueEnum<'ctx> {
-        match constant {
+    fn gen_constant(
+        &mut self,
+        constant: ir::Constant,
+    ) -> Result<BasicValueEnum<'ctx>, BuilderError> {
+        let value = match constant {
             ir::Constant::Bool(x) => self
                 .context
                 .bool_type()
@@ -548,8 +554,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             ir::Constant::Function(f) => {
                 self.function(f).as_global_value().as_pointer_value().into()
             }
-            ir::Constant::Closure(..) => todo!(),
-        }
+            ir::Constant::Closure(f) => self.closure(f).as_global_value().as_pointer_value().into(),
+        };
+        Ok(value)
     }
 
     fn basic_block(&mut self, block: ir::BasicBlockId) -> BasicBlock<'ctx> {
@@ -669,6 +676,26 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         fun
     }
 
+    fn closure(&mut self, closure: ir::ClosureId) -> FunctionValue<'ctx> {
+        if let Some(f) = self.closures.get(&closure) {
+            return *f;
+        }
+        let def = &self.ir.closures[&closure];
+        let Typ::Closure(f, ..) = self.tcx.types.shallow_resolve(def.typ).clone() else {
+            unreachable!()
+        };
+        let params: Vec<_> = f.params.iter().map(|t| self.typ(*t).into()).collect();
+        let ret = self.typ(f.ret);
+        let fn_typ = ret.fn_type(&params, false);
+        let name = self.interner.lookup(def.name);
+        let fun = self
+            .module
+            .add_function(name, fn_typ, Some(Linkage::Private));
+        self.closures.insert(closure, fun);
+        self.closure_worklist.push_back(closure);
+        fun
+    }
+
     fn typ(&mut self, typ: TypId) -> BasicTypeEnum<'ctx> {
         match self.tcx.types.shallow_resolve(typ).clone() {
             Typ::I64 | Typ::U64 => self.context.i64_type().into(),
@@ -677,15 +704,15 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             Typ::Fn(..) => self.context.ptr_type(AddressSpace::default()).into(),
             Typ::Unit | Typ::Never => self.context.struct_type(&[], false).into(),
             Typ::NamedStruct(t) => {
-                let fields: Vec<_> = t.fields.values().map(|t| self.typ(*t).into()).collect();
+                let fields: Vec<_> = t.fields.values().map(|t| self.typ(*t)).collect();
                 self.context.struct_type(&fields, false).into()
             }
             Typ::Tuple(fields) => {
-                let fields: Vec<_> = fields.iter().map(|t| self.typ(*t).into()).collect();
+                let fields: Vec<_> = fields.iter().map(|t| self.typ(*t)).collect();
                 self.context.struct_type(&fields, false).into()
             }
             Typ::NamedTuple(t) => {
-                let fields: Vec<_> = t.fields.iter().map(|t| self.typ(*t).into()).collect();
+                let fields: Vec<_> = t.fields.iter().map(|t| self.typ(*t)).collect();
                 self.context.struct_type(&fields, false).into()
             }
             Typ::Array(t, len) => self.typ(t).array_type(len).into(),
@@ -699,13 +726,27 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     false,
                 )
                 .into(),
+            Typ::Closure(.., captures) => {
+                let fn_ptr = self.context.ptr_type(AddressSpace::default());
+                if captures.is_empty() {
+                    return fn_ptr.into();
+                }
+                let env_fields: Vec<_> = captures.iter().map(|(_, t)| self.typ(*t)).collect();
+                let env_typ = self.context.struct_type(&env_fields, false);
+
+                self.context
+                    .struct_type(&[fn_ptr.into(), env_typ.into()], false)
+                    .into()
+            }
             t => todo!("{t:?}"),
         }
     }
 
     fn fn_typ(&mut self, typ: TypId) -> FunctionType<'ctx> {
-        let Typ::Fn(f) = self.tcx.types.shallow_resolve(typ).clone() else {
-            unreachable!()
+        let f = match self.tcx.types.shallow_resolve(typ).clone() {
+            Typ::Fn(f) => f,
+            Typ::Closure(f, ..) => f,
+            _ => unreachable!(),
         };
         let params: Vec<_> = f.params.iter().map(|x| self.typ(*x).into()).collect();
         let ret = self.typ(f.ret);
