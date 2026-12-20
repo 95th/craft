@@ -382,15 +382,21 @@ impl<'a> Lowering<'a> {
                 }
             }
             ast::Expr::Array(ref values) => {
-                self.lower_struct_into(dest, values);
+                for i in 0..values.len() {
+                    let index = Operand::Constant(Constant::U64(i as u64));
+                    self.lower_expr_into(dest.index(index), values[i]);
+                }
             }
             ast::Expr::Tuple(ref fields) => {
                 self.lower_struct_into(dest, fields);
             }
             ast::Expr::ArrayRepeat { expr, len } => {
-                let expr = self.lower_expr(expr);
+                let value = self.lower_expr(expr);
                 let len = self.ast.eval_len(len).unwrap();
-                self.store_value(dest, RValue::Repeat(expr, len));
+                 for i in 0..len  {
+                    let index = Operand::Constant(Constant::U64(i as u64));
+                    self.store_value(dest.index(index), RValue::Use(value.clone()));
+                }
             }
             ast::Expr::Struct(ref s) => {
                 let symbol = self.ast.exprs.value_binding(expr);
@@ -937,7 +943,6 @@ pub enum RValue {
     I64Neg(Operand),
     String(StrId),
     HeapAlloc(Operand, LayoutId),
-    Repeat(Operand, u32),
     Call {
         callee: Operand,
         callee_typ: TypId,
@@ -1199,7 +1204,6 @@ impl<'a> Regs<'a> {
             RValue::Not(operand) => self.visit_operand(operand, visitor),
             RValue::F64Neg(operand) => self.visit_operand(operand, visitor),
             RValue::I64Neg(operand) => self.visit_operand(operand, visitor),
-            RValue::Repeat(operand, ..) => self.visit_operand(operand, visitor),
             RValue::String(..) => {}
             RValue::HeapAlloc(operand, ..) => self.visit_operand(operand, visitor),
             RValue::Call { callee, args, .. } => {

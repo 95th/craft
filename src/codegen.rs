@@ -6,7 +6,7 @@ use inkwell::{
     builder::{Builder, BuilderError},
     context::Context,
     module::{Linkage, Module},
-    types::{BasicType, BasicTypeEnum, FunctionType},
+    types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType},
     values::{BasicValueEnum, FunctionValue, PointerValue},
 };
 use rustc_hash::FxHashMap;
@@ -115,6 +115,10 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             print_bool as *const () as usize,
         );
         engine.add_global_mapping(
+            &self.builtin_functions["print_obj"],
+            print_obj as *const () as usize,
+        );
+        engine.add_global_mapping(
             &self.builtin_functions["assert"],
             assert_fn as *const () as usize,
         );
@@ -185,20 +189,26 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         match stmt {
             ir::Statement::Assign { place, value } => {
                 let ptr = self.gen_place(place)?;
-                let value = self.gen_rvalue(value)?;
+                let typ = self.place_typ(place);
+                let value = self.gen_rvalue(value, typ)?;
                 self.builder.build_store(ptr, value)?;
             }
             ir::Statement::Print(operand, typ) => {
                 let value = self.gen_operand(operand)?;
-                let fn_name = match self.tcx.types.shallow_resolve(*typ) {
-                    Typ::F64 => "print_f64",
-                    Typ::I64 => "print_i64",
-                    Typ::U64 => "print_u64",
-                    Typ::Bool => "print_bool",
-                    _ => todo!(),
+                let known_print = match self.tcx.types.shallow_resolve(*typ) {
+                    Typ::F64 => Some("print_f64"),
+                    Typ::I64 => Some("print_i64"),
+                    Typ::U64 => Some("print_u64"),
+                    Typ::Bool => Some("print_bool"),
+                    _ => None,
                 };
-                let func = self.builtin_functions[fn_name];
-                self.builder.build_call(func, &[value.into()], "")?;
+                if let Some(known_print) = known_print {
+                    let func = self.builtin_functions[known_print];
+                    self.builder.build_call(func, &[value.into()], "")?;
+                } else {
+                    let func = self.builtin_functions["print_obj"];
+                    self.builder.build_call(func, &[], "")?;
+                }
             }
             ir::Statement::Assert(operand) => {
                 let value = self.gen_operand(operand)?;
@@ -209,7 +219,11 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         Ok(())
     }
 
-    fn gen_rvalue(&mut self, value: &ir::RValue) -> Result<BasicValueEnum<'ctx>, BuilderError> {
+    fn gen_rvalue(
+        &mut self,
+        value: &ir::RValue,
+        typ: BasicTypeEnum<'ctx>,
+    ) -> Result<BasicValueEnum<'ctx>, BuilderError> {
         let value = match value {
             ir::RValue::Use(operand) => self.gen_operand(operand)?,
             ir::RValue::ArrayLength { .. } => todo!(),
@@ -230,7 +244,6 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     .build_int_neg(value.into_int_value(), "")?
                     .into()
             }
-            ir::RValue::Repeat(..) => todo!(),
             ir::RValue::String(..) => todo!(),
             ir::RValue::HeapAlloc(..) => todo!(),
             ir::RValue::Call {
@@ -533,7 +546,19 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 self.builder
                     .build_struct_gep(base_typ, obj, *index as u32, "")
             }
-            ir::Place::Index(..) => todo!(),
+            ir::Place::Index(base, index) => {
+                let array = self.gen_place(base)?;
+                let index = self.gen_operand(index)?;
+                let array_typ = self.place_typ(base);
+                unsafe {
+                    self.builder.build_in_bounds_gep(
+                        array_typ,
+                        array,
+                        &[self.context.i64_type().const_zero(), index.into_int_value()],
+                        "",
+                    )
+                }
+            }
             ir::Place::Deref(..) => todo!(),
         }
     }
@@ -566,6 +591,10 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     .get_field_type_at_index(*index as u32)
                     .unwrap()
             }
+            ir::Place::Index(base, ..) => {
+                let base = self.place_typ(base);
+                base.into_array_type().get_element_type()
+            }
             _ => todo!(),
         }
     }
@@ -576,15 +605,16 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     }
 
     fn declare_builtins(&mut self) {
-        self.declare_print("print_f64", self.context.f64_type().into());
-        self.declare_print("print_i64", self.context.i64_type().into());
-        self.declare_print("print_u64", self.context.i64_type().into());
-        self.declare_print("print_bool", self.context.bool_type().into());
-        self.declare_print("assert", self.context.bool_type().into());
+        self.declare_builtin("print_f64", &[self.context.f64_type().into()]);
+        self.declare_builtin("print_i64", &[self.context.i64_type().into()]);
+        self.declare_builtin("print_u64", &[self.context.i64_type().into()]);
+        self.declare_builtin("print_bool", &[self.context.bool_type().into()]);
+        self.declare_builtin("print_obj", &[]);
+        self.declare_builtin("assert", &[self.context.bool_type().into()]);
     }
 
-    fn declare_print(&mut self, name: &'static str, arg: BasicTypeEnum<'ctx>) {
-        let typ = self.context.void_type().fn_type(&[arg.into()], false);
+    fn declare_builtin(&mut self, name: &'static str, args: &[BasicMetadataTypeEnum<'ctx>]) {
+        let typ = self.context.void_type().fn_type(args, false);
         let fun = self.module.add_function(name, typ, Some(Linkage::External));
         self.builtin_functions.insert(name, fun);
     }
@@ -628,6 +658,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 let fields: Vec<_> = t.fields.iter().map(|t| self.typ(*t).into()).collect();
                 self.context.struct_type(&fields, false).into()
             }
+            Typ::Array(t, len) => self.typ(t).array_type(len).into(),
             t => todo!("{t:?}"),
         }
     }
@@ -656,6 +687,10 @@ fn print_f64(n: f64) {
 
 fn print_bool(n: bool) {
     println!("{n}");
+}
+
+fn print_obj() {
+    println!("<object>");
 }
 
 fn assert_fn(condition: bool) {
