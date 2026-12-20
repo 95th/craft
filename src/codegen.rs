@@ -6,6 +6,8 @@ use inkwell::{
     builder::{Builder, BuilderError},
     context::Context,
     module::{Linkage, Module},
+    passes::PassBuilderOptions,
+    targets::{CodeModel, InitializationConfig, RelocMode, Target, TargetMachine},
     types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType},
     values::{BasicValueEnum, FunctionValue, PointerValue, StructValue},
 };
@@ -97,6 +99,43 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             println!("{}", self.module.to_string());
         }
         self.module.verify()?;
+
+        if cfg!(feature = "jit") {
+            self.run()
+        } else {
+            self.optimize()
+        }
+    }
+
+    fn optimize(&mut self) -> Result<(), Error> {
+        Target::initialize_native(&InitializationConfig::default())
+            .map_err(|e| Error::Codegen(e))?;
+        let triple = TargetMachine::get_default_triple();
+        let target = Target::from_triple(&triple)?;
+        let machine = target
+            .create_target_machine(
+                &triple,
+                "generic",
+                "",
+                OptimizationLevel::Default,
+                RelocMode::Default,
+                CodeModel::Default,
+            )
+            .unwrap();
+        self.module.set_triple(&triple);
+
+        let pass_options = PassBuilderOptions::create();
+        self.module
+            .run_passes("default<O2>", &machine, pass_options)?;
+
+        if cfg!(feature = "trace") {
+            println!("After opt:");
+            println!("{}", self.module.to_string());
+        }
+        Ok(())
+    }
+
+    fn run(&mut self) -> Result<(), Error> {
         let engine = self
             .module
             .create_jit_execution_engine(OptimizationLevel::Default)?;
@@ -218,7 +257,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                         self.builder.build_call(func, &[value.into()], "")?;
                     }
                     Typ::Bool => {
-                        let func = self.builtin_functions["print_u64"];
+                        let func = self.builtin_functions["print_bool"];
                         self.builder.build_call(func, &[value.into()], "")?;
                     }
                     Typ::String => {

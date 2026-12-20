@@ -4,9 +4,9 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-stress-gc = []
+jit = []
 trace = []
-default = ["trace", "stress-gc"]
+default = ["trace"]
 
 [profile.release]
 codegen-units = 1
