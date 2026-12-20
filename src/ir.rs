@@ -314,6 +314,11 @@ impl<'a> Lowering<'a> {
                 let op = BinaryOp::from_ast(op, self.resolve_typ(lhs_typ));
                 let lhs = self.lower_expr(lhs);
                 let rhs = self.lower_expr(rhs);
+                match op {
+                    BinaryOp::I64Div => self.assert_not_equal(&rhs, Constant::I64(0)),
+                    BinaryOp::U64Div => self.assert_not_equal(&rhs, Constant::U64(0)),
+                    _ => (),
+                }
                 self.store_value(dest, RValue::Binary { op, lhs, rhs });
             }
             ast::Expr::BinaryAssign { lhs, op, rhs } => {
@@ -354,7 +359,7 @@ impl<'a> Lowering<'a> {
 
                 if symbol == self.tcx.bcx.std.assert {
                     let cond = self.lower_expr(args[0]);
-                    self.lower_assert(cond);
+                    self.assert(cond);
                     return;
                 }
 
@@ -723,10 +728,23 @@ impl<'a> Lowering<'a> {
                 rhs: Operand::Constant(Constant::U64(len as u64)),
             },
         );
-        self.lower_assert(Operand::Place(Place::Reg(cond)));
+        self.assert(Operand::Place(Place::Reg(cond)));
     }
 
-    fn lower_assert(&mut self, cond: Operand) {
+    fn assert_not_equal(&mut self, value: &Operand, constant: Constant) {
+        let cond = self.new_reg_for_typ(self.tcx.types.bool, None);
+        self.store_value(
+            Place::Reg(cond),
+            RValue::Binary {
+                op: BinaryOp::NotEqual,
+                lhs: Operand::Constant(constant),
+                rhs: value.clone(),
+            },
+        );
+        self.assert(Operand::Place(Place::Reg(cond)));
+    }
+
+    fn assert(&mut self, cond: Operand) {
         let continue_block = self.create_block();
         let panic_block = self.create_block();
         self.set_terminator(Terminator::Branch {
