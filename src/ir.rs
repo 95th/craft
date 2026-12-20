@@ -352,16 +352,7 @@ impl<'a> Lowering<'a> {
 
                 if symbol == self.tcx.bcx.std.assert {
                     let cond = self.lower_expr(args[0]);
-                    let panic_block = self.create_block();
-                    let merge_block = self.create_block();
-                    self.set_terminator(Terminator::Branch {
-                        cond,
-                        then_block: merge_block,
-                        else_block: panic_block,
-                    });
-
-                    self.lower_panic(panic_block);
-                    self.current_block = merge_block;
+                    self.lower_assert(cond);
                     return;
                 }
 
@@ -452,31 +443,10 @@ impl<'a> Lowering<'a> {
                 self.store_value(dest, RValue::place(obj.field(index)));
             }
             ast::Expr::ArrayIndex { array, index } => {
-                let Typ::Array(.., len) = self.resolve_typ(self.tcx.expr_types[&array]) else {
-                    unreachable!()
-                };
-                let array = self.lower_place(array);
+                let place = self.lower_place(array);
                 let index = self.lower_expr(index);
-                let cond = self.new_reg_for_typ(self.tcx.types.bool, None);
-                self.push_stmt(Statement::Assign {
-                    place: Place::Reg(cond),
-                    value: RValue::Binary {
-                        op: BinaryOp::U64Less,
-                        lhs: index.clone(),
-                        rhs: Operand::Constant(Constant::U64(len as u64)),
-                    },
-                });
-                let ok_block = self.create_block();
-                let panic_block = self.create_block();
-                self.set_terminator(Terminator::Branch {
-                    cond: Operand::Place(Place::Reg(cond)),
-                    then_block: ok_block,
-                    else_block: panic_block,
-                });
-
-                self.lower_panic(panic_block);
-                self.current_block = ok_block;
-                self.store_value(dest, RValue::place(array.index(index)));
+                self.check_bounds(array, &index);
+                self.store_value(dest, RValue::place(place.index(index)));
             }
             ast::Expr::Block { ref stmts, expr } => {
                 for &stmt in stmts {
@@ -714,13 +684,14 @@ impl<'a> Lowering<'a> {
             }
             ast::Expr::ArrayIndex { array, index } => {
                 let mut typ = self.concrete_typ(self.tcx.expr_types[&array]);
-                let mut array = self.lower_place(array);
+                let mut place = self.lower_place(array);
                 while let &Typ::Ref(t) = self.tcx.types.shallow_resolve(typ) {
                     typ = t;
-                    array = array.deref();
+                    place = place.deref();
                 }
                 let index = self.lower_expr(index);
-                array.index(index)
+                self.check_bounds(array, &index);
+                place.index(index)
             }
             ast::Expr::Deref(e) => {
                 let typ = self.tcx.expr_types[&e];
@@ -742,10 +713,38 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    fn lower_panic(&mut self, block: BasicBlockId) {
-        self.current_block = block;
+    fn lower_panic(&mut self, block: BasicBlockId) {}
+
+    fn check_bounds(&mut self, array: ast::ExprId, index: &Operand) {
+        let Typ::Array(.., len) = self.resolve_typ(self.tcx.expr_types[&array]) else {
+            unreachable!()
+        };
+        let cond = self.new_reg_for_typ(self.tcx.types.bool, None);
+        self.push_stmt(Statement::Assign {
+            place: Place::Reg(cond),
+            value: RValue::Binary {
+                op: BinaryOp::U64Less,
+                lhs: index.clone(),
+                rhs: Operand::Constant(Constant::U64(len as u64)),
+            },
+        });
+        self.lower_assert(Operand::Place(Place::Reg(cond)));
+    }
+
+    fn lower_assert(&mut self, cond: Operand) {
+        let continue_block = self.create_block();
+        let panic_block = self.create_block();
+        self.set_terminator(Terminator::Branch {
+            cond,
+            then_block: continue_block,
+            else_block: panic_block,
+        });
+
+        self.current_block = panic_block;
         self.push_stmt(Statement::Panic);
         self.set_terminator(Terminator::Diverging);
+
+        self.current_block = continue_block;
     }
 
     fn store_constant(&mut self, dest: Place, constant: Constant) {
