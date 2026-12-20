@@ -18,13 +18,12 @@ use crate::{
     interner::{StrId, StrInterner},
     ir, jit,
     typechecker::TyCtxt,
-    types::{Typ, TypId, layout::Layouts},
+    types::{Typ, TypId},
 };
 
 pub struct Codegen<'ctx, 'a> {
     ir: &'a ir::Ir,
     tcx: &'a mut TyCtxt,
-    layouts: &'a Layouts,
     interner: &'a StrInterner,
     function_worklist: VecDeque<ir::FunctionId>,
     closure_worklist: VecDeque<ir::ClosureId>,
@@ -45,7 +44,6 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     pub fn new(
         ir: &'a ir::Ir,
         tcx: &'a mut TyCtxt,
-        layouts: &'a Layouts,
         interner: &'a StrInterner,
         context: &'ctx Context,
     ) -> Self {
@@ -54,7 +52,6 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         Self {
             ir,
             tcx,
-            layouts,
             interner,
             function_worklist: VecDeque::new(),
             closure_worklist: VecDeque::new(),

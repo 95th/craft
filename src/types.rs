@@ -1,5 +1,3 @@
-pub mod layout;
-
 use std::hash::Hash;
 
 use ena::unify::{InPlaceUnificationTable, NoError, UnifyKey, UnifyValue};
