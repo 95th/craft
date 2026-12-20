@@ -184,7 +184,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     fn gen_stmt(&mut self, stmt: &ir::Statement) -> Result<(), BuilderError> {
         match stmt {
             ir::Statement::Assign { place, value } => {
-                let ptr = self.resolve_place(place)?;
+                let ptr = self.gen_place(place)?;
                 let value = self.gen_rvalue(value)?;
                 self.builder.build_store(ptr, value)?;
             }
@@ -266,15 +266,6 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             }
         };
         Ok(value)
-    }
-
-    fn resolve_place(&mut self, place: &ir::Place) -> Result<PointerValue<'ctx>, BuilderError> {
-        match *place {
-            ir::Place::Reg(reg) => self.gen_reg(reg),
-            ir::Place::Deref(..) => todo!(),
-            ir::Place::Field(..) => todo!(),
-            ir::Place::Index(..) => todo!(),
-        }
     }
 
     fn gen_binary(
@@ -536,7 +527,12 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     fn gen_place(&mut self, place: &ir::Place) -> Result<PointerValue<'ctx>, BuilderError> {
         match place {
             ir::Place::Reg(reg) => self.gen_reg(*reg),
-            ir::Place::Field(..) => todo!(),
+            ir::Place::Field(base, index) => {
+                let obj = self.gen_place(base)?;
+                let base_typ = self.place_typ(base);
+                self.builder
+                    .build_struct_gep(base_typ, obj, *index as u32, "")
+            }
             ir::Place::Index(..) => todo!(),
             ir::Place::Deref(..) => todo!(),
         }
@@ -564,6 +560,12 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     fn place_typ(&mut self, place: &ir::Place) -> BasicTypeEnum<'ctx> {
         match place {
             ir::Place::Reg(reg) => self.reg_typ(*reg),
+            ir::Place::Field(base, index) => {
+                let base = self.place_typ(base);
+                base.into_struct_type()
+                    .get_field_type_at_index(*index as u32)
+                    .unwrap()
+            }
             _ => todo!(),
         }
     }
@@ -608,13 +610,25 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     }
 
     fn typ(&mut self, typ: TypId) -> BasicTypeEnum<'ctx> {
-        match self.tcx.types.shallow_resolve(typ) {
+        match self.tcx.types.shallow_resolve(typ).clone() {
             Typ::I64 | Typ::U64 => self.context.i64_type().into(),
             Typ::F64 => self.context.f64_type().into(),
             Typ::Bool => self.context.bool_type().into(),
             Typ::Fn(..) => self.context.ptr_type(AddressSpace::default()).into(),
             Typ::Unit => self.context.i8_type().into(),
-            _ => todo!(),
+            Typ::NamedStruct(t) => {
+                let fields: Vec<_> = t.fields.values().map(|t| self.typ(*t).into()).collect();
+                self.context.struct_type(&fields, false).into()
+            }
+            Typ::Tuple(fields) => {
+                let fields: Vec<_> = fields.iter().map(|t| self.typ(*t).into()).collect();
+                self.context.struct_type(&fields, false).into()
+            }
+            Typ::NamedTuple(t) => {
+                let fields: Vec<_> = t.fields.iter().map(|t| self.typ(*t).into()).collect();
+                self.context.struct_type(&fields, false).into()
+            }
+            t => todo!("{t:?}"),
         }
     }
 

@@ -261,7 +261,7 @@ mod tests {
             let foo = Foo {
                 a: 10.0
             };
-            bar(foo);
+            print(bar(foo));
         "#;
         run_ok(source)
     }

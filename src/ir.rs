@@ -957,20 +957,6 @@ impl RValue {
     fn place(place: Place) -> Self {
         Self::Use(Operand::Place(place))
     }
-
-    pub fn is_pure(&self) -> bool {
-        match self {
-            Self::Use(_)
-            | Self::ArrayLength { .. }
-            | Self::Not(_)
-            | Self::F64Neg(_)
-            | Self::I64Neg(_)
-            | Self::Repeat(..)
-            | Self::String(..) => true,
-            Self::Binary { op, .. } => !matches!(op, BinaryOp::I64Div | BinaryOp::U64Div),
-            Self::HeapAlloc(..) | Self::Call { .. } | Self::CallDirect { .. } => false,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -981,27 +967,6 @@ pub enum Constant {
     F64(f64),
     Function(FunctionId),
     Closure(ClosureId),
-}
-
-impl Constant {
-    pub fn layout(&self) -> Layout {
-        match self {
-            Constant::Bool(_) => Layout {
-                size: 1,
-                align: 1,
-                kind: LayoutKind::Scalar,
-            },
-            Constant::I64(_)
-            | Constant::U64(_)
-            | Constant::F64(_)
-            | Constant::Function(_)
-            | Constant::Closure(_) => Layout {
-                size: 8,
-                align: 8,
-                kind: LayoutKind::Scalar,
-            },
-        }
-    }
 }
 
 impl PartialEq for Constant {
