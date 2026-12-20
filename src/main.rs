@@ -5,6 +5,7 @@ mod bind;
 mod capture;
 mod codegen;
 mod diagnostics;
+mod heap;
 mod interner;
 mod ir;
 mod jit;
