@@ -678,7 +678,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             Typ::F64 => self.context.f64_type().into(),
             Typ::Bool => self.context.bool_type().into(),
             Typ::Fn(..) => self.context.ptr_type(AddressSpace::default()).into(),
-            Typ::Unit | Typ::Never => self.context.i8_type().into(),
+            Typ::Unit | Typ::Never => self.context.struct_type(&[], false).into(),
             Typ::NamedStruct(t) => {
                 let fields: Vec<_> = t.fields.values().map(|t| self.typ(*t).into()).collect();
                 self.context.struct_type(&fields, false).into()
