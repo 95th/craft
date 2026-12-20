@@ -360,10 +360,7 @@ impl<'a> Lowering<'a> {
                         else_block: panic_block,
                     });
 
-                    self.current_block = panic_block;
-                    self.push_stmt(Statement::Panic);
-                    self.set_terminator(Terminator::Diverging);
-
+                    self.lower_panic(panic_block);
                     self.current_block = merge_block;
                     return;
                 }
@@ -477,10 +474,7 @@ impl<'a> Lowering<'a> {
                     else_block: panic_block,
                 });
 
-                self.current_block = panic_block;
-                self.push_stmt(Statement::Panic);
-                self.set_terminator(Terminator::Diverging);
-
+                self.lower_panic(panic_block);
                 self.current_block = ok_block;
                 self.store_value(dest, RValue::place(array.index(index)));
             }
@@ -746,6 +740,12 @@ impl<'a> Lowering<'a> {
         for i in 0..fields.len() {
             self.lower_expr_into(dest.field(i as u16), fields[i]);
         }
+    }
+
+    fn lower_panic(&mut self, block: BasicBlockId) {
+        self.current_block = block;
+        self.push_stmt(Statement::Panic);
+        self.set_terminator(Terminator::Diverging);
     }
 
     fn store_constant(&mut self, dest: Place, constant: Constant) {
