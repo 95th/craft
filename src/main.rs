@@ -204,7 +204,7 @@ mod tests {
     #[test]
     fn test_tuple() {
         let source = r#"
-            let s = (1, 2, ("hello world", 20));
+            let s = (1, false, (44.0, 20));
             print(s.2.0);
         "#;
         run_ok(source);
