@@ -100,7 +100,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         }
         self.module.verify()?;
         self.optimize()?;
-        jit::run_module(&self.module)?;
+        if cfg!(feature = "jit") {
+            jit::run_module(&self.module)?;
+        }
         Ok(())
     }
 
