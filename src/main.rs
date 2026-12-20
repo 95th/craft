@@ -8,6 +8,7 @@ mod diagnostics;
 mod heap;
 mod interner;
 mod ir;
+mod jit;
 mod liveness;
 mod parser;
 mod scanner;

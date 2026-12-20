@@ -16,7 +16,7 @@ use rustc_hash::FxHashMap;
 use crate::{
     Error,
     interner::{StrId, StrInterner},
-    ir,
+    ir, jit,
     typechecker::TyCtxt,
     types::{Typ, TypId, layout::Layouts},
 };
@@ -99,12 +99,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             println!("{}", self.module.to_string());
         }
         self.module.verify()?;
-
-        if cfg!(feature = "jit") {
-            self.run()
-        } else {
-            self.optimize()
-        }
+        self.optimize()?;
+        jit::run_module(&self.module)?;
+        Ok(())
     }
 
     fn optimize(&mut self) -> Result<(), Error> {
@@ -132,45 +129,6 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             println!("After opt:");
             println!("{}", self.module.to_string());
         }
-        Ok(())
-    }
-
-    fn run(&mut self) -> Result<(), Error> {
-        let engine = self
-            .module
-            .create_jit_execution_engine(OptimizationLevel::Default)?;
-        engine.add_global_mapping(
-            &self.builtin_functions["print_u64"],
-            print_u64 as *const () as usize,
-        );
-        engine.add_global_mapping(
-            &self.builtin_functions["print_f64"],
-            print_f64 as *const () as usize,
-        );
-        engine.add_global_mapping(
-            &self.builtin_functions["print_i64"],
-            print_i64 as *const () as usize,
-        );
-        engine.add_global_mapping(
-            &self.builtin_functions["print_bool"],
-            print_bool as *const () as usize,
-        );
-        engine.add_global_mapping(
-            &self.builtin_functions["print_string"],
-            print_string as *const () as usize,
-        );
-        engine.add_global_mapping(
-            &self.builtin_functions["print_obj"],
-            print_obj as *const () as usize,
-        );
-        engine.add_global_mapping(
-            &self.builtin_functions["panic"],
-            panic_fn as *const () as usize,
-        );
-
-        type Main = unsafe extern "C" fn() -> ();
-        let f = unsafe { engine.get_function::<Main>("main").unwrap() };
-        unsafe { f.call() };
         Ok(())
     }
 
@@ -754,36 +712,4 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let ret = self.typ(f.ret);
         ret.fn_type(&params, false)
     }
-}
-
-fn print_u64(n: u64) {
-    println!("{n}");
-}
-
-fn print_i64(n: i64) {
-    println!("{n}");
-}
-
-fn print_f64(n: f64) {
-    println!("{n}");
-}
-
-fn print_bool(n: bool) {
-    println!("{n}");
-}
-
-fn print_string(ptr: *const u8, len: u64) {
-    unsafe {
-        let s = std::slice::from_raw_parts(ptr, len as usize);
-        let s = std::str::from_utf8_unchecked(s);
-        println!("{s}");
-    }
-}
-
-fn print_obj() {
-    println!("<object>");
-}
-
-fn panic_fn() {
-    panic!("Panicked.")
 }
