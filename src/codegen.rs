@@ -28,7 +28,6 @@ pub struct Codegen<'ctx, 'a> {
     closure_worklist: VecDeque<ir::ClosureId>,
     curr_fn: ir::BasicBlockId,
     curr_fn_value: Option<FunctionValue<'ctx>>,
-    curr_panic: Option<BasicBlock<'ctx>>,
     context: &'ctx Context,
     builder: Builder<'ctx>,
     module: Module<'ctx>,
@@ -61,7 +60,6 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             builder,
             module,
             curr_fn_value: None,
-            curr_panic: None,
             basic_blocks: FxHashMap::default(),
             reg_map: FxHashMap::default(),
             builtin_functions: FxHashMap::default(),
@@ -121,8 +119,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             print_obj as *const () as usize,
         );
         engine.add_global_mapping(
-            &self.builtin_functions["assert"],
-            assert_fn as *const () as usize,
+            &self.builtin_functions["panic"],
+            panic_fn as *const () as usize,
         );
 
         type Main = unsafe extern "C" fn() -> ();
@@ -139,7 +137,6 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         self.reg_map.clear();
         self.curr_fn = entry;
         self.curr_fn_value = Some(function);
-        self.set_panic_block()?;
         let blocks = self.ir.reachable_reverse_postorder(entry);
         if cfg!(feature = "trace") {
             println!("Block order for {entry:?}: {blocks:?}");
@@ -184,6 +181,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     self.builder.build_return(None)?;
                 }
             }
+            ir::Terminator::Diverging => {
+                self.builder.build_unreachable()?;
+            }
         }
         Ok(())
     }
@@ -212,10 +212,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     self.builder.build_call(func, &[], "")?;
                 }
             }
-            ir::Statement::Assert(operand) => {
-                let value = self.gen_operand(operand)?;
+            ir::Statement::Panic => {
                 self.builder
-                    .build_call(self.builtin_functions["assert"], &[value.into()], "")?;
+                    .build_call(self.builtin_functions["panic"], &[], "")?;
             }
         }
         Ok(())
@@ -370,18 +369,14 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 .builder
                 .build_int_mul(lhs.into_int_value(), rhs.into_int_value(), "")?
                 .into(),
-            ir::BinaryOp::I64Div => {
-                self.assert_non_zero(rhs)?;
-                self.builder
-                    .build_int_signed_div(lhs.into_int_value(), rhs.into_int_value(), "")?
-                    .into()
-            }
-            ir::BinaryOp::U64Div => {
-                self.assert_non_zero(rhs)?;
-                self.builder
-                    .build_int_unsigned_div(lhs.into_int_value(), rhs.into_int_value(), "")?
-                    .into()
-            }
+            ir::BinaryOp::I64Div => self
+                .builder
+                .build_int_signed_div(lhs.into_int_value(), rhs.into_int_value(), "")?
+                .into(),
+            ir::BinaryOp::U64Div => self
+                .builder
+                .build_int_unsigned_div(lhs.into_int_value(), rhs.into_int_value(), "")?
+                .into(),
             ir::BinaryOp::I64Greater => self
                 .builder
                 .build_int_compare(
@@ -485,18 +480,6 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         Ok(result)
     }
 
-    fn assert_non_zero(&mut self, value: BasicValueEnum<'ctx>) -> Result<(), BuilderError> {
-        let check_zero = self.builder.build_int_compare(
-            IntPredicate::NE,
-            value.into_int_value(),
-            self.context.i64_type().const_zero(),
-            "",
-        )?;
-        self.builder
-            .build_call(self.builtin_functions["assert"], &[check_zero.into()], "")?;
-        Ok(())
-    }
-
     fn gen_operand(&mut self, operand: &ir::Operand) -> Result<BasicValueEnum<'ctx>, BuilderError> {
         let value = match operand {
             ir::Operand::Constant(constant) => self.gen_constant(*constant),
@@ -531,23 +514,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         *self.basic_blocks.entry(block).or_insert_with(|| {
             let name = format!("block_{}", block.to_idx());
             self.context
-                .prepend_basic_block(self.curr_panic.unwrap(), &name)
+                .append_basic_block(self.curr_fn_value.unwrap(), &name)
         })
-    }
-
-    fn set_panic_block(&mut self) -> Result<(), BuilderError> {
-        let block = self
-            .context
-            .append_basic_block(self.curr_fn_value.unwrap(), "panic");
-        self.builder.position_at_end(block);
-        self.builder.build_call(
-            self.builtin_functions["assert"],
-            &[self.context.bool_type().const_zero().into()],
-            "",
-        )?;
-        self.builder.build_unreachable()?;
-        self.curr_panic = Some(block);
-        Ok(())
     }
 
     fn gen_place(&mut self, place: &ir::Place) -> Result<PointerValue<'ctx>, BuilderError> {
@@ -563,23 +531,6 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 let array = self.gen_place(base)?;
                 let index = self.gen_operand(index)?;
                 let array_typ = self.place_typ(base);
-                let ok_block = self
-                    .context
-                    .append_basic_block(self.curr_fn_value.unwrap(), "");
-                let in_bounds = self.builder.build_int_compare(
-                    IntPredicate::ULT,
-                    index.into_int_value(),
-                    self.context
-                        .i64_type()
-                        .const_int(array_typ.into_array_type().len() as u64, false),
-                    "",
-                )?;
-                self.builder.build_conditional_branch(
-                    in_bounds,
-                    ok_block,
-                    self.curr_panic.unwrap(),
-                )?;
-                self.builder.position_at_end(ok_block);
                 unsafe {
                     self.builder.build_in_bounds_gep(
                         array_typ,
@@ -640,7 +591,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         self.declare_builtin("print_u64", &[self.context.i64_type().into()]);
         self.declare_builtin("print_bool", &[self.context.bool_type().into()]);
         self.declare_builtin("print_obj", &[]);
-        self.declare_builtin("assert", &[self.context.bool_type().into()]);
+        self.declare_builtin("panic", &[]);
     }
 
     fn declare_builtin(&mut self, name: &'static str, args: &[BasicMetadataTypeEnum<'ctx>]) {
@@ -723,6 +674,6 @@ fn print_obj() {
     println!("<object>");
 }
 
-fn assert_fn(condition: bool) {
-    assert!(condition);
+fn panic_fn() {
+    panic!("Panicked.")
 }

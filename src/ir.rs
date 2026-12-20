@@ -351,8 +351,20 @@ impl<'a> Lowering<'a> {
                 }
 
                 if symbol == self.tcx.bcx.std.assert {
-                    let arg = self.lower_expr(args[0]);
-                    self.push_stmt(Statement::Assert(arg));
+                    let cond = self.lower_expr(args[0]);
+                    let panic_block = self.create_block();
+                    let merge_block = self.create_block();
+                    self.set_terminator(Terminator::Branch {
+                        cond,
+                        then_block: merge_block,
+                        else_block: panic_block,
+                    });
+
+                    self.current_block = panic_block;
+                    self.push_stmt(Statement::Panic);
+                    self.set_terminator(Terminator::Diverging);
+
+                    self.current_block = merge_block;
                     return;
                 }
 
@@ -393,7 +405,7 @@ impl<'a> Lowering<'a> {
             ast::Expr::ArrayRepeat { expr, len } => {
                 let value = self.lower_expr(expr);
                 let len = self.ast.eval_len(len).unwrap();
-                 for i in 0..len  {
+                for i in 0..len {
                     let index = Operand::Constant(Constant::U64(i as u64));
                     self.store_value(dest.index(index), RValue::Use(value.clone()));
                 }
@@ -443,8 +455,33 @@ impl<'a> Lowering<'a> {
                 self.store_value(dest, RValue::place(obj.field(index)));
             }
             ast::Expr::ArrayIndex { array, index } => {
+                let Typ::Array(.., len) = self.resolve_typ(self.tcx.expr_types[&array]) else {
+                    unreachable!()
+                };
                 let array = self.lower_place(array);
                 let index = self.lower_expr(index);
+                let cond = self.new_reg_for_typ(self.tcx.types.bool, None);
+                self.push_stmt(Statement::Assign {
+                    place: Place::Reg(cond),
+                    value: RValue::Binary {
+                        op: BinaryOp::U64Less,
+                        lhs: index.clone(),
+                        rhs: Operand::Constant(Constant::U64(len as u64)),
+                    },
+                });
+                let ok_block = self.create_block();
+                let panic_block = self.create_block();
+                self.set_terminator(Terminator::Branch {
+                    cond: Operand::Place(Place::Reg(cond)),
+                    then_block: ok_block,
+                    else_block: panic_block,
+                });
+
+                self.current_block = panic_block;
+                self.push_stmt(Statement::Panic);
+                self.set_terminator(Terminator::Diverging);
+
+                self.current_block = ok_block;
                 self.store_value(dest, RValue::place(array.index(index)));
             }
             ast::Expr::Block { ref stmts, expr } => {
@@ -911,7 +948,7 @@ impl Place {
 pub enum Statement {
     Assign { place: Place, value: RValue },
     Print(Operand, TypId),
-    Assert(Operand),
+    Panic,
 }
 
 #[derive(Debug)]
@@ -925,6 +962,7 @@ pub enum Terminator {
         else_block: BasicBlockId,
     },
     Return(Option<Operand>),
+    Diverging,
 }
 
 #[derive(Debug)]
@@ -1129,7 +1167,7 @@ impl Ir {
                 f(else_block);
             }
             Terminator::Jump { target } => f(target),
-            Terminator::Return(..) => {}
+            Terminator::Return(..) | Terminator::Diverging => {}
         }
     }
 
@@ -1177,19 +1215,19 @@ impl<'a> Regs<'a> {
                 self.visit_place(place, visitor);
             }
             Statement::Print(operand, ..) => self.visit_operand(operand, visitor),
-            Statement::Assert(operand) => self.visit_operand(operand, visitor),
+            Statement::Panic => (),
         }
     }
 
     pub fn visit_terminator(&self, block: BasicBlockId, visitor: &mut impl RegVisitor) {
         match &self.ir.basic_blocks[block].terminator {
-            Terminator::Jump { .. } => {}
             Terminator::Branch { cond, .. } => self.visit_operand(cond, visitor),
             Terminator::Return(operand) => {
                 if let Some(operand) = operand {
                     self.visit_operand(operand, visitor);
                 }
             }
+            Terminator::Jump { .. } | Terminator::Diverging => (),
         }
     }
 
