@@ -24,12 +24,13 @@ use crate::{
 pub struct Codegen<'ctx, 'a> {
     ir: &'a ir::Ir,
     tcx: &'a mut TyCtxt,
-    layouts: &'a Layouts,
     interner: &'a StrInterner,
+    layouts: Layouts,
     function_worklist: VecDeque<ir::FunctionId>,
     closure_worklist: VecDeque<ir::ClosureId>,
     curr_fn: ir::BasicBlockId,
     curr_fn_value: Option<FunctionValue<'ctx>>,
+    curr_fn_params: FxHashMap<ir::RegId, u32>,
     context: &'ctx Context,
     builder: Builder<'ctx>,
     module: Module<'ctx>,
@@ -45,7 +46,6 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     pub fn new(
         ir: &'a ir::Ir,
         tcx: &'a mut TyCtxt,
-        layouts: &'a Layouts,
         interner: &'a StrInterner,
         context: &'ctx Context,
     ) -> Self {
@@ -54,8 +54,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         Self {
             ir,
             tcx,
-            layouts,
             interner,
+            layouts: Layouts::new(),
             function_worklist: VecDeque::new(),
             closure_worklist: VecDeque::new(),
             curr_fn: ir::BasicBlockId::MAX,
@@ -63,6 +63,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             builder,
             module,
             curr_fn_value: None,
+            curr_fn_params: FxHashMap::default(),
             basic_blocks: FxHashMap::default(),
             reg_map: FxHashMap::default(),
             builtin_functions: FxHashMap::default(),
@@ -80,14 +81,20 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 
         let main_ty = self.context.void_type().fn_type(&[], false);
         let main_fn = self.module.add_function("main", main_ty, None);
-        self.gen_function(self.ir.main, main_fn)?;
+        self.curr_fn = self.ir.main;
+        self.curr_fn_value = Some(main_fn);
+        self.gen_function()?;
 
         while !self.function_worklist.is_empty() || !self.closure_worklist.is_empty() {
             while let Some(function) = self.function_worklist.pop_front() {
                 let func = self.function(function);
                 self.curr_fn_value = Some(func);
-                let def = self.ir.functions[&function];
-                self.gen_function(def.entry, func)?;
+                let def = self.ir.functions[&function].clone();
+
+                self.curr_fn = def.entry;
+                self.curr_fn_value = Some(func);
+                self.gen_function_params(&def);
+                self.gen_function()?;
             }
 
             while let Some(..) = self.closure_worklist.pop_front() {
@@ -104,6 +111,20 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             jit::run_module(&self.module)?;
         }
         Ok(())
+    }
+
+    fn gen_function_params(&mut self, def: &ir::FunctionDef) {
+        self.curr_fn_params.clear();
+        let mut index = 0;
+        for &p in def.params.iter() {
+            let typ = self.ir.reg_maps[&self.curr_fn][p as usize].typ;
+            let layout = self.layouts.layout(typ, self.tcx);
+            if layout.is_zst() {
+                continue;
+            }
+            self.curr_fn_params.insert(p, index);
+            index += 1;
+        }
     }
 
     fn optimize(&mut self) -> Result<(), Error> {
@@ -134,17 +155,11 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         Ok(())
     }
 
-    fn gen_function(
-        &mut self,
-        entry: ir::BasicBlockId,
-        function: FunctionValue<'ctx>,
-    ) -> Result<(), BuilderError> {
+    fn gen_function(&mut self) -> Result<(), BuilderError> {
         self.reg_map.clear();
-        self.curr_fn = entry;
-        self.curr_fn_value = Some(function);
-        let blocks = self.ir.reachable_reverse_postorder(entry);
+        let blocks = self.ir.reachable_reverse_postorder(self.curr_fn);
         if cfg!(feature = "trace") {
-            println!("Block order for {entry:?}: {blocks:?}");
+            println!("Block order for {:?}: {blocks:?}", self.curr_fn);
         }
         for block in blocks {
             self.gen_block(block)?;
@@ -172,7 +187,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 then_block,
                 else_block,
             } => {
-                let cond = self.gen_operand(cond)?.into_int_value();
+                let cond = self.gen_operand(cond)?.unwrap().into_int_value();
                 let then_block = self.basic_block(then_block);
                 let else_block = self.basic_block(else_block);
                 self.builder
@@ -180,8 +195,11 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             }
             ir::Terminator::Return(ref value) => {
                 if let Some(value) = value {
-                    let value = self.gen_operand(value)?;
-                    self.builder.build_return(Some(&value))?;
+                    if let Some(value) = self.gen_operand(value)? {
+                        self.builder.build_return(Some(&value))?;
+                    } else {
+                        self.builder.build_return(None)?;
+                    }
                 } else {
                     self.builder.build_return(None)?;
                 }
@@ -197,32 +215,37 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         match stmt {
             ir::Statement::Def(reg) => self.define_reg(*reg)?,
             ir::Statement::Assign { place, value } => {
-                let ptr = self.gen_place(place)?;
-                let value = self.gen_rvalue(value)?;
-                self.builder.build_store(ptr, value)?;
+                if let Some(value) = self.gen_rvalue(value)? {
+                    let ptr = self.gen_place(place)?.unwrap();
+                    self.builder.build_store(ptr, value)?;
+                }
             }
             ir::Statement::Print(operand, typ) => {
                 let value = self.gen_operand(operand)?;
                 match self.tcx.types.shallow_resolve(*typ) {
                     Typ::F64 => {
                         let func = self.builtin_functions["print_f64"];
-                        self.builder.build_call(func, &[value.into()], "")?;
+                        self.builder
+                            .build_call(func, &[value.unwrap().into()], "")?;
                     }
                     Typ::I64 => {
                         let func = self.builtin_functions["print_i64"];
-                        self.builder.build_call(func, &[value.into()], "")?;
+                        self.builder
+                            .build_call(func, &[value.unwrap().into()], "")?;
                     }
                     Typ::U64 => {
                         let func = self.builtin_functions["print_u64"];
-                        self.builder.build_call(func, &[value.into()], "")?;
+                        self.builder
+                            .build_call(func, &[value.unwrap().into()], "")?;
                     }
                     Typ::Bool => {
                         let func = self.builtin_functions["print_bool"];
-                        self.builder.build_call(func, &[value.into()], "")?;
+                        self.builder
+                            .build_call(func, &[value.unwrap().into()], "")?;
                     }
                     Typ::String => {
                         let func = self.builtin_functions["print_string"];
-                        let value = value.into_struct_value();
+                        let value = value.unwrap().into_struct_value();
                         let ptr = self.builder.build_extract_value(value, 0, "ptr").unwrap();
                         let len = self.builder.build_extract_value(value, 1, "len").unwrap();
                         self.builder
@@ -242,22 +265,25 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         Ok(())
     }
 
-    fn gen_rvalue(&mut self, value: &ir::RValue) -> Result<BasicValueEnum<'ctx>, BuilderError> {
+    fn gen_rvalue(
+        &mut self,
+        value: &ir::RValue,
+    ) -> Result<Option<BasicValueEnum<'ctx>>, BuilderError> {
         let value = match value {
-            ir::RValue::Use(operand) => self.gen_operand(operand)?,
+            ir::RValue::Use(operand) => return self.gen_operand(operand),
             ir::RValue::Binary { op, lhs, rhs } => self.gen_binary(*op, lhs, rhs)?,
             ir::RValue::Not(operand) => {
-                let value = self.gen_operand(operand)?;
+                let value = self.gen_operand(operand)?.unwrap();
                 self.builder.build_not(value.into_int_value(), "")?.into()
             }
             ir::RValue::F64Neg(operand) => {
-                let value = self.gen_operand(operand)?;
+                let value = self.gen_operand(operand)?.unwrap();
                 self.builder
                     .build_float_neg(value.into_float_value(), "")?
                     .into()
             }
             ir::RValue::I64Neg(operand) => {
-                let value = self.gen_operand(operand)?;
+                let value = self.gen_operand(operand)?.unwrap();
                 self.builder
                     .build_int_neg(value.into_int_value(), "")?
                     .into()
@@ -272,31 +298,33 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             } => {
                 let mut arg_list = Vec::new();
                 for arg in args {
-                    let arg = self.gen_operand(arg)?;
-                    arg_list.push(arg.into());
+                    if let Some(arg) = self.gen_operand(arg)? {
+                        arg_list.push(arg.into());
+                    }
                 }
                 let fun_typ = self.fn_typ(*callee_typ);
-                let func = self.gen_operand(callee)?;
+                let func = self.gen_operand(callee)?.unwrap();
                 let result = self.builder.build_indirect_call(
                     fun_typ,
                     func.into_pointer_value(),
                     &arg_list,
                     "",
                 )?;
-                result.try_as_basic_value().basic().unwrap()
+                return Ok(result.try_as_basic_value().basic());
             }
             ir::RValue::CallDirect { function, args } => {
                 let f = self.function(*function);
                 let mut arg_list = Vec::new();
                 for arg in args {
-                    let arg = self.gen_operand(arg)?;
-                    arg_list.push(arg.into());
+                    if let Some(arg) = self.gen_operand(arg)? {
+                        arg_list.push(arg.into());
+                    }
                 }
                 let result = self.builder.build_call(f, &arg_list, "")?;
-                result.try_as_basic_value().basic().unwrap()
+                return Ok(result.try_as_basic_value().basic());
             }
         };
-        Ok(value)
+        Ok(Some(value))
     }
 
     fn gen_string(&mut self, s: StrId) -> Result<StructValue<'ctx>, BuilderError> {
@@ -331,6 +359,13 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     ) -> Result<BasicValueEnum<'ctx>, BuilderError> {
         let lhs = self.gen_operand(lhs)?;
         let rhs = self.gen_operand(rhs)?;
+        let (Some(lhs), Some(rhs)) = (lhs, rhs) else {
+            return match op {
+                ir::BinaryOp::Equal => Ok(self.context.bool_type().const_int(1, false).into()),
+                ir::BinaryOp::NotEqual => Ok(self.context.bool_type().const_int(0, false).into()),
+                _ => unreachable!(),
+            };
+        };
         let result = match op {
             ir::BinaryOp::F64Add => self
                 .builder
@@ -525,17 +560,22 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         Ok(result)
     }
 
-    fn gen_operand(&mut self, operand: &ir::Operand) -> Result<BasicValueEnum<'ctx>, BuilderError> {
+    fn gen_operand(
+        &mut self,
+        operand: &ir::Operand,
+    ) -> Result<Option<BasicValueEnum<'ctx>>, BuilderError> {
         let value = match operand {
             ir::Operand::Constant(constant) => self.gen_constant(*constant),
             ir::Operand::Place(place) => {
-                let typ = self.place_typ(place);
-                let ptr = self.gen_place(place)?;
+                let Some(ptr) = self.gen_place(place)? else {
+                    return Ok(None);
+                };
+                let typ = self.gen_place_typ(place);
                 let value = self.builder.build_load(typ, ptr, "")?;
                 value.into()
             }
         };
-        Ok(value)
+        Ok(Some(value))
     }
 
     fn gen_constant(&mut self, constant: ir::Constant) -> BasicValueEnum<'ctx> {
@@ -563,42 +603,54 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         })
     }
 
-    fn gen_place(&mut self, place: &ir::Place) -> Result<PointerValue<'ctx>, BuilderError> {
+    fn gen_place(&mut self, place: &ir::Place) -> Result<Option<PointerValue<'ctx>>, BuilderError> {
         match place {
-            ir::Place::Reg(reg) => self.gen_reg(*reg),
+            ir::Place::Reg(reg) => Ok(self.gen_reg(*reg)),
             ir::Place::Field(base, index) => {
-                let obj = self.gen_place(base)?;
-                let base_typ = self.place_typ(base);
-                self.builder
-                    .build_struct_gep(base_typ, obj, *index as u32, "")
+                let Some(obj) = self.gen_place(base)? else {
+                    return Ok(None);
+                };
+                let base_typ = self.gen_place_typ(base);
+                let ptr = self
+                    .builder
+                    .build_struct_gep(base_typ, obj, *index as u32, "")?;
+                Ok(Some(ptr))
             }
             ir::Place::Index(base, index) => {
-                let array = self.gen_place(base)?;
-                let index = self.gen_operand(index)?;
-                let array_typ = self.place_typ(base);
-                unsafe {
+                let Some(array) = self.gen_place(base)? else {
+                    return Ok(None);
+                };
+                let index = self.gen_operand(index)?.unwrap();
+                let array_typ = self.gen_place_typ(base);
+                let ptr = unsafe {
                     self.builder.build_in_bounds_gep(
                         array_typ,
                         array,
                         &[self.context.i64_type().const_zero(), index.into_int_value()],
                         "",
-                    )
-                }
+                    )?
+                };
+                Ok(Some(ptr))
             }
             ir::Place::Deref(..) => todo!(),
         }
     }
 
-    fn gen_reg(&mut self, reg: ir::RegId) -> Result<PointerValue<'ctx>, BuilderError> {
-        Ok(self.reg_map[&reg])
+    fn gen_reg(&mut self, reg: ir::RegId) -> Option<PointerValue<'ctx>> {
+        self.reg_map.get(&reg).copied()
     }
 
     fn define_reg(&mut self, reg: ir::RegId) -> Result<(), BuilderError> {
-        let r = &self.ir.reg_maps[&self.curr_fn][reg as usize];
-        let ty = self.typ(r.typ);
+        let regs = self.ir.reg_maps[&self.curr_fn].clone();
+        let typ = regs[reg as usize].typ;
+        let layout = self.layouts.layout(typ, self.tcx);
+        if layout.is_zst() {
+            return Ok(());
+        }
+        let ty = self.gen_typ(typ);
         let ptr = self.builder.build_alloca(ty, "")?;
 
-        if let Some(index) = r.param {
+        if let Some(&index) = self.curr_fn_params.get(&reg) {
             let par = self.curr_fn_value.unwrap().get_nth_param(index).unwrap();
             self.builder.build_store(ptr, par)?;
         }
@@ -608,26 +660,33 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         Ok(())
     }
 
-    fn place_typ(&mut self, place: &ir::Place) -> BasicTypeEnum<'ctx> {
+    fn gen_place_typ(&mut self, place: &ir::Place) -> BasicTypeEnum<'ctx> {
+        let ir_typ = self.place_typ(place);
+        self.gen_typ(ir_typ)
+    }
+
+    fn place_typ(&mut self, place: &ir::Place) -> TypId {
         match place {
-            ir::Place::Reg(reg) => self.reg_typ(*reg),
+            ir::Place::Reg(reg) => self.ir.reg_maps[&self.curr_fn][*reg as usize].typ,
             ir::Place::Field(base, index) => {
+                let index = *index as usize;
                 let base = self.place_typ(base);
-                base.into_struct_type()
-                    .get_field_type_at_index(*index as u32)
-                    .unwrap()
+                match self.tcx.types.shallow_resolve(base) {
+                    Typ::NamedStruct(t) => *t.fields.get_index(index).unwrap().1,
+                    Typ::NamedTuple(t) => t.fields[index],
+                    Typ::Tuple(t) => t[index],
+                    _ => unreachable!(),
+                }
             }
             ir::Place::Index(base, ..) => {
                 let base = self.place_typ(base);
-                base.into_array_type().get_element_type()
+                match self.tcx.types.shallow_resolve(base) {
+                    Typ::Array(element, ..) => *element,
+                    _ => unreachable!(),
+                }
             }
             _ => todo!(),
         }
-    }
-
-    fn reg_typ(&mut self, reg: ir::RegId) -> BasicTypeEnum<'ctx> {
-        let typ = self.ir.reg_maps[&self.curr_fn][reg as usize].typ;
-        self.typ(typ)
     }
 
     fn declare_builtins(&mut self) {
@@ -657,12 +716,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             return *f;
         }
         let def = &self.ir.functions[&function];
-        let Typ::Fn(f) = self.tcx.types.shallow_resolve(def.typ).clone() else {
-            unreachable!()
-        };
-        let params: Vec<_> = f.params.iter().map(|t| self.typ(*t).into()).collect();
-        let ret = self.typ(f.ret);
-        let fn_typ = ret.fn_type(&params, false);
+        let fn_typ = self.fn_typ(def.typ);
         let name = self.interner.lookup(def.name);
         let fun = self
             .module
@@ -672,26 +726,25 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         fun
     }
 
-    fn typ(&mut self, typ: TypId) -> BasicTypeEnum<'ctx> {
+    fn gen_typ(&mut self, typ: TypId) -> BasicTypeEnum<'ctx> {
         match self.tcx.types.shallow_resolve(typ).clone() {
             Typ::I64 | Typ::U64 => self.context.i64_type().into(),
             Typ::F64 => self.context.f64_type().into(),
             Typ::Bool => self.context.bool_type().into(),
             Typ::Fn(..) => self.context.ptr_type(AddressSpace::default()).into(),
-            Typ::Unit | Typ::Never => self.context.i8_type().into(),
             Typ::NamedStruct(t) => {
-                let fields: Vec<_> = t.fields.values().map(|t| self.typ(*t).into()).collect();
+                let fields: Vec<_> = t.fields.values().map(|t| self.gen_typ(*t).into()).collect();
                 self.context.struct_type(&fields, false).into()
             }
             Typ::Tuple(fields) => {
-                let fields: Vec<_> = fields.iter().map(|t| self.typ(*t).into()).collect();
+                let fields: Vec<_> = fields.iter().map(|t| self.gen_typ(*t).into()).collect();
                 self.context.struct_type(&fields, false).into()
             }
             Typ::NamedTuple(t) => {
-                let fields: Vec<_> = t.fields.iter().map(|t| self.typ(*t).into()).collect();
+                let fields: Vec<_> = t.fields.iter().map(|t| self.gen_typ(*t).into()).collect();
                 self.context.struct_type(&fields, false).into()
             }
-            Typ::Array(t, len) => self.typ(t).array_type(len).into(),
+            Typ::Array(t, len) => self.gen_typ(t).array_type(len).into(),
             Typ::String => self
                 .context
                 .struct_type(
@@ -702,6 +755,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     false,
                 )
                 .into(),
+            Typ::Unit | Typ::Never => unreachable!(),
             t => todo!("{t:?}"),
         }
     }
@@ -710,8 +764,21 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let Typ::Fn(f) = self.tcx.types.shallow_resolve(typ).clone() else {
             unreachable!()
         };
-        let params: Vec<_> = f.params.iter().map(|x| self.typ(*x).into()).collect();
-        let ret = self.typ(f.ret);
-        ret.fn_type(&params, false)
+        let mut params = Vec::new();
+        for t in f.params.iter() {
+            let layout = self.layouts.layout(*t, self.tcx);
+            if layout.is_zst() {
+                continue;
+            }
+            let t = self.gen_typ(*t);
+            params.push(t.into());
+        }
+        let ret_layout = self.layouts.layout(f.ret, self.tcx);
+        if ret_layout.is_zst() {
+            self.context.void_type().fn_type(&params, false)
+        } else {
+            let ret = self.gen_typ(f.ret);
+            ret.fn_type(&params, false)
+        }
     }
 }
