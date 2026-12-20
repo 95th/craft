@@ -223,7 +223,6 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     fn gen_rvalue(&mut self, value: &ir::RValue) -> Result<BasicValueEnum<'ctx>, BuilderError> {
         let value = match value {
             ir::RValue::Use(operand) => self.gen_operand(operand)?,
-            ir::RValue::ArrayLength { .. } => todo!(),
             ir::RValue::Binary { op, lhs, rhs } => self.gen_binary(*op, lhs, rhs)?,
             ir::RValue::Not(operand) => {
                 let value = self.gen_operand(operand)?;

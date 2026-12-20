@@ -427,13 +427,8 @@ impl<'a> Lowering<'a> {
                         let index = t.fields.get_index_of(&name).unwrap();
                         self.store_value(dest, RValue::place(place.field(index as u16)));
                     }
-                    Typ::Array(..) => {
-                        self.store_value(
-                            dest,
-                            RValue::ArrayLength {
-                                array: Operand::Place(place),
-                            },
-                        );
+                    Typ::Array(.., len) => {
+                        self.store_constant(dest, Constant::U64(len as u64));
                     }
                     _ => unreachable!(),
                 }
@@ -713,21 +708,19 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    fn lower_panic(&mut self, block: BasicBlockId) {}
-
     fn check_bounds(&mut self, array: ast::ExprId, index: &Operand) {
         let Typ::Array(.., len) = self.resolve_typ(self.tcx.expr_types[&array]) else {
             unreachable!()
         };
         let cond = self.new_reg_for_typ(self.tcx.types.bool, None);
-        self.push_stmt(Statement::Assign {
-            place: Place::Reg(cond),
-            value: RValue::Binary {
+        self.store_value(
+            Place::Reg(cond),
+            RValue::Binary {
                 op: BinaryOp::U64Less,
                 lhs: index.clone(),
                 rhs: Operand::Constant(Constant::U64(len as u64)),
             },
-        });
+        );
         self.lower_assert(Operand::Place(Place::Reg(cond)));
     }
 
@@ -967,9 +960,6 @@ pub enum Terminator {
 #[derive(Debug)]
 pub enum RValue {
     Use(Operand),
-    ArrayLength {
-        array: Operand,
-    },
     Binary {
         op: BinaryOp,
         lhs: Operand,
@@ -1233,7 +1223,6 @@ impl<'a> Regs<'a> {
     pub fn visit_rvalue(&self, value: &RValue, visitor: &mut impl RegVisitor) {
         match value {
             RValue::Use(operand) => self.visit_operand(operand, visitor),
-            RValue::ArrayLength { array } => self.visit_operand(array, visitor),
             RValue::Binary { lhs, rhs, .. } => {
                 self.visit_operand(lhs, visitor);
                 self.visit_operand(rhs, visitor);
