@@ -8,10 +8,7 @@ use crate::{
     bind::{SymbolId, SymbolKind},
     interner::{StrId, StrInterner},
     typechecker::TyCtxt,
-    types::{
-        Typ, TypId,
-        layout::{Layout, LayoutCtxt, LayoutId, LayoutKind, Layouts},
-    },
+    types::{Typ, TypId},
 };
 
 #[derive(Clone, Copy)]
@@ -23,7 +20,6 @@ struct LoopContext {
 pub struct Lowering<'a> {
     ast: &'a ast::AstNodes,
     tcx: &'a mut TyCtxt,
-    layouts: &'a mut Layouts,
     interner: &'a mut StrInterner,
     basic_blocks: Arena<BasicBlock>,
     reg_map: Vec<Reg>,
@@ -40,16 +36,10 @@ pub struct Lowering<'a> {
 }
 
 impl<'a> Lowering<'a> {
-    pub fn new(
-        ast: &'a ast::AstNodes,
-        tcx: &'a mut TyCtxt,
-        layouts: &'a mut Layouts,
-        interner: &'a mut StrInterner,
-    ) -> Self {
+    pub fn new(ast: &'a ast::AstNodes, tcx: &'a mut TyCtxt, interner: &'a mut StrInterner) -> Self {
         Self {
             ast,
             tcx,
-            layouts,
             interner,
             basic_blocks: Arena::new(),
             reg_map: Vec::new(),
@@ -132,9 +122,9 @@ impl<'a> Lowering<'a> {
                 let Typ::NamedTuple(t) = self.tcx.types.shallow_resolve(typ).clone() else {
                     unreachable!()
                 };
-                let dest = Place::Reg(self.new_reg_for_typ(typ, None));
+                let dest = Place::Reg(self.new_reg(typ, None));
                 for (i, &typ) in t.fields.iter().enumerate() {
-                    let reg = self.new_reg_for_typ(typ, Some(i as u32));
+                    let reg = self.new_reg(typ, Some(i as u32));
                     self.store_value(dest.field(i as u16), RValue::reg(reg));
                 }
                 self.set_terminator(Terminator::Return(Some(Operand::Place(dest))));
@@ -168,24 +158,24 @@ impl<'a> Lowering<'a> {
         let ast::Expr::Closure(ref c) = self.ast.exprs[closure] else {
             unreachable!();
         };
-        let closure_layout = self.layout(typ);
-        let LayoutKind::Struct { fields } = &self.layouts.get(closure_layout).kind else {
-            unreachable!()
-        };
-        let env_layout = fields[1].layout;
-        // let env_reg = self.new_reg(env_layout);
-        let env_reg = todo!();
-        let env = Place::Reg(env_reg);
-        if let Some(captures) = self.tcx.types.closure_captures(closure) {
-            for (i, symbol) in captures.iter().enumerate() {
-                self.symbol_registers.insert(*symbol, env.field(i as u16));
-            }
-        }
-        for param in c.params.iter() {
-            self.lower_stmt(*param);
-        }
-        let body = self.lower_expr(c.body);
-        self.set_terminator(Terminator::Return(Some(body)));
+        // let Layout::Struct(fields) = self.layout(typ) else {
+        //     unreachable!()
+        // };
+        // let env_layout = &fields[1];
+        // // let env_reg = self.new_reg(env_layout);
+        // let env_reg = todo!();
+        // let env = Place::Reg(env_reg);
+        // if let Some(captures) = self.tcx.types.closure_captures(closure) {
+        //     for (i, symbol) in captures.iter().enumerate() {
+        //         self.symbol_registers.insert(*symbol, env.field(i as u16));
+        //     }
+        // }
+        // for param in c.params.iter() {
+        //     self.lower_stmt(*param);
+        // }
+        // let body = self.lower_expr(c.body);
+        // self.set_terminator(Terminator::Return(Some(body)));
+        todo!()
     }
 
     fn lower_stmt(&mut self, stmt: ast::StmtId) {
@@ -195,13 +185,12 @@ impl<'a> Lowering<'a> {
                 let typ = self.concrete_typ(self.tcx.symbol_types[&symbol]);
                 let reg = if self.tcx.types.is_captured(symbol) {
                     let typ = self.tcx.types.reference(typ);
-                    let layout = self.layout(typ);
                     let operand = self.lower_expr(init);
-                    let dest = self.new_reg_for_typ(typ, None);
-                    self.store_value(Place::Reg(dest), RValue::HeapAlloc(operand, layout));
+                    let dest = self.new_reg(typ, None);
+                    self.store_value(Place::Reg(dest), RValue::HeapAlloc(operand));
                     Place::Reg(dest)
                 } else {
-                    let reg = Place::Reg(self.new_reg_for_typ(typ, None));
+                    let reg = Place::Reg(self.new_reg(typ, None));
                     self.lower_expr_into(reg.clone(), init);
                     reg
                 };
@@ -215,14 +204,13 @@ impl<'a> Lowering<'a> {
                 self.param_count += 1;
                 let symbol = self.ast.stmts.value_binding(stmt);
                 let typ = self.tcx.symbol_types[&symbol];
-                let mut reg = self.new_reg_for_typ(typ, Some(index));
+                let mut reg = self.new_reg(typ, Some(index));
                 let typ = self.tcx.symbol_types[&symbol];
                 if self.tcx.types.is_captured(symbol) {
                     let typ = self.tcx.types.reference(typ);
-                    let layout = self.layout(typ);
-                    let dest = self.new_reg(layout, typ, None);
+                    let dest = self.new_reg(typ, None);
                     let operand = Operand::Place(Place::Reg(reg));
-                    self.store_value(Place::Reg(dest), RValue::HeapAlloc(operand, layout));
+                    self.store_value(Place::Reg(dest), RValue::HeapAlloc(operand));
                     reg = dest;
                 }
                 self.symbol_registers.insert(symbol, Place::Reg(reg));
@@ -370,7 +358,6 @@ impl<'a> Lowering<'a> {
                     self.lower_struct_into(dest, args);
                 } else {
                     let callee_typ = self.concrete_typ(self.tcx.expr_types[&callee]);
-                    let callee_layout = self.layout(callee_typ);
                     let callee = self.lower_expr(callee);
                     let args = args.iter().map(|x| self.lower_expr(*x)).collect();
                     match callee {
@@ -417,10 +404,8 @@ impl<'a> Lowering<'a> {
                 }
             }
             ast::Expr::Alloc(e) => {
-                let typ = self.tcx.expr_types[&e];
-                let layout = self.layout(typ);
                 let operand = self.lower_expr(e);
-                self.store_value(dest, RValue::HeapAlloc(operand, layout));
+                self.store_value(dest, RValue::HeapAlloc(operand));
             }
             ast::Expr::Deref(e) => {
                 let value = self.lower_place(e);
@@ -675,7 +660,7 @@ impl<'a> Lowering<'a> {
                         obj.field(index)
                     }
                     &Typ::Array(.., len) => {
-                        let reg = self.new_reg_for_typ(self.tcx.types.u64, None);
+                        let reg = self.new_reg(self.tcx.types.u64, None);
                         self.store_constant(Place::Reg(reg), Constant::U64(len as u64));
                         Place::Reg(reg)
                     }
@@ -697,7 +682,7 @@ impl<'a> Lowering<'a> {
             }
             ast::Expr::Deref(e) => {
                 let typ = self.tcx.expr_types[&e];
-                let tmp = Place::Reg(self.new_reg_for_typ(typ, None));
+                let tmp = Place::Reg(self.new_reg(typ, None));
                 self.lower_expr_into(tmp.clone(), e);
                 tmp.deref()
             }
@@ -719,7 +704,7 @@ impl<'a> Lowering<'a> {
         let Typ::Array(.., len) = self.resolve_typ(self.tcx.expr_types[&array]) else {
             unreachable!()
         };
-        let cond = self.new_reg_for_typ(self.tcx.types.bool, None);
+        let cond = self.new_reg(self.tcx.types.bool, None);
         self.store_value(
             Place::Reg(cond),
             RValue::Binary {
@@ -732,7 +717,7 @@ impl<'a> Lowering<'a> {
     }
 
     fn assert_not_equal(&mut self, value: &Operand, constant: Constant) {
-        let cond = self.new_reg_for_typ(self.tcx.types.bool, None);
+        let cond = self.new_reg(self.tcx.types.bool, None);
         self.store_value(
             Place::Reg(cond),
             RValue::Binary {
@@ -784,29 +769,15 @@ impl<'a> Lowering<'a> {
 
     fn new_reg_for_expr(&mut self, expr: ast::ExprId) -> RegId {
         let typ = self.tcx.expr_types[&expr];
-        self.new_reg_for_typ(typ, None)
+        self.new_reg(typ, None)
     }
 
-    fn new_reg_for_typ(&mut self, typ: TypId, param: Option<u32>) -> RegId {
-        let layout = self.layout(typ);
-        self.new_reg(layout, typ, param)
-    }
-
-    fn new_reg(&mut self, layout: LayoutId, typ: TypId, param: Option<u32>) -> RegId {
+    fn new_reg(&mut self, typ: TypId, param: Option<u32>) -> RegId {
         let typ = self.concrete_typ(typ);
         let reg = self.reg_map.len() as RegId;
-        self.reg_map.push(Reg { layout, typ, param });
+        self.reg_map.push(Reg { typ, param });
         self.push_stmt(Statement::Def(reg));
         reg
-    }
-
-    fn layout(&mut self, typ: TypId) -> LayoutId {
-        let typ = self.concrete_typ(typ);
-        let cx = &mut LayoutCtxt {
-            tcx: self.tcx,
-            subst: &self.subst,
-        };
-        self.layouts.layout(typ, cx)
     }
 
     fn push_stmt(&mut self, statement: Statement) {
@@ -845,7 +816,6 @@ pub type FunctionId = u32;
 pub type ClosureId = u32;
 
 pub struct Reg {
-    pub layout: LayoutId,
     pub typ: TypId,
     pub param: Option<u32>,
 }
@@ -991,7 +961,7 @@ pub enum RValue {
     F64Neg(Operand),
     I64Neg(Operand),
     String(StrId),
-    HeapAlloc(Operand, LayoutId),
+    HeapAlloc(Operand),
     Call {
         callee: Operand,
         callee_typ: TypId,

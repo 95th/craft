@@ -80,7 +80,7 @@ fn lower_and_compile(
     let mut captures = ClosureCapture::new(ast, &mut ty_ctx);
     captures.collect(&nodes);
 
-    let lowering = Lowering::new(ast, &mut ty_ctx, layouts, interner);
+    let lowering = Lowering::new(ast, &mut ty_ctx, interner);
     let body = lowering.lower(&nodes);
 
     let context = Context::create();
