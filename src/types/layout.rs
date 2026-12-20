@@ -110,7 +110,7 @@ impl Layouts {
                 kind: LayoutKind::Scalar,
             },
             Typ::String => Layout {
-                size: 8,
+                size: 16,
                 align: 8,
                 kind: LayoutKind::Scalar,
             },
@@ -252,7 +252,7 @@ mod tests {
         assert_layout(
             Typ::String,
             Layout {
-                size: 8,
+                size: 16,
                 align: 8,
                 kind: LayoutKind::Scalar,
             },

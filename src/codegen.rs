@@ -7,13 +7,13 @@ use inkwell::{
     context::Context,
     module::{Linkage, Module},
     types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType},
-    values::{BasicValueEnum, FunctionValue, PointerValue},
+    values::{BasicValueEnum, FunctionValue, PointerValue, StructValue},
 };
 use rustc_hash::FxHashMap;
 
 use crate::{
     Error,
-    interner::StrInterner,
+    interner::{StrId, StrInterner},
     ir,
     typechecker::TyCtxt,
     types::{Typ, TypId, layout::Layouts},
@@ -36,6 +36,7 @@ pub struct Codegen<'ctx, 'a> {
     builtin_functions: FxHashMap<&'static str, FunctionValue<'ctx>>,
     functions: FxHashMap<ir::FunctionId, FunctionValue<'ctx>>,
     closures: FxHashMap<ir::ClosureId, FunctionValue<'ctx>>,
+    strings: FxHashMap<StrId, StructValue<'ctx>>,
 }
 
 impl<'ctx, 'a> Codegen<'ctx, 'a> {
@@ -65,6 +66,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             builtin_functions: FxHashMap::default(),
             functions: FxHashMap::default(),
             closures: FxHashMap::default(),
+            strings: FxHashMap::default(),
         }
     }
 
@@ -113,6 +115,10 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         engine.add_global_mapping(
             &self.builtin_functions["print_bool"],
             print_bool as *const () as usize,
+        );
+        engine.add_global_mapping(
+            &self.builtin_functions["print_string"],
+            print_string as *const () as usize,
         );
         engine.add_global_mapping(
             &self.builtin_functions["print_obj"],
@@ -197,19 +203,35 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             }
             ir::Statement::Print(operand, typ) => {
                 let value = self.gen_operand(operand)?;
-                let known_print = match self.tcx.types.shallow_resolve(*typ) {
-                    Typ::F64 => Some("print_f64"),
-                    Typ::I64 => Some("print_i64"),
-                    Typ::U64 => Some("print_u64"),
-                    Typ::Bool => Some("print_bool"),
-                    _ => None,
-                };
-                if let Some(known_print) = known_print {
-                    let func = self.builtin_functions[known_print];
-                    self.builder.build_call(func, &[value.into()], "")?;
-                } else {
-                    let func = self.builtin_functions["print_obj"];
-                    self.builder.build_call(func, &[], "")?;
+                match self.tcx.types.shallow_resolve(*typ) {
+                    Typ::F64 => {
+                        let func = self.builtin_functions["print_f64"];
+                        self.builder.build_call(func, &[value.into()], "")?;
+                    }
+                    Typ::I64 => {
+                        let func = self.builtin_functions["print_i64"];
+                        self.builder.build_call(func, &[value.into()], "")?;
+                    }
+                    Typ::U64 => {
+                        let func = self.builtin_functions["print_u64"];
+                        self.builder.build_call(func, &[value.into()], "")?;
+                    }
+                    Typ::Bool => {
+                        let func = self.builtin_functions["print_u64"];
+                        self.builder.build_call(func, &[value.into()], "")?;
+                    }
+                    Typ::String => {
+                        let func = self.builtin_functions["print_string"];
+                        let value = value.into_struct_value();
+                        let ptr = self.builder.build_extract_value(value, 0, "ptr").unwrap();
+                        let len = self.builder.build_extract_value(value, 1, "len").unwrap();
+                        self.builder
+                            .build_call(func, &[ptr.into(), len.into()], "")?;
+                    }
+                    _ => {
+                        let func = self.builtin_functions["print_obj"];
+                        self.builder.build_call(func, &[], "")?;
+                    }
                 }
             }
             ir::Statement::Panic => {
@@ -240,7 +262,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     .build_int_neg(value.into_int_value(), "")?
                     .into()
             }
-            ir::RValue::String(..) => todo!(),
+            ir::RValue::String(s) => self.gen_string(*s)?.into(),
             ir::RValue::HeapAlloc(..) => todo!(),
             ir::RValue::Call {
                 callee,
@@ -275,6 +297,30 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             }
         };
         Ok(value)
+    }
+
+    fn gen_string(&mut self, s: StrId) -> Result<StructValue<'ctx>, BuilderError> {
+        if let Some(&ptr) = self.strings.get(&s) {
+            return Ok(ptr);
+        }
+        let value = self.interner.lookup(s);
+        let data = self.context.const_string(value.as_bytes(), false);
+        let global = self.module.add_global(data.get_type(), None, "");
+        global.set_initializer(&data);
+        global.set_constant(true);
+        global.set_linkage(Linkage::Private);
+
+        let ptr_t = self.context.ptr_type(AddressSpace::default());
+        let i64_t = self.context.i64_type();
+        let string_typ = self
+            .context
+            .struct_type(&[ptr_t.into(), i64_t.into()], false);
+        let obj = string_typ.const_named_struct(&[
+            global.as_pointer_value().into(),
+            i64_t.const_int(value.len() as u64, false).into(),
+        ]);
+        self.strings.insert(s, obj);
+        Ok(obj)
     }
 
     fn gen_binary(
@@ -589,6 +635,13 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         self.declare_builtin("print_i64", &[self.context.i64_type().into()]);
         self.declare_builtin("print_u64", &[self.context.i64_type().into()]);
         self.declare_builtin("print_bool", &[self.context.bool_type().into()]);
+        self.declare_builtin(
+            "print_string",
+            &[
+                self.context.ptr_type(AddressSpace::default()).into(),
+                self.context.i64_type().into(),
+            ],
+        );
         self.declare_builtin("print_obj", &[]);
         self.declare_builtin("panic", &[]);
     }
@@ -639,6 +692,16 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 self.context.struct_type(&fields, false).into()
             }
             Typ::Array(t, len) => self.typ(t).array_type(len).into(),
+            Typ::String => self
+                .context
+                .struct_type(
+                    &[
+                        self.context.ptr_type(AddressSpace::default()).into(),
+                        self.context.i64_type().into(),
+                    ],
+                    false,
+                )
+                .into(),
             t => todo!("{t:?}"),
         }
     }
@@ -667,6 +730,14 @@ fn print_f64(n: f64) {
 
 fn print_bool(n: bool) {
     println!("{n}");
+}
+
+fn print_string(ptr: *const u8, len: u64) {
+    unsafe {
+        let s = std::slice::from_raw_parts(ptr, len as usize);
+        let s = std::str::from_utf8_unchecked(s);
+        println!("{s}");
+    }
 }
 
 fn print_obj() {
