@@ -778,7 +778,7 @@ mod tests {
             fn bar(n: f64) -> f64 {
                 n + 1.0
             }
-            let x = if true { foo } else { bar };
+            let x = if false { foo } else { bar };
             print(x(10.0));
         "#;
         run_ok(source);
@@ -999,7 +999,7 @@ mod tests {
     #[test]
     fn test_nested_arrays_using_generic_method() {
         let source = r#"
-            fn ten_of<T>(value: T) -> [T] {
+            fn ten_of<T>(value: T) -> [T; 10] {
                 [value; 10]
             }
 

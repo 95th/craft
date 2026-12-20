@@ -196,6 +196,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 
     fn gen_stmt(&mut self, stmt: &ir::Statement) -> Result<(), BuilderError> {
         match stmt {
+            ir::Statement::Def(reg) => self.define_reg(*reg)?,
             ir::Statement::Assign { place, value } => {
                 let ptr = self.gen_place(place)?;
                 let value = self.gen_rvalue(value)?;
@@ -590,10 +591,10 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     }
 
     fn gen_reg(&mut self, reg: ir::RegId) -> Result<PointerValue<'ctx>, BuilderError> {
-        if let Some(&ptr) = self.reg_map.get(&reg) {
-            return Ok(ptr);
-        }
+        Ok(self.reg_map[&reg])
+    }
 
+    fn define_reg(&mut self, reg: ir::RegId) -> Result<(), BuilderError> {
         let r = &self.ir.reg_maps[&self.curr_fn][reg as usize];
         let ty = self.typ(r.typ);
         let ptr = self.builder.build_alloca(ty, "")?;
@@ -605,7 +606,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 
         let prev = self.reg_map.insert(reg, ptr);
         debug_assert!(prev.is_none());
-        Ok(ptr)
+        Ok(())
     }
 
     fn place_typ(&mut self, place: &ir::Place) -> BasicTypeEnum<'ctx> {
@@ -678,7 +679,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             Typ::F64 => self.context.f64_type().into(),
             Typ::Bool => self.context.bool_type().into(),
             Typ::Fn(..) => self.context.ptr_type(AddressSpace::default()).into(),
-            Typ::Unit => self.context.i8_type().into(),
+            Typ::Unit | Typ::Never => self.context.i8_type().into(),
             Typ::NamedStruct(t) => {
                 let fields: Vec<_> = t.fields.values().map(|t| self.typ(*t).into()).collect();
                 self.context.struct_type(&fields, false).into()

@@ -84,8 +84,10 @@ impl<'a> Lowering<'a> {
             }
             let (symbol, subst) = self.fn_registry.vec[function_id as usize].clone();
             let function = self.tcx.bcx.symbols[symbol].declaration;
-            let ast::Stmt::Fn(f) = &self.ast.stmts[function] else {
-                unreachable!()
+            let name = match &self.ast.stmts[function] {
+                ast::Stmt::Fn(f) => f.name,
+                ast::Stmt::TupleStruct(t) => t.name,
+                _ => unreachable!(),
             };
             let entry = self.create_block();
             self.current_block = entry;
@@ -96,7 +98,7 @@ impl<'a> Lowering<'a> {
                 FunctionDef {
                     entry,
                     typ: fn_typ,
-                    name: f.name,
+                    name,
                 },
             );
             self.lower_function(function);
@@ -776,6 +778,7 @@ impl<'a> Lowering<'a> {
         let typ = self.concrete_typ(typ);
         let reg = self.reg_map.len() as RegId;
         self.reg_map.push(Reg { layout, typ, param });
+        self.push_stmt(Statement::Def(reg));
         reg
     }
 
@@ -938,6 +941,7 @@ impl Place {
 
 #[derive(Debug)]
 pub enum Statement {
+    Def(RegId),
     Assign { place: Place, value: RValue },
     Print(Operand, TypId),
     Panic,
@@ -1199,6 +1203,7 @@ pub struct Regs<'a> {
 impl<'a> Regs<'a> {
     pub fn visit_stmt(&self, stmt: &Statement, visitor: &mut impl RegVisitor) {
         match stmt {
+            Statement::Def(reg) => visitor.on_def(*reg),
             Statement::Assign { place, value } => {
                 self.visit_rvalue(value, visitor);
                 self.visit_place(place, visitor);
