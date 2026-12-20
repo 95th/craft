@@ -21,9 +21,8 @@ use inkwell::{builder::BuilderError, context::Context, support::LLVMString};
 use rustc_hash::FxBuildHasher;
 
 use crate::{
-    ast::AstNodes, bind::Binder, capture::ClosureCapture, codegen::Codegen,
-    diagnostics::Diagnostics, interner::StrInterner, ir::Lowering, parser::Parser,
-    typechecker::TypeChecker,
+    ast::AstNodes, bind::Binder, codegen::Codegen, diagnostics::Diagnostics, interner::StrInterner,
+    ir::Lowering, parser::Parser, typechecker::TypeChecker,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
