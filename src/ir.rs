@@ -32,7 +32,7 @@ pub struct Lowering<'a> {
     fn_registry: FnRegistry,
     subst: FxHashMap<TypId, TypId>,
     next_closure_id: ClosureId,
-    params: Vec<RegId>,
+    param_count: u32,
 }
 
 impl<'a> Lowering<'a> {
@@ -52,7 +52,7 @@ impl<'a> Lowering<'a> {
             fn_registry: FnRegistry::new(),
             subst: FxHashMap::default(),
             next_closure_id: 0,
-            params: Vec::new(),
+            param_count: 0,
         }
     }
 
@@ -89,11 +89,9 @@ impl<'a> Lowering<'a> {
                     entry,
                     typ: fn_typ,
                     name,
-                    params: Vec::new(),
                 },
             );
             self.lower_function(function);
-            functions.get_mut(&function_id).unwrap().params = std::mem::take(&mut self.params);
             self.reg_maps
                 .insert(entry, std::mem::take(&mut self.reg_map));
             self.lower_closures(&mut closures);
@@ -109,6 +107,7 @@ impl<'a> Lowering<'a> {
     }
 
     fn lower_function(&mut self, function: ast::StmtId) {
+        self.param_count = 0;
         match &self.ast.stmts[function] {
             ast::Stmt::Fn(f) => {
                 for &p in f.params.iter() {
@@ -123,9 +122,9 @@ impl<'a> Lowering<'a> {
                 let Typ::NamedTuple(t) = self.tcx.types.shallow_resolve(typ).clone() else {
                     unreachable!()
                 };
-                let dest = Place::Reg(self.new_reg(typ));
+                let dest = Place::Reg(self.new_reg(typ, None));
                 for (i, &typ) in t.fields.iter().enumerate() {
-                    let reg = self.new_reg(typ);
+                    let reg = self.new_reg(typ, Some(i as u32));
                     self.store_value(dest.field(i as u16), RValue::reg(reg));
                 }
                 self.set_terminator(Terminator::Return(Some(Operand::Place(dest))));
@@ -145,12 +144,10 @@ impl<'a> Lowering<'a> {
                     entry,
                     typ: fn_typ,
                     name,
-                    params: Vec::new(),
                 },
             );
             self.current_block = entry;
             self.lower_closure(closure_expr);
-            closures.get_mut(&closure_id).unwrap().params = std::mem::take(&mut self.params);
             self.reg_maps
                 .insert(entry, std::mem::take(&mut self.reg_map));
         }
@@ -189,11 +186,11 @@ impl<'a> Lowering<'a> {
                 let reg = if self.tcx.types.is_captured(symbol) {
                     let typ = self.tcx.types.reference(typ);
                     let operand = self.lower_expr(init);
-                    let dest = self.new_reg(typ);
+                    let dest = self.new_reg(typ, None);
                     self.store_value(Place::Reg(dest), RValue::HeapAlloc(operand));
                     Place::Reg(dest)
                 } else {
-                    let reg = Place::Reg(self.new_reg(typ));
+                    let reg = Place::Reg(self.new_reg(typ, None));
                     self.lower_expr_into(reg.clone(), init);
                     reg
                 };
@@ -203,14 +200,15 @@ impl<'a> Lowering<'a> {
                 self.lower_expr(expr);
             }
             ast::Stmt::Param { .. } => {
+                let index = self.param_count;
+                self.param_count += 1;
                 let symbol = self.ast.stmts.value_binding(stmt);
                 let typ = self.tcx.symbol_types[&symbol];
-                let mut reg = self.new_reg(typ);
-                self.params.push(reg);
+                let mut reg = self.new_reg(typ, Some(index));
                 let typ = self.tcx.symbol_types[&symbol];
                 if self.tcx.types.is_captured(symbol) {
                     let typ = self.tcx.types.reference(typ);
-                    let dest = self.new_reg(typ);
+                    let dest = self.new_reg(typ, None);
                     let operand = Operand::Place(Place::Reg(reg));
                     self.store_value(Place::Reg(dest), RValue::HeapAlloc(operand));
                     reg = dest;
@@ -662,7 +660,7 @@ impl<'a> Lowering<'a> {
                         obj.field(index)
                     }
                     &Typ::Array(.., len) => {
-                        let reg = self.new_reg(self.tcx.types.u64);
+                        let reg = self.new_reg(self.tcx.types.u64, None);
                         self.store_constant(Place::Reg(reg), Constant::U64(len as u64));
                         Place::Reg(reg)
                     }
@@ -684,7 +682,7 @@ impl<'a> Lowering<'a> {
             }
             ast::Expr::Deref(e) => {
                 let typ = self.tcx.expr_types[&e];
-                let tmp = Place::Reg(self.new_reg(typ));
+                let tmp = Place::Reg(self.new_reg(typ, None));
                 self.lower_expr_into(tmp.clone(), e);
                 tmp.deref()
             }
@@ -706,7 +704,7 @@ impl<'a> Lowering<'a> {
         let Typ::Array(.., len) = self.resolve_typ(self.tcx.expr_types[&array]) else {
             unreachable!()
         };
-        let cond = self.new_reg(self.tcx.types.bool);
+        let cond = self.new_reg(self.tcx.types.bool, None);
         self.store_value(
             Place::Reg(cond),
             RValue::Binary {
@@ -719,7 +717,7 @@ impl<'a> Lowering<'a> {
     }
 
     fn assert_not_equal(&mut self, value: &Operand, constant: Constant) {
-        let cond = self.new_reg(self.tcx.types.bool);
+        let cond = self.new_reg(self.tcx.types.bool, None);
         self.store_value(
             Place::Reg(cond),
             RValue::Binary {
@@ -771,13 +769,13 @@ impl<'a> Lowering<'a> {
 
     fn new_reg_for_expr(&mut self, expr: ast::ExprId) -> RegId {
         let typ = self.tcx.expr_types[&expr];
-        self.new_reg(typ)
+        self.new_reg(typ, None)
     }
 
-    fn new_reg(&mut self, typ: TypId) -> RegId {
+    fn new_reg(&mut self, typ: TypId, param: Option<u32>) -> RegId {
         let typ = self.concrete_typ(typ);
         let reg = self.reg_map.len() as RegId;
-        self.reg_map.push(Reg { typ });
+        self.reg_map.push(Reg { typ, param });
         self.push_stmt(Statement::Def(reg));
         reg
     }
@@ -817,9 +815,9 @@ pub type RegId = u32;
 pub type FunctionId = u32;
 pub type ClosureId = u32;
 
-#[derive(Clone, Copy)]
 pub struct Reg {
     pub typ: TypId,
+    pub param: Option<u32>,
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -895,12 +893,11 @@ pub struct Ir {
     pub reg_maps: FxHashMap<BasicBlockId, Vec<Reg>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct FunctionDef {
     pub name: StrId,
     pub typ: TypId,
     pub entry: BasicBlockId,
-    pub params: Vec<RegId>,
 }
 
 pub struct BasicBlock {
