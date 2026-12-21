@@ -22,8 +22,6 @@ use crate::{
     types::{Typ, TypId},
 };
 
-const GC_HEAP: u16 = 1;
-
 pub struct Codegen<'ctx, 'a> {
     ir: &'a ir::Ir,
     tcx: &'a mut TyCtxt,
@@ -681,7 +679,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     fn declare_alloc_fn(&mut self) {
         let typ = self
             .context
-            .ptr_type(AddressSpace::from(GC_HEAP))
+            .ptr_type(AddressSpace::default())
             .fn_type(&[self.context.i64_type().into()], false);
         let alloc_fn = self
             .module
@@ -756,7 +754,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     false,
                 )
                 .into(),
-            Typ::Ref(..) => self.context.ptr_type(AddressSpace::from(GC_HEAP)).into(),
+            Typ::Ref(..) => self.context.ptr_type(AddressSpace::default()).into(),
             Typ::Unknown(..) | Typ::TypeParam(..) | Typ::Closure(..) => unreachable!(),
         }
     }
