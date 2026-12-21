@@ -29,7 +29,6 @@ pub struct Codegen<'ctx, 'a> {
     tcx: &'a mut TyCtxt,
     interner: &'a StrInterner,
     function_worklist: VecDeque<ir::FunctionId>,
-    closure_worklist: VecDeque<ir::ClosureId>,
     curr_fn: ir::BasicBlockId,
     curr_fn_value: Option<FunctionValue<'ctx>>,
     context: &'ctx Context,
@@ -39,7 +38,6 @@ pub struct Codegen<'ctx, 'a> {
     reg_map: FxHashMap<ir::RegId, PointerValue<'ctx>>,
     builtin_functions: FxHashMap<&'static str, FunctionValue<'ctx>>,
     functions: FxHashMap<ir::FunctionId, FunctionValue<'ctx>>,
-    closures: FxHashMap<ir::ClosureId, FunctionValue<'ctx>>,
     strings: FxHashMap<StrId, StructValue<'ctx>>,
 }
 
@@ -57,7 +55,6 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             tcx,
             interner,
             function_worklist: VecDeque::new(),
-            closure_worklist: VecDeque::new(),
             curr_fn: ir::BasicBlockId::MAX,
             context,
             builder,
@@ -67,7 +64,6 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             reg_map: FxHashMap::default(),
             builtin_functions: FxHashMap::default(),
             functions: FxHashMap::default(),
-            closures: FxHashMap::default(),
             strings: FxHashMap::default(),
         }
     }
@@ -82,20 +78,11 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let main_fn = self.module.add_function("main", main_ty, None);
         self.gen_function(self.ir.main, main_fn)?;
 
-        while !self.function_worklist.is_empty() || !self.closure_worklist.is_empty() {
-            while let Some(function) = self.function_worklist.pop_front() {
-                let func = self.function(function);
-                self.curr_fn_value = Some(func);
-                let def = self.ir.functions[&function];
-                self.gen_function(def.entry, func)?;
-            }
-
-            while let Some(closure) = self.closure_worklist.pop_front() {
-                let func = self.closure(closure);
-                self.curr_fn_value = Some(func);
-                let def = self.ir.closures[&closure];
-                self.gen_function(def.entry, func)?;
-            }
+        while let Some(function) = self.function_worklist.pop_front() {
+            let func = self.function(function);
+            self.curr_fn_value = Some(func);
+            let def = self.ir.functions[&function];
+            self.gen_function(def.entry, func)?;
         }
 
         if cfg!(feature = "trace") {
@@ -576,7 +563,6 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             ir::Constant::Function(f) => {
                 self.function(f).as_global_value().as_pointer_value().into()
             }
-            ir::Constant::Closure(f) => self.closure(f).as_global_value().as_pointer_value().into(),
         };
         Ok(value)
     }
@@ -654,14 +640,6 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     Typ::NamedStruct(t) => *t.fields.get_index(index).unwrap().1,
                     Typ::NamedTuple(t) => t.fields[index],
                     Typ::Tuple(fields) => fields[index],
-                    Typ::Closure(.., captures) => match index {
-                        0 => self.tcx.types.reference(self.tcx.types.unit),
-                        1 => self
-                            .tcx
-                            .types
-                            .tuple(captures.iter().map(|(_, t)| *t).collect()),
-                        _ => unreachable!(),
-                    },
                     _ => unreachable!(),
                 }
             }
@@ -676,7 +654,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 let base = self.place_typ(base);
                 match self.tcx.types.shallow_resolve(base) {
                     Typ::Ref(inner) => *inner,
-                    _ => unreachable!(),
+                    t => unreachable!("{t:?}"),
                 }
             }
         }
@@ -760,34 +738,6 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         fun
     }
 
-    fn closure(&mut self, closure: ir::ClosureId) -> FunctionValue<'ctx> {
-        if let Some(f) = self.closures.get(&closure) {
-            return *f;
-        }
-        let def = &self.ir.closures[&closure];
-        let Typ::Closure(f, .., captures) = self.tcx.types.shallow_resolve(def.typ).clone() else {
-            unreachable!()
-        };
-        let mut params: Vec<_> = f.params.iter().map(|t| self.typ(*t).into()).collect();
-        if !captures.is_empty() {
-            let env_typ = self
-                .tcx
-                .types
-                .tuple(captures.iter().map(|(_, t)| *t).collect());
-            let env_typ = self.typ(env_typ);
-            params.insert(0, env_typ.into());
-        }
-        let ret = self.typ(f.ret);
-        let fn_typ = ret.fn_type(&params, false);
-        let name = self.interner.lookup(def.name);
-        let fun = self
-            .module
-            .add_function(name, fn_typ, Some(Linkage::Private));
-        self.closures.insert(closure, fun);
-        self.closure_worklist.push_back(closure);
-        fun
-    }
-
     fn typ(&mut self, typ: TypId) -> BasicTypeEnum<'ctx> {
         match self.tcx.types.shallow_resolve(typ).clone() {
             Typ::I64 | Typ::U64 => self.context.i64_type().into(),
@@ -818,28 +768,14 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     false,
                 )
                 .into(),
-            Typ::Closure(.., captures) => {
-                let fn_ptr = self.context.ptr_type(AddressSpace::default());
-                if captures.is_empty() {
-                    return fn_ptr.into();
-                }
-                let env_fields: Vec<_> = captures.iter().map(|(_, t)| self.typ(*t)).collect();
-                let env_typ = self.context.struct_type(&env_fields, false);
-
-                self.context
-                    .struct_type(&[fn_ptr.into(), env_typ.into()], false)
-                    .into()
-            }
             Typ::Ref(..) => self.context.ptr_type(AddressSpace::from(GC_HEAP)).into(),
-            Typ::Unknown(..) | Typ::TypeParam(..) => unreachable!(),
+            Typ::Unknown(..) | Typ::TypeParam(..) | Typ::Closure(..) => unreachable!(),
         }
     }
 
     fn fn_typ(&mut self, typ: TypId) -> FunctionType<'ctx> {
-        let f = match self.tcx.types.shallow_resolve(typ).clone() {
-            Typ::Fn(f) => f,
-            Typ::Closure(f, ..) => f,
-            _ => unreachable!(),
+        let Typ::Fn(f) = self.tcx.types.shallow_resolve(typ).clone() else {
+            unreachable!()
         };
         let params: Vec<_> = f.params.iter().map(|x| self.typ(*x).into()).collect();
         let ret = self.typ(f.ret);

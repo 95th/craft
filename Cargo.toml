@@ -6,7 +6,7 @@ edition = "2024"
 [features]
 jit = []
 trace = []
-default = ["trace", "jit"]
+default = ["trace"]
 
 [profile.release]
 codegen-units = 1

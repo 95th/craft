@@ -18,6 +18,7 @@ pub enum SymbolKind {
     TypeParam,
     Struct,
     Builtin,
+    Closure,
 }
 
 pub struct Symbol {

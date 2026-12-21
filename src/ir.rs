@@ -5,7 +5,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::{
     arena::{Arena, Id},
     ast,
-    bind::{SymbolId, SymbolKind},
+    bind::{Symbol, SymbolId, SymbolKind},
     interner::{StrId, StrInterner},
     typechecker::TyCtxt,
     types::{Typ, TypId},
@@ -25,13 +25,12 @@ pub struct Lowering<'a> {
     reg_map: Vec<Reg>,
     current_block: BasicBlockId,
     function_worklist: VecDeque<FunctionId>,
-    closure_worklist: VecDeque<(ast::ExprId, ClosureId)>,
+    closure_worklist: VecDeque<(ast::ExprId, FunctionId)>,
     loop_contexts: Vec<LoopContext>,
     symbol_registers: FxHashMap<SymbolId, Place>,
     reg_maps: FxHashMap<BasicBlockId, Vec<Reg>>,
     fn_registry: FnRegistry,
     subst: FxHashMap<TypId, TypId>,
-    next_closure_id: ClosureId,
     param_count: u32,
 }
 
@@ -51,13 +50,11 @@ impl<'a> Lowering<'a> {
             reg_maps: FxHashMap::default(),
             fn_registry: FnRegistry::new(),
             subst: FxHashMap::default(),
-            next_closure_id: 0,
             param_count: 0,
         }
     }
 
     pub fn lower(mut self, stmts: &[ast::StmtId]) -> Ir {
-        let mut closures = FxHashMap::default();
         let main = self.create_block();
         self.current_block = main;
         for &stmt in stmts {
@@ -65,9 +62,10 @@ impl<'a> Lowering<'a> {
         }
         self.reg_maps
             .insert(main, std::mem::take(&mut self.reg_map));
-        self.lower_closures(&mut closures);
 
         let mut functions = FxHashMap::default();
+        self.lower_closures(&mut functions);
+
         while let Some(function_id) = self.function_worklist.pop_front() {
             if functions.contains_key(&function_id) {
                 continue;
@@ -94,13 +92,12 @@ impl<'a> Lowering<'a> {
             self.lower_function(function);
             self.reg_maps
                 .insert(entry, std::mem::take(&mut self.reg_map));
-            self.lower_closures(&mut closures);
+            self.lower_closures(&mut functions);
         }
 
         Ir {
             main,
             functions,
-            closures,
             basic_blocks: self.basic_blocks,
             reg_maps: self.reg_maps,
         }
@@ -133,13 +130,13 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    fn lower_closures(&mut self, closures: &mut FxHashMap<ClosureId, FunctionDef>) {
-        while let Some((closure_expr, closure_id)) = self.closure_worklist.pop_front() {
+    fn lower_closures(&mut self, functions: &mut FxHashMap<FunctionId, FunctionDef>) {
+        while let Some((expr, id)) = self.closure_worklist.pop_front() {
             let entry = self.create_block();
-            let fn_typ = self.concrete_typ(self.tcx.expr_types[&closure_expr]);
-            let name = self.interner.intern(&format!("closure_{closure_id}"));
-            closures.insert(
-                closure_id,
+            let fn_typ = self.closure_fn_typ(self.tcx.expr_types[&expr]);
+            let name = self.interner.intern(&format!("closure_{id}"));
+            functions.insert(
+                id,
                 FunctionDef {
                     entry,
                     typ: fn_typ,
@@ -147,7 +144,7 @@ impl<'a> Lowering<'a> {
                 },
             );
             self.current_block = entry;
-            self.lower_closure(closure_expr);
+            self.lower_closure(expr);
             self.reg_maps
                 .insert(entry, std::mem::take(&mut self.reg_map));
         }
@@ -155,18 +152,16 @@ impl<'a> Lowering<'a> {
 
     fn lower_closure(&mut self, closure: ast::ExprId) {
         self.param_count = 0;
-        let typ = self.concrete_typ(self.tcx.expr_types[&closure]);
-        let ast::Expr::Closure(ref c) = self.ast.exprs[closure] else {
-            unreachable!();
-        };
+        let typ = self.tcx.expr_types[&closure];
         let Typ::Closure(.., captures) = self.tcx.types.shallow_resolve(typ).clone() else {
             unreachable!()
         };
         if !captures.is_empty() {
-            let env_typ = self
-                .tcx
-                .types
-                .tuple(captures.iter().map(|(_, t)| *t).collect());
+            let typ = self.closure_value_typ(typ);
+            let env_typ = match self.tcx.types.shallow_resolve(typ) {
+                Typ::Tuple(fields) => fields[1],
+                _ => unreachable!(),
+            };
             let env_reg = self.new_reg(env_typ, Some(0));
             let env = Place::Reg(env_reg);
             for (i, (symbol, _)) in captures.iter().enumerate() {
@@ -174,6 +169,9 @@ impl<'a> Lowering<'a> {
             }
             self.param_count += 1;
         }
+        let ast::Expr::Closure(ref c) = self.ast.exprs[closure] else {
+            unreachable!();
+        };
         for param in c.params.iter() {
             self.lower_stmt(*param);
         }
@@ -360,21 +358,29 @@ impl<'a> Lowering<'a> {
                 {
                     self.lower_struct_into(dest, args);
                 } else {
-                    let callee_typ = self.concrete_typ(self.tcx.expr_types[&callee]);
+                    let mut callee_typ = self.concrete_typ(self.tcx.expr_types[&callee]);
                     let callee = self.lower_expr(callee);
-                    let args = args.iter().map(|x| self.lower_expr(*x)).collect();
+                    let mut args = args.iter().map(|x| self.lower_expr(*x)).collect();
                     match callee {
                         Operand::Constant(Constant::Function(f)) => {
                             self.store_value(dest, RValue::CallDirect { function: f, args })
                         }
-                        callee => self.store_value(
-                            dest,
-                            RValue::Call {
-                                callee,
-                                callee_typ,
-                                args,
-                            },
-                        ),
+                        Operand::Constant(..) => unreachable!(),
+                        Operand::Place(mut callee) => {
+                            if let Typ::Tuple(fields) = self.tcx.types.shallow_resolve(callee_typ) {
+                                args.insert(0, Operand::Place(callee.field(1)));
+                                callee = callee.field(0);
+                                callee_typ = fields[0];
+                            }
+                            self.store_value(
+                                dest,
+                                RValue::Call {
+                                    callee: Operand::Place(callee),
+                                    callee_typ,
+                                    args,
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -587,21 +593,20 @@ impl<'a> Lowering<'a> {
             }
             ast::Expr::Unit => {}
             ast::Expr::Closure(..) => {
-                let closure_id = self.next_closure_id;
-                self.next_closure_id += 1;
-                self.closure_worklist.push_back((expr, closure_id));
+                let function_id = self.fn_registry.create_closure(self.tcx, self.interner);
+                self.closure_worklist.push_back((expr, function_id));
 
-                let typ = self.concrete_typ(self.tcx.expr_types[&expr]);
+                let typ = self.tcx.expr_types[&expr];
                 let Typ::Closure(.., captures) = self.tcx.types.shallow_resolve(typ).clone() else {
                     unreachable!();
                 };
 
                 if captures.is_empty() {
-                    self.store_constant(dest, Constant::Closure(closure_id));
+                    self.store_constant(dest, Constant::Function(function_id));
                     return;
                 };
 
-                self.store_constant(dest.field(0), Constant::Closure(closure_id));
+                self.store_constant(dest.field(0), Constant::Function(function_id));
                 let env = dest.field(1);
                 for (i, (symbol, _)) in captures.iter().enumerate() {
                     let place = self.symbol_registers[symbol].clone();
@@ -810,10 +815,52 @@ impl<'a> Lowering<'a> {
     }
 
     fn concrete_typ(&mut self, typ: TypId) -> TypId {
+        let typ = self.closure_value_typ(typ);
         if self.subst.is_empty() {
             typ
         } else {
             self.tcx.types.substitute(typ, &self.subst)
+        }
+    }
+
+    fn closure_fn_typ(&mut self, typ: TypId) -> TypId {
+        let Typ::Closure(f, .., captures) = self.tcx.types.shallow_resolve(typ).clone() else {
+            return typ;
+        };
+        let mut params = f.params;
+        if !captures.is_empty() {
+            let fields = captures
+                .iter()
+                .map(|(_, t)| {
+                    let t = self.closure_value_typ(*t);
+                    self.tcx.types.reference(t)
+                })
+                .collect();
+            let env = self.tcx.types.tuple(fields);
+            params = [env]
+                .into_iter()
+                .chain(params.iter().map(|t| self.closure_value_typ(*t)))
+                .collect();
+        }
+        let ret = self.closure_value_typ(f.ret);
+        let fn_typ = self.tcx.types.function([].into(), params, ret);
+        self.concrete_typ(fn_typ)
+    }
+
+    fn closure_value_typ(&mut self, typ: TypId) -> TypId {
+        let Typ::Closure(.., captures) = self.tcx.types.shallow_resolve(typ).clone() else {
+            return typ;
+        };
+        let fn_typ = self.closure_fn_typ(typ);
+        if captures.is_empty() {
+            fn_typ
+        } else {
+            let env_typ = match self.tcx.types.shallow_resolve(fn_typ) {
+                Typ::Fn(f) => f.params[0],
+                _ => unreachable!(),
+            };
+            let tuple_typ = self.tcx.types.tuple([fn_typ, env_typ].into());
+            self.concrete_typ(tuple_typ)
         }
     }
 }
@@ -821,7 +868,6 @@ impl<'a> Lowering<'a> {
 pub type BasicBlockId = Id<BasicBlock>;
 pub type RegId = u32;
 pub type FunctionId = u32;
-pub type ClosureId = u32;
 
 pub struct Reg {
     pub typ: TypId,
@@ -891,12 +937,28 @@ impl FnRegistry {
         self.map.insert(key, id);
         id
     }
+
+    fn create_closure(&mut self, tcx: &mut TyCtxt, interner: &mut StrInterner) -> FunctionId {
+        let id = self.vec.len() as FunctionId;
+        let name = format!("closure_{id}");
+        let symbol = tcx.bcx.symbols.alloc(Symbol {
+            name: interner.intern(&name),
+            kind: SymbolKind::Closure,
+            declaration: ast::StmtId::MAX,
+        });
+        self.vec.push((symbol, Default::default()));
+        let key = InstanceKey {
+            symbol,
+            type_params: Vec::new(),
+        };
+        self.map.insert(key, id);
+        id
+    }
 }
 
 pub struct Ir {
     pub main: BasicBlockId,
     pub functions: FxHashMap<FunctionId, FunctionDef>,
-    pub closures: FxHashMap<ClosureId, FunctionDef>,
     pub basic_blocks: Arena<BasicBlock>,
     pub reg_maps: FxHashMap<BasicBlockId, Vec<Reg>>,
 }
@@ -998,7 +1060,6 @@ pub enum Constant {
     U64(u64),
     F64(f64),
     Function(FunctionId),
-    Closure(ClosureId),
 }
 
 impl PartialEq for Constant {
@@ -1009,7 +1070,6 @@ impl PartialEq for Constant {
             (Self::U64(l), Self::U64(r)) => l == r,
             (Self::F64(l), Self::F64(r)) => l.to_bits() == r.to_bits(),
             (Self::Function(l), Self::Function(r)) => l == r,
-            (Self::Closure(l), Self::Closure(r)) => l == r,
             _ => false,
         }
     }
