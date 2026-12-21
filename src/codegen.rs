@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use inkwell::{
     AddressSpace, FloatPredicate, IntPredicate, OptimizationLevel,
-    attributes::{Attribute, AttributeLoc},
+    attributes::{Attribute, AttributeLoc as Loc},
     basic_block::BasicBlock,
     builder::{Builder, BuilderError},
     context::Context,
@@ -688,28 +688,16 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             .add_function("alloc", typ, Some(Linkage::External));
         self.builtin_functions.insert("alloc", alloc_fn);
 
-        let kind = |name: &str| Attribute::get_named_enum_kind_id(name);
-        alloc_fn.add_attribute(
-            AttributeLoc::Return,
-            self.context.create_enum_attribute(kind("noalias"), 0),
-        );
-        alloc_fn.add_attribute(
-            AttributeLoc::Function,
-            self.context.create_enum_attribute(kind("nounwind"), 0),
-        );
-        alloc_fn.add_attribute(
-            AttributeLoc::Function,
-            self.context.create_enum_attribute(kind("willreturn"), 0),
-        );
-        alloc_fn.add_attribute(
-            AttributeLoc::Function,
-            self.context
-                .create_enum_attribute(kind("allocsize"), (0u64 << 32) | (u32::MAX as u64)),
-        );
-        alloc_fn.add_attribute(
-            AttributeLoc::Function,
-            self.context.create_enum_attribute(kind("allockind"), 1 | 8),
-        );
+        let set = |loc: Loc, name: &str, value: u64| {
+            let name = Attribute::get_named_enum_kind_id(name);
+            let attribute = self.context.create_enum_attribute(name, value);
+            alloc_fn.add_attribute(loc, attribute);
+        };
+        set(Loc::Return, "noalias", 0);
+        set(Loc::Function, "nounwind", 0);
+        set(Loc::Function, "willreturn", 0);
+        set(Loc::Function, "allocsize", (0u64 << 32) | (u32::MAX as u64));
+        set(Loc::Function, "allockind", 1 | 8);
     }
 
     fn declare_builtin(&mut self, name: &'static str, args: &[BasicMetadataTypeEnum<'ctx>]) {
