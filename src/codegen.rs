@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 
 use inkwell::{
     AddressSpace, FloatPredicate, IntPredicate, OptimizationLevel,
+    attributes::{Attribute, AttributeLoc},
     basic_block::BasicBlock,
     builder::{Builder, BuilderError},
     context::Context,
@@ -20,6 +21,8 @@ use crate::{
     typechecker::TyCtxt,
     types::{Typ, TypId},
 };
+
+const GC_HEAP: u16 = 1;
 
 pub struct Codegen<'ctx, 'a> {
     ir: &'a ir::Ir,
@@ -263,20 +266,39 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     .into()
             }
             ir::RValue::String(s) => self.gen_string(*s)?.into(),
-            ir::RValue::HeapAlloc(..) => todo!(),
+            ir::RValue::HeapAlloc(operand) => {
+                let value = self.gen_operand(operand)?;
+                let size = value.get_type().size_of().unwrap();
+                let result =
+                    self.builder
+                        .build_call(self.builtin_functions["alloc"], &[size.into()], "")?;
+                let ptr = result
+                    .try_as_basic_value()
+                    .basic()
+                    .unwrap()
+                    .into_pointer_value();
+                self.builder.build_store(ptr, value)?;
+                ptr.into()
+            }
             ir::RValue::Call {
                 callee,
                 callee_typ,
                 args,
                 ..
             } => {
+                let mut func = self.gen_operand(callee)?;
                 let mut arg_list = Vec::new();
+                if func.is_struct_value() {
+                    let f = func.into_struct_value();
+                    func = self.builder.build_extract_value(f, 0, "ptr")?;
+                    let env = self.builder.build_extract_value(f, 1, "env")?;
+                    arg_list.push(env.into());
+                }
                 for arg in args {
                     let arg = self.gen_operand(arg)?;
                     arg_list.push(arg.into());
                 }
                 let fun_typ = self.fn_typ(*callee_typ);
-                let func = self.gen_operand(callee)?;
                 let result = self.builder.build_indirect_call(
                     fun_typ,
                     func.into_pointer_value(),
@@ -529,7 +551,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let value = match operand {
             ir::Operand::Constant(constant) => self.gen_constant(*constant)?,
             ir::Operand::Place(place) => {
-                let typ = self.place_typ(place);
+                let typ = self.gen_place_typ(place);
                 let ptr = self.gen_place(place)?;
                 let value = self.builder.build_load(typ, ptr, "")?;
                 value.into()
@@ -572,14 +594,14 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             ir::Place::Reg(reg) => self.gen_reg(*reg),
             ir::Place::Field(base, index) => {
                 let obj = self.gen_place(base)?;
-                let base_typ = self.place_typ(base);
+                let base_typ = self.gen_place_typ(base);
                 self.builder
                     .build_struct_gep(base_typ, obj, *index as u32, "")
             }
             ir::Place::Index(base, index) => {
                 let array = self.gen_place(base)?;
                 let index = self.gen_operand(index)?;
-                let array_typ = self.place_typ(base);
+                let array_typ = self.gen_place_typ(base);
                 unsafe {
                     self.builder.build_in_bounds_gep(
                         array_typ,
@@ -589,7 +611,12 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     )
                 }
             }
-            ir::Place::Deref(..) => todo!(),
+            ir::Place::Deref(inner) => {
+                let typ = self.gen_place_typ(inner);
+                let ptr = self.gen_place(inner)?;
+                let value = self.builder.build_load(typ, ptr, "")?;
+                Ok(value.into_pointer_value())
+            }
         }
     }
 
@@ -612,42 +639,99 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         Ok(())
     }
 
-    fn place_typ(&mut self, place: &ir::Place) -> BasicTypeEnum<'ctx> {
-        match place {
-            ir::Place::Reg(reg) => self.reg_typ(*reg),
-            ir::Place::Field(base, index) => {
-                let base = self.place_typ(base);
-                base.into_struct_type()
-                    .get_field_type_at_index(*index as u32)
-                    .unwrap()
-            }
-            ir::Place::Index(base, ..) => {
-                let base = self.place_typ(base);
-                base.into_array_type().get_element_type()
-            }
-            _ => todo!(),
-        }
-    }
-
-    fn reg_typ(&mut self, reg: ir::RegId) -> BasicTypeEnum<'ctx> {
-        let typ = self.ir.reg_maps[&self.curr_fn][reg as usize].typ;
+    fn gen_place_typ(&mut self, place: &ir::Place) -> BasicTypeEnum<'ctx> {
+        let typ = self.place_typ(place);
         self.typ(typ)
     }
 
+    fn place_typ(&mut self, place: &ir::Place) -> TypId {
+        match place {
+            ir::Place::Reg(reg) => self.ir.reg_maps[&self.curr_fn][*reg as usize].typ,
+            ir::Place::Field(base, index) => {
+                let base = self.place_typ(base);
+                let index = *index as usize;
+                match self.tcx.types.shallow_resolve(base).clone() {
+                    Typ::NamedStruct(t) => *t.fields.get_index(index).unwrap().1,
+                    Typ::NamedTuple(t) => t.fields[index],
+                    Typ::Tuple(fields) => fields[index],
+                    Typ::Closure(.., captures) => match index {
+                        0 => self.tcx.types.reference(self.tcx.types.unit),
+                        1 => self
+                            .tcx
+                            .types
+                            .tuple(captures.iter().map(|(_, t)| *t).collect()),
+                        _ => unreachable!(),
+                    },
+                    _ => unreachable!(),
+                }
+            }
+            ir::Place::Index(base, ..) => {
+                let base = self.place_typ(base);
+                match self.tcx.types.shallow_resolve(base) {
+                    Typ::Array(elem, ..) => *elem,
+                    _ => unreachable!(),
+                }
+            }
+            ir::Place::Deref(base) => {
+                let base = self.place_typ(base);
+                match self.tcx.types.shallow_resolve(base) {
+                    Typ::Ref(inner) => *inner,
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
     fn declare_builtins(&mut self) {
+        let i64_type = self.context.i64_type();
         self.declare_builtin("print_f64", &[self.context.f64_type().into()]);
-        self.declare_builtin("print_i64", &[self.context.i64_type().into()]);
-        self.declare_builtin("print_u64", &[self.context.i64_type().into()]);
+        self.declare_builtin("print_i64", &[i64_type.into()]);
+        self.declare_builtin("print_u64", &[i64_type.into()]);
         self.declare_builtin("print_bool", &[self.context.bool_type().into()]);
         self.declare_builtin(
             "print_string",
             &[
                 self.context.ptr_type(AddressSpace::default()).into(),
-                self.context.i64_type().into(),
+                i64_type.into(),
             ],
         );
         self.declare_builtin("print_obj", &[]);
         self.declare_builtin("panic", &[]);
+        self.declare_alloc_fn();
+    }
+
+    fn declare_alloc_fn(&mut self) {
+        let typ = self
+            .context
+            .ptr_type(AddressSpace::from(GC_HEAP))
+            .fn_type(&[self.context.i64_type().into()], false);
+        let alloc_fn = self
+            .module
+            .add_function("alloc", typ, Some(Linkage::External));
+        self.builtin_functions.insert("alloc", alloc_fn);
+
+        let kind = |name: &str| Attribute::get_named_enum_kind_id(name);
+        alloc_fn.add_attribute(
+            AttributeLoc::Return,
+            self.context.create_enum_attribute(kind("noalias"), 0),
+        );
+        alloc_fn.add_attribute(
+            AttributeLoc::Function,
+            self.context.create_enum_attribute(kind("nounwind"), 0),
+        );
+        alloc_fn.add_attribute(
+            AttributeLoc::Function,
+            self.context.create_enum_attribute(kind("willreturn"), 0),
+        );
+        alloc_fn.add_attribute(
+            AttributeLoc::Function,
+            self.context
+                .create_enum_attribute(kind("allocsize"), (0u64 << 32) | (u32::MAX as u64)),
+        );
+        alloc_fn.add_attribute(
+            AttributeLoc::Function,
+            self.context.create_enum_attribute(kind("allockind"), 1 | 8),
+        );
     }
 
     fn declare_builtin(&mut self, name: &'static str, args: &[BasicMetadataTypeEnum<'ctx>]) {
@@ -681,10 +765,18 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             return *f;
         }
         let def = &self.ir.closures[&closure];
-        let Typ::Closure(f, ..) = self.tcx.types.shallow_resolve(def.typ).clone() else {
+        let Typ::Closure(f, .., captures) = self.tcx.types.shallow_resolve(def.typ).clone() else {
             unreachable!()
         };
-        let params: Vec<_> = f.params.iter().map(|t| self.typ(*t).into()).collect();
+        let mut params: Vec<_> = f.params.iter().map(|t| self.typ(*t).into()).collect();
+        if !captures.is_empty() {
+            let env_typ = self
+                .tcx
+                .types
+                .tuple(captures.iter().map(|(_, t)| *t).collect());
+            let env_typ = self.typ(env_typ);
+            params.insert(0, env_typ.into());
+        }
         let ret = self.typ(f.ret);
         let fn_typ = ret.fn_type(&params, false);
         let name = self.interner.lookup(def.name);
@@ -738,7 +830,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     .struct_type(&[fn_ptr.into(), env_typ.into()], false)
                     .into()
             }
-            t => todo!("{t:?}"),
+            Typ::Ref(..) => self.context.ptr_type(AddressSpace::from(GC_HEAP)).into(),
+            Typ::Unknown(..) | Typ::TypeParam(..) => unreachable!(),
         }
     }
 
