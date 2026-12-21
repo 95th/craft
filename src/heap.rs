@@ -1,262 +1,235 @@
-use std::{
-    mem,
-    ops::{Deref, DerefMut},
-};
-
-use crate::types::layout::{LayoutId, LayoutKind, Layouts};
+use std::mem::{self, MaybeUninit};
 
 const INITIAL_HEAP_SIZE: usize = 100 * 1024;
+const MAX_ALIGN: usize = 8;
 
 pub struct Heap {
-    storage: HeapStorage,
-    layouts: Layouts,
+    raw: RawHeap,
+    next_capacity: usize,
 }
 
 impl Heap {
-    pub fn new(layouts: Layouts) -> Self {
+    pub fn new() -> Self {
         Self {
-            storage: HeapStorage::with_capacity(INITIAL_HEAP_SIZE),
-            layouts,
+            raw: RawHeap::with_capacity(INITIAL_HEAP_SIZE),
+            next_capacity: INITIAL_HEAP_SIZE,
         }
     }
 
-    pub fn len_of(&self, layout: LayoutId) -> usize {
-        self.layouts.get(layout).size as usize
+    pub fn can_allocate(&self, size: usize) -> bool {
+        self.raw.can_allocate(size)
     }
 
-    pub fn can_allocate(&self, len: usize) -> bool {
-        self.storage.can_allocate(len)
+    pub fn alloc(&mut self, size: usize, layout: &'static Layout) -> *mut u8 {
+        self.raw.alloc(size, layout)
     }
 
-    pub fn alloc(&mut self, data: &[u8], layout: LayoutId) -> usize {
-        self.storage.alloc(data, layout)
-    }
+    pub fn reserve(&mut self, size: usize, roots: &[*mut *mut u8]) {
+        let additional = self.raw.get_alloc_size(size);
+        let capacity = self.next_capacity.max(self.raw.len + additional);
+        let mut to_heap = RawHeap::with_capacity(capacity);
 
-    pub fn alloc_string(&mut self, data: &[u8]) -> usize {
-        let item = self.layouts.u8();
-        let array = self.layouts.array(item, data.len());
-        self.storage.alloc(data, array)
-    }
-
-    pub fn data(&self, obj: usize, len: usize) -> &[u8] {
-        &self.storage[obj..obj + len]
-    }
-
-    pub fn data_mut(&mut self, obj: usize, len: usize) -> &mut [u8] {
-        &mut self.storage[obj..obj + len]
-    }
-
-    pub fn get_len(&self, obj: usize) -> u32 {
-        let header = self.storage.header(obj);
-        let layout = self.layouts.get(header.layout);
-        let LayoutKind::Array(el) = layout.kind else {
-            unreachable!()
-        };
-        let size = layout.size;
-        let el_size = self.layouts.get(el).size;
-        if el_size == 0 {
-            return 0;
-        }
-        size / el_size
-    }
-
-    pub fn gc_and_reserve(
-        &mut self,
-        additional: usize,
-        roots: Vec<(u64, GcRoot)>,
-        mut callback: impl FnMut(u64, GcRoot),
-    ) {
-        let mut storage = HeapStorage::with_capacity(INITIAL_HEAP_SIZE);
-        for (obj, root) in roots {
-            let new_obj = self
-                .storage
-                .forward_obj(obj as usize, &mut storage, &self.layouts);
-            callback(new_obj, root);
+        for &root in roots {
+            let obj = unsafe { *root };
+            if obj.is_null() {
+                continue;
+            }
+            let obj = self.raw.obj_offset(obj);
+            let new_obj = self.raw.forward_obj(obj, &mut to_heap);
+            unsafe {
+                *root = to_heap.obj_mut_ptr(new_obj as usize);
+            }
         }
 
         let mut curr = 0;
-        while curr < storage.len() {
-            curr += HEADER_LEN;
-            let header = storage.header(curr);
-
-            forward_recursively(
-                curr,
-                header.layout,
-                &self.layouts,
-                &mut self.storage,
-                &mut storage,
-            );
-            let layout = self.layouts.get(header.layout);
-            curr += layout.size as usize;
+        while curr < to_heap.len {
+            let header = to_heap.header(curr + HEADER_LEN);
+            self.traverse_and_forward(&mut to_heap, curr, header.layout);
+            curr += header.len;
         }
 
-        let needed = storage.len() + additional + HEADER_LEN;
-        let new_capacity = if needed * 2 > self.storage.capacity() {
-            std::cmp::max(needed * 2, self.storage.capacity() * 2)
-        } else if needed * 2 < self.storage.capacity() / 4 {
-            std::cmp::max(self.storage.capacity() / 2, INITIAL_HEAP_SIZE)
+        let needed = to_heap.len + additional;
+        self.next_capacity = if needed * 2 > self.raw.capacity() {
+            std::cmp::max(needed * 2, self.raw.capacity() * 2)
+        } else if needed * 2 < self.raw.capacity() / 4 {
+            std::cmp::max(self.raw.capacity() / 2, INITIAL_HEAP_SIZE)
         } else {
-            self.storage.capacity()
+            self.raw.capacity()
         };
-        let to_reserve = new_capacity - storage.len();
-        storage.reserve(to_reserve);
 
         if cfg!(feature = "trace") {
             println!(
                 "GC: before: {}(capacity: {}), after: {}(capacity: {})",
-                self.storage.len(),
-                self.storage.capacity(),
-                storage.len(),
-                storage.capacity()
+                self.raw.len,
+                self.raw.capacity(),
+                to_heap.len,
+                to_heap.capacity()
             );
         }
 
-        self.storage = storage;
+        self.raw = to_heap;
     }
-}
 
-fn forward_recursively(
-    offset: usize,
-    layout: LayoutId,
-    layouts: &Layouts,
-    old: &mut HeapStorage,
-    new: &mut HeapStorage,
-) {
-    let layout = layouts.get(layout);
-    match layout.kind {
-        LayoutKind::Scalar => {}
-        LayoutKind::Array(item) => {
-            let item_layout = layouts.get(item);
-            let len = if item_layout.size == 0 {
-                0
-            } else {
-                layout.size / item_layout.size
-            };
-            for i in 0..len {
-                let index_offset = i * item_layout.size;
-                forward_recursively(offset + index_offset as usize, item, layouts, old, new);
+    fn traverse_and_forward(
+        &mut self,
+        to_heap: &mut RawHeap,
+        offset: usize,
+        layout: &'static Layout,
+    ) {
+        match *layout {
+            Layout::Scalar => {}
+            Layout::Ref => {
+                let obj = self.raw.read_u64(offset) as usize;
+                let new_obj = self.raw.forward_obj(obj, to_heap);
+                to_heap.write_u64(offset, new_obj as u64);
             }
-        }
-        LayoutKind::Struct { ref fields } => {
-            for field in fields.iter() {
-                forward_recursively(
-                    offset + field.offset as usize,
-                    field.layout,
-                    layouts,
-                    old,
-                    new,
-                );
+            Layout::Struct { fields } => {
+                for &(field, layout) in fields.iter() {
+                    let field = offset + field as usize;
+                    self.traverse_and_forward(to_heap, field, layout);
+                }
             }
-        }
-        LayoutKind::Heap(..) => {
-            let obj = old.read_u64(offset) as usize;
-            let new_obj = old.forward_obj(obj, new, layouts);
-            new.write_u64(offset, new_obj);
+            Layout::Array { elem, stride, len } => {
+                for i in 0..len as usize {
+                    let element = offset + i * stride as usize;
+                    self.traverse_and_forward(to_heap, element, elem);
+                }
+            }
         }
     }
 }
 
-struct HeapStorage {
-    data: Vec<u8>,
+struct RawHeap {
+    len: usize,
+    data: Box<[MaybeUninit<u8>]>,
 }
 
-impl HeapStorage {
+impl RawHeap {
     fn with_capacity(capacity: usize) -> Self {
         Self {
-            data: Vec::with_capacity(capacity),
+            len: 0,
+            data: Box::new_uninit_slice(capacity),
         }
     }
 
-    fn can_allocate(&self, len_bytes: usize) -> bool {
-        self.len() + len_bytes + HEADER_LEN <= self.capacity()
+    fn capacity(&self) -> usize {
+        self.data.len()
+    }
+
+    fn can_allocate(&self, size: usize) -> bool {
+        let len = self.get_alloc_size(size);
+        self.len + len <= self.capacity()
+    }
+
+    fn alloc(&mut self, size: usize, layout: &'static Layout) -> *mut u8 {
+        let len = self.get_alloc_size(size);
+        assert!(self.len + len <= self.capacity());
+        let header = ObjHeader {
+            len,
+            layout,
+            forwarded: false,
+        };
+        let idx = self.len;
+        let ptr = self.obj_mut_ptr(idx + HEADER_LEN);
+        unsafe {
+            let header_ptr = ptr.sub(HEADER_LEN) as *mut ObjHeader;
+            header_ptr.write(header);
+        }
+        self.len += len;
+        ptr
+    }
+
+    fn get_alloc_size(&self, size: usize) -> usize {
+        debug_assert!(self.len.is_multiple_of(MAX_ALIGN));
+        let mut next = self.len + HEADER_LEN + size;
+        next = next.next_multiple_of(MAX_ALIGN);
+        next - self.len
     }
 
     fn header(&self, obj: usize) -> ObjHeader {
-        let data: [u8; HEADER_LEN] = *self[obj - HEADER_LEN..].first_chunk().unwrap();
-        ObjHeader::from_data(data)
+        unsafe {
+            let ptr = self.obj_ptr(obj).sub(HEADER_LEN) as *const ObjHeader;
+            ptr.read()
+        }
     }
 
-    fn forward_obj(&mut self, obj: usize, target: &mut Self, layouts: &Layouts) -> u64 {
-        let header = self.header(obj);
+    fn forward_obj(&mut self, old: usize, to_heap: &mut Self) -> usize {
+        let mut header = self.header(old);
         if header.forwarded {
-            return self.forward_address(obj);
+            return self.forwarding_address(old);
         }
 
-        let new_obj = (target.len() + HEADER_LEN) as u64;
-        let len = layouts.get(header.layout).size as usize;
-        target.extend_from_slice(&self[obj - HEADER_LEN..obj + len]);
-        self[obj - HEADER_LEN] = 1;
-        self.write_u64(obj - HEADER_LEN + 1, new_obj);
-        new_obj
+        let new = to_heap.len;
+        to_heap.data[new..new + header.len].copy_from_slice(&self.data[old..old + header.len]);
+
+        header.forwarded = true;
+        header.len = new as usize;
+        unsafe {
+            let ptr = self.obj_mut_ptr(old).sub(HEADER_LEN) as *mut ObjHeader;
+            ptr.write(header);
+        }
+        new
     }
 
-    fn forward_address(&self, obj: usize) -> u64 {
-        debug_assert!(self.header(obj).forwarded);
-        self.read_u64(obj + 1)
+    fn forwarding_address(&self, obj: usize) -> usize {
+        let header = self.header(obj);
+        debug_assert!(header.forwarded);
+        header.len
     }
 
     fn read_u64(&self, i: usize) -> u64 {
-        let chunk = self[i..i + 8].first_chunk().unwrap();
-        u64::from_ne_bytes(*chunk)
+        unsafe {
+            let ptr = self.data.as_ptr().add(i) as *const u64;
+            *ptr
+        }
     }
 
     fn write_u64(&mut self, i: usize, value: u64) {
-        let chunk = self[i..i + 8].first_chunk_mut().unwrap();
-        *chunk = value.to_ne_bytes();
+        unsafe {
+            let ptr = self.data.as_mut_ptr().add(i) as *mut u64;
+            *ptr = value;
+        }
     }
 
-    fn alloc(&mut self, data: &[u8], layout: LayoutId) -> usize {
-        let header = ObjHeader {
-            forwarded: false,
-            layout,
-        };
-        let index = self.data.len();
-        self.data.reserve(HEADER_LEN + data.len());
-        self.data.extend_from_slice(&header.to_data());
-        self.data.extend_from_slice(data);
-        index + HEADER_LEN
+    fn obj_mut_ptr(&mut self, obj: usize) -> *mut u8 {
+        unsafe { self.data.as_mut_ptr().add(obj) as *mut u8 }
     }
-}
 
-impl Deref for HeapStorage {
-    type Target = Vec<u8>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.data
+    fn obj_ptr(&self, obj: usize) -> *const u8 {
+        unsafe { self.data.as_ptr().add(obj) as *const u8 }
     }
-}
 
-impl DerefMut for HeapStorage {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.data
+    fn obj_offset(&self, obj: *mut u8) -> usize {
+        obj as usize - self.data.as_ptr() as usize
     }
 }
 
 const HEADER_LEN: usize = mem::size_of::<ObjHeader>();
 
 const _: () = {
-    assert!(HEADER_LEN == 8);
+    assert!(HEADER_LEN == 24);
 };
-
-#[derive(Clone, Copy)]
-pub enum GcRoot {
-    StringPool(usize),
-    Stack(usize),
-}
 
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct ObjHeader {
+    // When true, the `len` field contains the forwarding address
     forwarded: bool,
-    layout: LayoutId,
+    len: usize,
+    layout: &'static Layout,
 }
 
-impl ObjHeader {
-    fn to_data(self) -> [u8; HEADER_LEN] {
-        unsafe { mem::transmute(self) }
-    }
-
-    fn from_data(data: [u8; HEADER_LEN]) -> Self {
-        unsafe { mem::transmute(data) }
-    }
+#[derive(Debug, PartialEq, Eq, Hash)]
+#[repr(C)]
+pub enum Layout {
+    Scalar,
+    Ref,
+    Struct {
+        fields: &'static [(u32, &'static Layout)],
+    },
+    Array {
+        elem: &'static Layout,
+        stride: u64,
+        len: u64,
+    },
 }
