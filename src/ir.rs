@@ -151,12 +151,8 @@ impl<'a> Lowering<'a> {
     }
 
     fn lower_closure(&mut self, closure: ast::ExprId) {
-        self.param_count = 0;
         let typ = self.tcx.expr_types[&closure];
-        let Typ::Closure(.., captures) = self.tcx.types.shallow_resolve(typ).clone() else {
-            unreachable!()
-        };
-        if !captures.is_empty() {
+        if let Typ::Closure(f) = self.tcx.types.shallow_resolve(typ).clone() {
             let typ = self.closure_value_typ(typ);
             let env_typ = match self.tcx.types.shallow_resolve(typ) {
                 Typ::Tuple(fields) => fields[1],
@@ -164,11 +160,14 @@ impl<'a> Lowering<'a> {
             };
             let env_reg = self.new_reg(env_typ, Some(0));
             let env = Place::Reg(env_reg);
-            for (i, (symbol, _)) in captures.iter().enumerate() {
+            for (i, (symbol, _)) in f.captures.iter().enumerate() {
                 self.symbol_registers.insert(*symbol, env.field(i as u16));
             }
-            self.param_count += 1;
+            self.param_count = 1;
+        } else {
+            self.param_count = 0;
         }
+
         let ast::Expr::Closure(ref c) = self.ast.exprs[closure] else {
             unreachable!();
         };
@@ -367,6 +366,7 @@ impl<'a> Lowering<'a> {
                         }
                         Operand::Constant(..) => unreachable!(),
                         Operand::Place(mut callee) => {
+                            // Check if it is a closure
                             if let Typ::Tuple(fields) = self.tcx.types.shallow_resolve(callee_typ) {
                                 args.insert(0, Operand::Place(callee.field(1)));
                                 callee = callee.field(0);
@@ -597,21 +597,18 @@ impl<'a> Lowering<'a> {
                 self.closure_worklist.push_back((expr, function_id));
 
                 let typ = self.tcx.expr_types[&expr];
-                let Typ::Closure(.., captures) = self.tcx.types.shallow_resolve(typ).clone() else {
-                    unreachable!();
+                match self.tcx.types.shallow_resolve(typ).clone() {
+                    Typ::Closure(f) => {
+                        self.store_constant(dest.field(0), Constant::Function(function_id));
+                        let env = dest.field(1);
+                        for (i, (symbol, _)) in f.captures.iter().enumerate() {
+                            let place = self.symbol_registers[symbol].clone();
+                            self.store_value(env.field(i as u16), RValue::place(place));
+                        }
+                    }
+                    Typ::Fn(..) => self.store_constant(dest, Constant::Function(function_id)),
+                    _ => unreachable!(),
                 };
-
-                if captures.is_empty() {
-                    self.store_constant(dest, Constant::Function(function_id));
-                    return;
-                };
-
-                self.store_constant(dest.field(0), Constant::Function(function_id));
-                let env = dest.field(1);
-                for (i, (symbol, _)) in captures.iter().enumerate() {
-                    let place = self.symbol_registers[symbol].clone();
-                    self.store_value(env.field(i as u16), RValue::place(place));
-                }
             }
             ast::Expr::Error => unreachable!(),
         }
@@ -824,44 +821,39 @@ impl<'a> Lowering<'a> {
     }
 
     fn closure_fn_typ(&mut self, typ: TypId) -> TypId {
-        let Typ::Closure(f, .., captures) = self.tcx.types.shallow_resolve(typ).clone() else {
+        let Typ::Closure(f) = self.tcx.types.shallow_resolve(typ).clone() else {
             return typ;
         };
-        let mut params = f.params;
-        if !captures.is_empty() {
-            let fields = captures
-                .iter()
-                .map(|(_, t)| {
-                    let t = self.closure_value_typ(*t);
-                    self.tcx.types.reference(t)
-                })
-                .collect();
-            let env = self.tcx.types.tuple(fields);
-            params = [env]
-                .into_iter()
-                .chain(params.iter().map(|t| self.closure_value_typ(*t)))
-                .collect();
-        }
-        let ret = self.closure_value_typ(f.ret);
+        let mut params = f.sig.params;
+        let fields = f
+            .captures
+            .iter()
+            .map(|(_, t)| {
+                let t = self.closure_value_typ(*t);
+                self.tcx.types.reference(t)
+            })
+            .collect();
+        let env = self.tcx.types.tuple(fields);
+        params = [env]
+            .into_iter()
+            .chain(params.iter().map(|t| self.closure_value_typ(*t)))
+            .collect();
+        let ret = self.closure_value_typ(f.sig.ret);
         let fn_typ = self.tcx.types.function([].into(), params, ret);
         self.concrete_typ(fn_typ)
     }
 
     fn closure_value_typ(&mut self, typ: TypId) -> TypId {
-        let Typ::Closure(.., captures) = self.tcx.types.shallow_resolve(typ).clone() else {
+        let Typ::Closure(..) = self.tcx.types.shallow_resolve(typ) else {
             return typ;
         };
         let fn_typ = self.closure_fn_typ(typ);
-        if captures.is_empty() {
-            fn_typ
-        } else {
-            let env_typ = match self.tcx.types.shallow_resolve(fn_typ) {
-                Typ::Fn(f) => f.params[0],
-                _ => unreachable!(),
-            };
-            let tuple_typ = self.tcx.types.tuple([fn_typ, env_typ].into());
-            self.concrete_typ(tuple_typ)
-        }
+        let env_typ = match self.tcx.types.shallow_resolve(fn_typ) {
+            Typ::Fn(f) => f.params[0],
+            _ => unreachable!(),
+        };
+        let tuple_typ = self.tcx.types.tuple([fn_typ, env_typ].into());
+        self.concrete_typ(tuple_typ)
     }
 }
 

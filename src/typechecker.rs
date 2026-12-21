@@ -522,7 +522,7 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
             let callee_typ = check_expr(c, callee);
             let f = match c.types.shallow_resolve(callee_typ).clone() {
                 Typ::Fn(f) => f,
-                Typ::Closure(f, ..) => f,
+                Typ::Closure(f) => f.sig,
                 _ => {
                     c.error("call expression requires function", c.ast.exprs.span(node));
                     return c.types.fresh_var();
@@ -701,12 +701,16 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
             c.unify(ret, body_typ, c.ast.exprs.span(f.body));
             c.containing_return_typ = prev_containing_return_typ;
             let captures = ClosureCapture::new(c.ast, &c.bcx).collect(node);
-            c.captured_symbols.extend(&captures);
-            let captures = captures
-                .into_iter()
-                .map(|symbol| (symbol, c.symbol_types[&symbol]))
-                .collect();
-            c.types.closure(node, params, ret, captures)
+            if captures.is_empty() {
+                c.types.function([].into(), params, ret)
+            } else {
+                c.captured_symbols.extend(&captures);
+                let captures = captures
+                    .into_iter()
+                    .map(|symbol| (symbol, c.symbol_types[&symbol]))
+                    .collect();
+                c.types.closure(node, params, ret, captures)
+            }
         }
         Expr::Alloc(e) => {
             let typ = check_expr(c, e);
@@ -878,8 +882,8 @@ fn write_typ(typ: TypId, c: &mut TypeChecker, buf: &mut String) {
             buf.push_str(") -> ");
             write_typ(f.ret, c, buf);
         }
-        Typ::Closure(_, expr, ..) => {
-            write!(buf, "closure:{}", expr.to_idx()).unwrap();
+        Typ::Closure(f) => {
+            write!(buf, "closure:{}", f.decl.to_idx()).unwrap();
         }
         Typ::Unit => buf.push_str("()"),
         Typ::Bool => buf.push_str("bool"),

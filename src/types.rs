@@ -28,7 +28,7 @@ pub enum Typ {
     NamedTuple(NamedTupleTy),
     TypeParam(SymbolId),
     Fn(FnTy),
-    Closure(FnTy, ExprId, P<[(SymbolId, TypId)]>),
+    Closure(ClosureTy),
     Tuple(P<[TypId]>),
     Array(TypId, u32),
 }
@@ -38,6 +38,13 @@ pub struct FnTy {
     pub type_params: P<[TypId]>,
     pub params: P<[TypId]>,
     pub ret: TypId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ClosureTy {
+    pub sig: FnTy,
+    pub decl: ExprId,
+    pub captures: P<[(SymbolId, TypId)]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,15 +145,15 @@ impl TypeContext {
         ret: TypId,
         captures: P<[(SymbolId, TypId)]>,
     ) -> TypId {
-        self.intern(Typ::Closure(
-            FnTy {
+        self.intern(Typ::Closure(ClosureTy {
+            sig: FnTy {
                 type_params: [].into(),
                 params,
                 ret,
             },
-            expr,
+            decl: expr,
             captures,
-        ))
+        }))
     }
 
     pub fn reference(&mut self, typ: TypId) -> TypId {
@@ -262,10 +269,10 @@ impl TypeContext {
                 self.unify_list(&a.params, &b.params);
                 self.unify(a.ret, b.ret)
             }
-            (Typ::Closure(a, ..), Typ::Closure(b, ..)) => {
-                self.unify_list(&a.type_params, &b.type_params);
-                self.unify_list(&a.params, &b.params);
-                self.unify(a.ret, b.ret)
+            (Typ::Closure(a), Typ::Closure(b)) => {
+                self.unify_list(&a.sig.type_params, &b.sig.type_params);
+                self.unify_list(&a.sig.params, &b.sig.params);
+                self.unify(a.sig.ret, b.sig.ret)
             }
             (Typ::NamedStruct(a), Typ::NamedStruct(b)) => {
                 self.unify_list(&a.type_params, &b.type_params);
@@ -530,8 +537,8 @@ impl TypeContext {
                 buf.push_str(") -> ");
                 self.write_typ(f.ret, buf);
             }
-            Typ::Closure(_, expr, _) => {
-                write!(buf, "closure:{}", expr.to_idx()).unwrap();
+            Typ::Closure(f) => {
+                write!(buf, "closure:{}", f.decl.to_idx()).unwrap();
             }
             Typ::Unit => buf.push_str("()"),
             Typ::Bool => buf.push_str("bool"),
