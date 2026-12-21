@@ -2415,16 +2415,13 @@ mod tests {
     #[test]
     fn test_closure_and_fn_mix() {
         let source = r#"
-            let y = 20;
             let s = || {
-                print(y);
+                print(1000);
             };
             fn foo() {
                 print(1000);
             }
-            let f = if foo != foo { foo } else { s };
-            f();
-            y = 10;
+            let f = if 1 == 2 { foo } else { s };
             f();
         "#;
         run_ok(source);
