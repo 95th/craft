@@ -158,7 +158,6 @@ impl<'a> Lowering<'a> {
                 Typ::Tuple(fields) => fields[1],
                 _ => unreachable!(),
             };
-            let env_typ = self.tcx.types.reference(env_typ);
             let env_reg = self.new_reg(env_typ, Some(0));
             let env = Place::Reg(env_reg).deref();
             for (i, (symbol, _)) in f.captures.iter().enumerate() {
@@ -369,21 +368,9 @@ impl<'a> Lowering<'a> {
                         Operand::Place(mut callee) => {
                             // Check if it is a closure
                             if let Typ::Tuple(fields) = self.tcx.types.shallow_resolve(callee_typ) {
-                                callee_typ = fields[0];
-                                let env_typ = fields[1];
-                                let env_reg = self.new_reg(env_typ, None);
-                                self.store_value(
-                                    Place::Reg(env_reg),
-                                    RValue::place(callee.field(1)),
-                                );
-                                let env_ptr_typ = self.tcx.types.reference(env_typ);
-                                let env_ptr = self.new_reg(env_ptr_typ, None);
-                                self.store_value(
-                                    Place::Reg(env_ptr),
-                                    RValue::Ref(Place::Reg(env_reg)),
-                                );
-                                args.insert(0, Operand::Place(Place::Reg(env_ptr)));
+                                args.insert(0, Operand::Place(callee.field(1)));
                                 callee = callee.field(0);
+                                callee_typ = fields[0];
                             }
                             self.store_value(
                                 dest,
@@ -626,12 +613,25 @@ impl<'a> Lowering<'a> {
                 let typ = self.tcx.expr_types[&expr];
                 match self.tcx.types.shallow_resolve(typ).clone() {
                     Typ::Closure(f) => {
-                        self.store_constant(dest.field(0), Constant::Function(function_id));
-                        let env = dest.field(1);
+                        let typ = self.closure_value_typ(typ);
+                        let env_typ = match self.tcx.types.shallow_resolve(typ) {
+                            Typ::Tuple(fields) => fields[1],
+                            _ => unreachable!(),
+                        };
+                        let env_typ = match self.tcx.types.shallow_resolve(env_typ) {
+                            Typ::Ref(t) => *t,
+                            _ => unreachable!(),
+                        };
+                        let env = self.new_reg(env_typ, None);
                         for (i, (symbol, _)) in f.captures.iter().enumerate() {
                             let place = self.symbol_registers[symbol].clone();
-                            self.store_value(env.field(i as u16), RValue::place(place));
+                            self.store_value(Place::Reg(env).field(i as u16), RValue::place(place));
                         }
+                        self.store_constant(dest.field(0), Constant::Function(function_id));
+                        self.store_value(
+                            dest.field(1),
+                            RValue::HeapAlloc(Operand::Place(Place::Reg(env))),
+                        );
                     }
                     Typ::Fn(..) => self.store_constant(dest, Constant::Function(function_id)),
                     _ => unreachable!(),
@@ -880,10 +880,6 @@ impl<'a> Lowering<'a> {
             Typ::Fn(f) => f.params[0],
             _ => unreachable!(),
         };
-        let env_typ = match self.tcx.types.shallow_resolve(env_typ) {
-            Typ::Ref(x) => *x,
-            _ => unreachable!(),
-        };
         let tuple_typ = self.tcx.types.tuple([fn_typ, env_typ].into());
         self.concrete_typ(tuple_typ)
     }
@@ -1056,7 +1052,6 @@ pub enum RValue {
     I64Neg(Operand),
     String(StrId),
     HeapAlloc(Operand),
-    Ref(Place),
     Call {
         callee: Operand,
         callee_typ: TypId,

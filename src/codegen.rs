@@ -22,6 +22,8 @@ use crate::{
     types::{Typ, TypId},
 };
 
+const GC_HEAP: u16 = 1;
+
 pub struct Codegen<'ctx, 'a> {
     ir: &'a ir::Ir,
     tcx: &'a mut TyCtxt,
@@ -126,34 +128,25 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             .unwrap();
         self.module.set_triple(&triple);
 
-        let pass_options = PassBuilderOptions::create();
         self.module.run_passes(
             if cfg!(feature = "opt") {
-                "default<O2>,rewrite-statepoints-for-gc"
+                "default<O2>"
             } else {
-                "module(function(mem2reg))"
+                "mem2reg"
             },
             &machine,
-            pass_options,
+            PassBuilderOptions::create(),
+        )?;
+
+        self.module.run_passes(
+            "rewrite-statepoints-for-gc",
+            &machine,
+            PassBuilderOptions::create(),
         )?;
 
         if cfg!(feature = "trace") {
             println!("After passes:");
             println!("{}", self.module.to_string());
-        }
-
-        if cfg!(feature = "opt") {
-            let pass_options = PassBuilderOptions::create();
-            self.module.run_passes(
-                "default<O2>,rewrite-statepoints-for-gc",
-                &machine,
-                pass_options,
-            )?;
-
-            if cfg!(feature = "trace") {
-                println!("After opt:");
-                println!("{}", self.module.to_string());
-            }
         }
 
         std::fs::create_dir_all("target/craft").map_err(|e| Error::Codegen(e.to_string()))?;
@@ -339,10 +332,6 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     .unwrap()
                     .into_pointer_value();
                 self.builder.build_store(ptr, value)?;
-                ptr.into()
-            }
-            ir::RValue::Ref(place) => {
-                let ptr = self.gen_place(place)?;
                 ptr.into()
             }
             ir::RValue::Call {
@@ -759,7 +748,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     fn declare_alloc_fn(&mut self) {
         let typ = self
             .context
-            .ptr_type(AddressSpace::default())
+            .ptr_type(AddressSpace::from(GC_HEAP))
             .fn_type(&[self.context.i64_type().into()], false);
         let alloc_fn = self
             .module
@@ -802,6 +791,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             .module
             .add_function(name, fn_typ, Some(Linkage::Private));
         fun.set_gc("statepoint-example");
+        let attr_kind = Attribute::get_named_enum_kind_id("noinline");
+        let attr = self.context.create_enum_attribute(attr_kind, 0);
+        fun.add_attribute(Loc::Function, attr);
         self.functions.insert(function, fun);
         self.function_worklist.push_back(function);
         fun
@@ -837,7 +829,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     false,
                 )
                 .into(),
-            Typ::Ref(..) => self.context.ptr_type(AddressSpace::default()).into(),
+            Typ::Ref(..) => self.context.ptr_type(AddressSpace::from(GC_HEAP)).into(),
             Typ::Unknown(..) | Typ::TypeParam(..) | Typ::Closure(..) => unreachable!(),
         }
     }
