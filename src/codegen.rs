@@ -265,6 +265,10 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 self.builder.build_store(ptr, value)?;
                 ptr.into()
             }
+            ir::RValue::Ref(place) => {
+                let ptr = self.gen_place(place)?;
+                ptr.into()
+            }
             ir::RValue::Call {
                 callee,
                 callee_typ,

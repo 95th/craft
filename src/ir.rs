@@ -158,8 +158,9 @@ impl<'a> Lowering<'a> {
                 Typ::Tuple(fields) => fields[1],
                 _ => unreachable!(),
             };
+            let env_typ = self.tcx.types.reference(env_typ);
             let env_reg = self.new_reg(env_typ, Some(0));
-            let env = Place::Reg(env_reg);
+            let env = Place::Reg(env_reg).deref();
             for (i, (symbol, _)) in f.captures.iter().enumerate() {
                 self.symbol_registers.insert(*symbol, env.field(i as u16));
             }
@@ -368,9 +369,13 @@ impl<'a> Lowering<'a> {
                         Operand::Place(mut callee) => {
                             // Check if it is a closure
                             if let Typ::Tuple(fields) = self.tcx.types.shallow_resolve(callee_typ) {
-                                args.insert(0, Operand::Place(callee.field(1)));
-                                callee = callee.field(0);
                                 callee_typ = fields[0];
+                                let env_typ = fields[1];
+                                let env_typ = self.tcx.types.reference(env_typ);
+                                let env_ptr = self.new_reg(env_typ, None);
+                                self.store_value(Place::Reg(env_ptr), RValue::Ref(callee.field(1)));
+                                args.insert(0, Operand::Place(Place::Reg(env_ptr)));
+                                callee = callee.field(0);
                             }
                             self.store_value(
                                 dest,
@@ -834,6 +839,7 @@ impl<'a> Lowering<'a> {
             })
             .collect();
         let env = self.tcx.types.tuple(fields);
+        let env = self.tcx.types.reference(env);
         params = [env]
             .into_iter()
             .chain(params.iter().map(|t| self.closure_value_typ(*t)))
@@ -850,6 +856,10 @@ impl<'a> Lowering<'a> {
         let fn_typ = self.closure_fn_typ(typ);
         let env_typ = match self.tcx.types.shallow_resolve(fn_typ) {
             Typ::Fn(f) => f.params[0],
+            _ => unreachable!(),
+        };
+        let env_typ = match self.tcx.types.shallow_resolve(env_typ) {
+            Typ::Ref(x) => *x,
             _ => unreachable!(),
         };
         let tuple_typ = self.tcx.types.tuple([fn_typ, env_typ].into());
@@ -1024,6 +1034,7 @@ pub enum RValue {
     I64Neg(Operand),
     String(StrId),
     HeapAlloc(Operand),
+    Ref(Place),
     Call {
         callee: Operand,
         callee_typ: TypId,
@@ -1285,6 +1296,7 @@ impl<'a> Regs<'a> {
             RValue::I64Neg(operand) => self.visit_operand(operand, visitor),
             RValue::String(..) => {}
             RValue::HeapAlloc(operand, ..) => self.visit_operand(operand, visitor),
+            RValue::Ref(place) => self.visit_place(place, visitor),
             RValue::Call { callee, args, .. } => {
                 self.visit_operand(callee, visitor);
                 for arg in args {
