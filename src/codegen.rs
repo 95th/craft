@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::{collections::VecDeque, path::Path, process::Command};
 
 use inkwell::{
     AddressSpace, FloatPredicate, IntPredicate, OptimizationLevel,
@@ -8,7 +8,7 @@ use inkwell::{
     context::Context,
     module::{Linkage, Module},
     passes::PassBuilderOptions,
-    targets::{CodeModel, InitializationConfig, RelocMode, Target, TargetMachine},
+    targets::{CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine},
     types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType},
     values::{BasicValueEnum, FunctionValue, PointerValue, StructValue},
 };
@@ -72,9 +72,12 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         }
         self.declare_builtins();
 
-        let main_ty = self.context.void_type().fn_type(&[], false);
-        let main_fn = self.module.add_function("main", main_ty, None);
-        self.gen_function(self.ir.main, main_fn)?;
+        let run_ty = self.context.void_type().fn_type(&[], false);
+        let run_fn = self
+            .module
+            .add_function("run", run_ty, Some(Linkage::Private));
+        self.gen_function(self.ir.main, run_fn)?;
+        self.generate_main(run_fn)?;
 
         while let Some(function) = self.function_worklist.pop_front() {
             let func = self.function(function);
@@ -87,16 +90,26 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             println!("{}", self.module.to_string());
         }
         self.module.verify()?;
-        if cfg!(feature = "opt") {
-            self.optimize()?;
-        }
         if cfg!(feature = "jit") {
             jit::run_module(&self.module)?;
+        } else {
+            self.write_to_file()?;
         }
         Ok(())
     }
 
-    fn optimize(&mut self) -> Result<(), Error> {
+    fn generate_main(&mut self, run_fn: FunctionValue<'_>) -> Result<(), Error> {
+        let i32_t = self.context.i32_type();
+        let main_ty = i32_t.fn_type(&[], false);
+        let main_fn = self.module.add_function("main", main_ty, None);
+        let bb = self.context.append_basic_block(main_fn, "entry");
+        self.builder.position_at_end(bb);
+        self.builder.build_call(run_fn, &[], "main")?;
+        self.builder.build_return(Some(&i32_t.const_zero()))?;
+        Ok(())
+    }
+
+    fn write_to_file(&mut self) -> Result<(), Error> {
         Target::initialize_native(&InitializationConfig::default())
             .map_err(|e| Error::Codegen(e))?;
         let triple = TargetMachine::get_default_triple();
@@ -113,13 +126,51 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             .unwrap();
         self.module.set_triple(&triple);
 
-        let pass_options = PassBuilderOptions::create();
-        self.module
-            .run_passes("default<O2>", &machine, pass_options)?;
+        if cfg!(feature = "opt") {
+            let pass_options = PassBuilderOptions::create();
+            self.module
+                .run_passes("default<O2>", &machine, pass_options)?;
 
-        if cfg!(feature = "trace") {
-            println!("After opt:");
-            println!("{}", self.module.to_string());
+            if cfg!(feature = "trace") {
+                println!("After opt:");
+                println!("{}", self.module.to_string());
+            }
+        }
+
+        std::fs::create_dir_all("target/craft").map_err(|e| Error::Codegen(e.to_string()))?;
+        machine.write_to_file(
+            &self.module,
+            FileType::Object,
+            Path::new("target/craft/main.o"),
+        )?;
+        machine.write_to_file(
+            &self.module,
+            FileType::Assembly,
+            Path::new("target/craft/main.s"),
+        )?;
+
+        Command::new("cargo")
+            .args(["build", "--release", "-p", "craft-runtime"])
+            .output()
+            .map_err(|e| Error::Codegen(e.to_string()))?;
+
+        Command::new("clang")
+            .args([
+                "target/craft/main.o",
+                "target/release/libcraft_runtime.a",
+                "-o",
+                "target/craft/craft",
+            ])
+            .output()
+            .map_err(|e| Error::Codegen(e.to_string()))?;
+
+        let out = Command::new("target/craft/craft")
+            .stdout(std::io::stdout())
+            .stderr(std::io::stderr())
+            .output()
+            .map_err(|e| Error::Codegen(e.to_string()))?;
+        if !out.status.success() {
+            return Err(Error::Runtime);
         }
         Ok(())
     }
@@ -195,23 +246,23 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 let value = self.gen_operand(operand)?;
                 match self.tcx.types.shallow_resolve(*typ) {
                     Typ::F64 => {
-                        let func = self.builtin_functions["print_f64"];
+                        let func = self.builtin_functions["craft_print_f64"];
                         self.builder.build_call(func, &[value.into()], "")?;
                     }
                     Typ::I64 => {
-                        let func = self.builtin_functions["print_i64"];
+                        let func = self.builtin_functions["craft_print_i64"];
                         self.builder.build_call(func, &[value.into()], "")?;
                     }
                     Typ::U64 => {
-                        let func = self.builtin_functions["print_u64"];
+                        let func = self.builtin_functions["craft_print_u64"];
                         self.builder.build_call(func, &[value.into()], "")?;
                     }
                     Typ::Bool => {
-                        let func = self.builtin_functions["print_bool"];
+                        let func = self.builtin_functions["craft_print_bool"];
                         self.builder.build_call(func, &[value.into()], "")?;
                     }
                     Typ::String => {
-                        let func = self.builtin_functions["print_string"];
+                        let func = self.builtin_functions["craft_print_string"];
                         let value = value.into_struct_value();
                         let ptr = self.builder.build_extract_value(value, 0, "ptr").unwrap();
                         let len = self.builder.build_extract_value(value, 1, "len").unwrap();
@@ -219,14 +270,14 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                             .build_call(func, &[ptr.into(), len.into()], "")?;
                     }
                     _ => {
-                        let func = self.builtin_functions["print_obj"];
+                        let func = self.builtin_functions["craft_print_obj"];
                         self.builder.build_call(func, &[], "")?;
                     }
                 }
             }
             ir::Statement::Panic => {
                 self.builder
-                    .build_call(self.builtin_functions["panic"], &[], "")?;
+                    .build_call(self.builtin_functions["craft_panic"], &[], "")?;
             }
         }
         Ok(())
@@ -256,9 +307,11 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             ir::RValue::HeapAlloc(operand) => {
                 let value = self.gen_operand(operand)?;
                 let size = value.get_type().size_of().unwrap();
-                let result =
-                    self.builder
-                        .build_call(self.builtin_functions["alloc"], &[size.into()], "")?;
+                let result = self.builder.build_call(
+                    self.builtin_functions["craft_alloc"],
+                    &[size.into()],
+                    "",
+                )?;
                 let ptr = result
                     .try_as_basic_value()
                     .basic()
@@ -666,19 +719,19 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 
     fn declare_builtins(&mut self) {
         let i64_type = self.context.i64_type();
-        self.declare_builtin("print_f64", &[self.context.f64_type().into()]);
-        self.declare_builtin("print_i64", &[i64_type.into()]);
-        self.declare_builtin("print_u64", &[i64_type.into()]);
-        self.declare_builtin("print_bool", &[self.context.bool_type().into()]);
+        self.declare_builtin("craft_print_f64", &[self.context.f64_type().into()]);
+        self.declare_builtin("craft_print_i64", &[i64_type.into()]);
+        self.declare_builtin("craft_print_u64", &[i64_type.into()]);
+        self.declare_builtin("craft_print_bool", &[self.context.bool_type().into()]);
         self.declare_builtin(
-            "print_string",
+            "craft_print_string",
             &[
                 self.context.ptr_type(AddressSpace::default()).into(),
                 i64_type.into(),
             ],
         );
-        self.declare_builtin("print_obj", &[]);
-        self.declare_builtin("panic", &[]);
+        self.declare_builtin("craft_print_obj", &[]);
+        self.declare_builtin("craft_panic", &[]);
         self.declare_alloc_fn();
     }
 
@@ -689,8 +742,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             .fn_type(&[self.context.i64_type().into()], false);
         let alloc_fn = self
             .module
-            .add_function("alloc", typ, Some(Linkage::External));
-        self.builtin_functions.insert("alloc", alloc_fn);
+            .add_function("craft_alloc", typ, Some(Linkage::External));
+        self.builtin_functions.insert("craft_alloc", alloc_fn);
 
         let set = |loc: Loc, name: &str, value: u64| {
             let name = Attribute::get_named_enum_kind_id(name);

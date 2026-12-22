@@ -7,7 +7,10 @@ edition = "2024"
 jit = []
 trace = ["craft-runtime/trace"]
 opt = []
-default = ["trace", "jit"]
+default = ["trace", "opt"]
+
+[profile.dev]
+panic = "abort"
 
 [profile.release]
 codegen-units = 1

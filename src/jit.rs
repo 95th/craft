@@ -6,14 +6,14 @@ use crate::Error;
 pub fn run_module(module: &Module) -> Result<(), Error> {
     let engine = module.create_jit_execution_engine(OptimizationLevel::Default)?;
     let mappings = [
-        ("print_u64", rt::print_u64 as *const ()),
-        ("print_i64", rt::print_i64 as *const ()),
-        ("print_f64", rt::print_f64 as *const ()),
-        ("print_obj", rt::print_obj as *const ()),
-        ("print_bool", rt::print_bool as *const ()),
-        ("print_string", rt::print_string as *const ()),
-        ("panic", rt::panic_fn as *const ()),
-        ("alloc", rt::alloc as *const ()),
+        ("craft_print_u64", rt::craft_print_u64 as *const ()),
+        ("craft_print_i64", rt::craft_print_i64 as *const ()),
+        ("craft_print_f64", rt::craft_print_f64 as *const ()),
+        ("craft_print_obj", rt::craft_print_obj as *const ()),
+        ("craft_print_bool", rt::craft_print_bool as *const ()),
+        ("craft_print_string", rt::craft_print_string as *const ()),
+        ("craft_panic", rt::craft_panic as *const ()),
+        ("craft_alloc", rt::craft_alloc as *const ()),
     ];
     for (name, fn_ptr) in mappings {
         if let Some(function) = module.get_function(name) {
