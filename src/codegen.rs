@@ -791,9 +791,6 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             .module
             .add_function(name, fn_typ, Some(Linkage::Private));
         fun.set_gc("statepoint-example");
-        let attr_kind = Attribute::get_named_enum_kind_id("noinline");
-        let attr = self.context.create_enum_attribute(attr_kind, 0);
-        fun.add_attribute(Loc::Function, attr);
         self.functions.insert(function, fun);
         self.function_worklist.push_back(function);
         fun
