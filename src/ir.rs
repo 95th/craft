@@ -10,6 +10,7 @@ use crate::{
     typechecker::TyCtxt,
     types::{Typ, TypId},
 };
+pub use ast::BinaryOp;
 
 #[derive(Clone, Copy)]
 struct LoopContext {
@@ -298,26 +299,27 @@ impl<'a> Lowering<'a> {
                 self.current_block = merge_block;
             }
             ast::Expr::Binary { lhs, op, rhs } => {
-                let lhs_typ = self.concrete_typ(self.tcx.expr_types[&lhs]);
-                let op = BinaryOp::from_ast(op, self.resolve_typ(lhs_typ));
+                let typ = self.concrete_typ(self.tcx.expr_types[&lhs]);
                 let lhs = self.lower_expr(lhs);
                 let rhs = self.lower_expr(rhs);
-                match op {
-                    BinaryOp::I64Div => self.assert_not_equal(&rhs, Constant::I64(0)),
-                    BinaryOp::U64Div => self.assert_not_equal(&rhs, Constant::U64(0)),
-                    _ => (),
+                if op == BinaryOp::Div {
+                    match self.tcx.types.shallow_resolve(typ) {
+                        Typ::I64 => self.assert_ne(&rhs, Constant::I64(0), self.tcx.types.i64),
+                        Typ::U64 => self.assert_ne(&rhs, Constant::U64(0), self.tcx.types.u64),
+                        _ => (),
+                    }
                 }
-                self.store_value(dest, RValue::Binary { op, lhs, rhs });
+                self.store_value(dest, RValue::Binary { op, typ, lhs, rhs });
             }
             ast::Expr::BinaryAssign { lhs, op, rhs } => {
-                let lhs_typ = self.tcx.expr_types[&lhs];
-                let op = BinaryOp::from_ast_assign(op, self.resolve_typ(lhs_typ));
+                let typ = self.concrete_typ(self.tcx.expr_types[&lhs]);
                 let place = self.lower_place(lhs);
                 let rhs = self.lower_expr(rhs);
                 self.store_value(
                     place.clone(),
                     RValue::Binary {
                         op,
+                        typ,
                         lhs: Operand::Place(place),
                         rhs,
                     },
@@ -745,7 +747,8 @@ impl<'a> Lowering<'a> {
         self.store_value(
             Place::Reg(cond),
             RValue::Binary {
-                op: BinaryOp::U64Less,
+                op: BinaryOp::Less,
+                typ: self.tcx.types.u64,
                 lhs: index.clone(),
                 rhs: Operand::Constant(Constant::U64(len as u64)),
             },
@@ -753,12 +756,13 @@ impl<'a> Lowering<'a> {
         self.assert(Operand::Place(Place::Reg(cond)));
     }
 
-    fn assert_not_equal(&mut self, value: &Operand, constant: Constant) {
+    fn assert_ne(&mut self, value: &Operand, constant: Constant, typ: TypId) {
         let cond = self.new_reg(self.tcx.types.bool, None);
         self.store_value(
             Place::Reg(cond),
             RValue::Binary {
                 op: BinaryOp::NotEqual,
+                typ,
                 lhs: Operand::Constant(constant),
                 rhs: value.clone(),
             },
@@ -1044,6 +1048,7 @@ pub enum RValue {
     Use(Operand),
     Binary {
         op: BinaryOp,
+        typ: TypId,
         lhs: Operand,
         rhs: Operand,
     },
@@ -1099,129 +1104,6 @@ impl PartialEq for Constant {
 pub enum Operand {
     Constant(Constant),
     Place(Place),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BinaryOp {
-    F64Add,
-    F64Sub,
-    F64Mul,
-    F64Div,
-    F64Greater,
-    F64GreaterEqual,
-    F64Less,
-    F64LessEqual,
-    F64Equal,
-    F64NotEqual,
-
-    I64Add,
-    I64Sub,
-    I64Mul,
-    I64Div,
-    I64Greater,
-    I64GreaterEqual,
-    I64Less,
-    I64LessEqual,
-    I64Or,
-    I64And,
-
-    U64Add,
-    U64Sub,
-    U64Mul,
-    U64Div,
-    U64Greater,
-    U64GreaterEqual,
-    U64Less,
-    U64LessEqual,
-    U64Or,
-    U64And,
-
-    Equal,
-    NotEqual,
-
-    Unreachable,
-}
-
-impl BinaryOp {
-    fn from_ast(op: ast::BinaryOp, typ: Typ) -> Self {
-        match typ {
-            Typ::F64 => match op {
-                ast::BinaryOp::Add => Self::F64Add,
-                ast::BinaryOp::Sub => Self::F64Sub,
-                ast::BinaryOp::Mul => Self::F64Mul,
-                ast::BinaryOp::Div => Self::F64Div,
-                ast::BinaryOp::Greater => Self::F64Greater,
-                ast::BinaryOp::GreaterEqual => Self::F64GreaterEqual,
-                ast::BinaryOp::Less => Self::F64Less,
-                ast::BinaryOp::LessEqual => Self::F64LessEqual,
-                ast::BinaryOp::Equal => Self::F64Equal,
-                ast::BinaryOp::NotEqual => Self::F64NotEqual,
-                _ => unreachable!(),
-            },
-            Typ::I64 => match op {
-                ast::BinaryOp::Add => Self::I64Add,
-                ast::BinaryOp::Sub => Self::I64Sub,
-                ast::BinaryOp::Mul => Self::I64Mul,
-                ast::BinaryOp::Div => Self::I64Div,
-                ast::BinaryOp::Greater => Self::I64Greater,
-                ast::BinaryOp::GreaterEqual => Self::I64GreaterEqual,
-                ast::BinaryOp::Less => Self::I64Less,
-                ast::BinaryOp::LessEqual => Self::I64LessEqual,
-                ast::BinaryOp::Equal => Self::Equal,
-                ast::BinaryOp::NotEqual => Self::NotEqual,
-                ast::BinaryOp::BitOr => Self::I64Or,
-                ast::BinaryOp::BitAnd => Self::I64And,
-            },
-            Typ::U64 => match op {
-                ast::BinaryOp::Add => Self::U64Add,
-                ast::BinaryOp::Sub => Self::U64Sub,
-                ast::BinaryOp::Mul => Self::U64Mul,
-                ast::BinaryOp::Div => Self::U64Div,
-                ast::BinaryOp::Greater => Self::U64Greater,
-                ast::BinaryOp::GreaterEqual => Self::U64GreaterEqual,
-                ast::BinaryOp::Less => Self::U64Less,
-                ast::BinaryOp::LessEqual => Self::U64LessEqual,
-                ast::BinaryOp::Equal => Self::Equal,
-                ast::BinaryOp::NotEqual => Self::NotEqual,
-                ast::BinaryOp::BitOr => Self::U64Or,
-                ast::BinaryOp::BitAnd => Self::U64And,
-            },
-            _ => match op {
-                ast::BinaryOp::Equal => Self::Equal,
-                ast::BinaryOp::NotEqual => Self::NotEqual,
-                _ => Self::Unreachable,
-            },
-        }
-    }
-
-    fn from_ast_assign(op: ast::BinaryAssignOp, typ: Typ) -> Self {
-        match typ {
-            Typ::F64 => match op {
-                ast::BinaryAssignOp::Add => Self::F64Add,
-                ast::BinaryAssignOp::Sub => Self::F64Sub,
-                ast::BinaryAssignOp::Mul => Self::F64Mul,
-                ast::BinaryAssignOp::Div => Self::F64Div,
-                _ => unreachable!(),
-            },
-            Typ::I64 => match op {
-                ast::BinaryAssignOp::Add => Self::I64Add,
-                ast::BinaryAssignOp::Sub => Self::I64Sub,
-                ast::BinaryAssignOp::Mul => Self::I64Mul,
-                ast::BinaryAssignOp::Div => Self::I64Div,
-                ast::BinaryAssignOp::BitOr => Self::I64Or,
-                ast::BinaryAssignOp::BitAnd => Self::I64And,
-            },
-            Typ::U64 => match op {
-                ast::BinaryAssignOp::Add => Self::U64Add,
-                ast::BinaryAssignOp::Sub => Self::U64Sub,
-                ast::BinaryAssignOp::Mul => Self::U64Mul,
-                ast::BinaryAssignOp::Div => Self::U64Div,
-                ast::BinaryAssignOp::BitOr => Self::U64Or,
-                ast::BinaryAssignOp::BitAnd => Self::U64And,
-            },
-            _ => Self::Unreachable,
-        }
-    }
 }
 
 impl Ir {

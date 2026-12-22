@@ -300,7 +300,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     fn gen_rvalue(&mut self, value: &ir::RValue) -> Result<BasicValueEnum<'ctx>, BuilderError> {
         let value = match value {
             ir::RValue::Use(operand) => self.gen_operand(operand)?,
-            ir::RValue::Binary { op, lhs, rhs } => self.gen_binary(*op, lhs, rhs)?,
+            ir::RValue::Binary { op, typ, lhs, rhs } => self.gen_binary(*op, *typ, lhs, rhs)?,
             ir::RValue::Not(operand) => {
                 let value = self.gen_operand(operand)?;
                 self.builder.build_not(value.into_int_value(), "")?.into()
@@ -402,203 +402,117 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     fn gen_binary(
         &mut self,
         op: ir::BinaryOp,
+        typ: TypId,
         lhs: &ir::Operand,
         rhs: &ir::Operand,
     ) -> Result<BasicValueEnum<'ctx>, BuilderError> {
         let lhs = self.gen_operand(lhs)?;
         let rhs = self.gen_operand(rhs)?;
-        let result = match op {
-            ir::BinaryOp::F64Add => self
-                .builder
-                .build_float_add(lhs.into_float_value(), rhs.into_float_value(), "")?
-                .into(),
-            ir::BinaryOp::F64Sub => self
-                .builder
-                .build_float_sub(lhs.into_float_value(), rhs.into_float_value(), "")?
-                .into(),
-            ir::BinaryOp::F64Mul => self
-                .builder
-                .build_float_mul(lhs.into_float_value(), rhs.into_float_value(), "")?
-                .into(),
-            ir::BinaryOp::F64Div => self
-                .builder
-                .build_float_div(lhs.into_float_value(), rhs.into_float_value(), "")?
-                .into(),
-            ir::BinaryOp::F64Greater => self
-                .builder
-                .build_float_compare(
-                    FloatPredicate::OGT,
-                    lhs.into_float_value(),
-                    rhs.into_float_value(),
-                    "",
-                )?
-                .into(),
-            ir::BinaryOp::F64GreaterEqual => self
-                .builder
-                .build_float_compare(
-                    FloatPredicate::OGE,
-                    lhs.into_float_value(),
-                    rhs.into_float_value(),
-                    "",
-                )?
-                .into(),
-            ir::BinaryOp::F64Less => self
-                .builder
-                .build_float_compare(
-                    FloatPredicate::OLT,
-                    lhs.into_float_value(),
-                    rhs.into_float_value(),
-                    "",
-                )?
-                .into(),
-            ir::BinaryOp::F64LessEqual => self
-                .builder
-                .build_float_compare(
-                    FloatPredicate::OLE,
-                    lhs.into_float_value(),
-                    rhs.into_float_value(),
-                    "",
-                )?
-                .into(),
-            ir::BinaryOp::F64Equal => self
-                .builder
-                .build_float_compare(
-                    FloatPredicate::OEQ,
-                    lhs.into_float_value(),
-                    rhs.into_float_value(),
-                    "",
-                )?
-                .into(),
-            ir::BinaryOp::F64NotEqual => self
-                .builder
-                .build_float_compare(
-                    FloatPredicate::ONE,
-                    lhs.into_float_value(),
-                    rhs.into_float_value(),
-                    "",
-                )?
-                .into(),
-            ir::BinaryOp::I64Add | ir::BinaryOp::U64Add => self
-                .builder
-                .build_int_add(lhs.into_int_value(), rhs.into_int_value(), "")?
-                .into(),
-            ir::BinaryOp::I64Sub | ir::BinaryOp::U64Sub => self
-                .builder
-                .build_int_sub(lhs.into_int_value(), rhs.into_int_value(), "")?
-                .into(),
-            ir::BinaryOp::I64Mul | ir::BinaryOp::U64Mul => self
-                .builder
-                .build_int_mul(lhs.into_int_value(), rhs.into_int_value(), "")?
-                .into(),
-            ir::BinaryOp::I64Div => self
-                .builder
-                .build_int_signed_div(lhs.into_int_value(), rhs.into_int_value(), "")?
-                .into(),
-            ir::BinaryOp::U64Div => self
-                .builder
-                .build_int_unsigned_div(lhs.into_int_value(), rhs.into_int_value(), "")?
-                .into(),
-            ir::BinaryOp::I64Greater => self
-                .builder
-                .build_int_compare(
-                    IntPredicate::SGT,
-                    lhs.into_int_value(),
-                    rhs.into_int_value(),
-                    "",
-                )?
-                .into(),
-            ir::BinaryOp::I64GreaterEqual => self
-                .builder
-                .build_int_compare(
-                    IntPredicate::SGE,
-                    lhs.into_int_value(),
-                    rhs.into_int_value(),
-                    "",
-                )?
-                .into(),
-            ir::BinaryOp::I64Less => self
-                .builder
-                .build_int_compare(
-                    IntPredicate::SLT,
-                    lhs.into_int_value(),
-                    rhs.into_int_value(),
-                    "",
-                )?
-                .into(),
-            ir::BinaryOp::I64LessEqual => self
-                .builder
-                .build_int_compare(
-                    IntPredicate::SLE,
-                    lhs.into_int_value(),
-                    rhs.into_int_value(),
-                    "",
-                )?
-                .into(),
-            ir::BinaryOp::I64Or | ir::BinaryOp::U64Or => self
-                .builder
-                .build_or(lhs.into_int_value(), rhs.into_int_value(), "")?
-                .into(),
-            ir::BinaryOp::I64And | ir::BinaryOp::U64And => self
-                .builder
-                .build_and(lhs.into_int_value(), rhs.into_int_value(), "")?
-                .into(),
-            ir::BinaryOp::U64Greater => self
-                .builder
-                .build_int_compare(
-                    IntPredicate::UGT,
-                    lhs.into_int_value(),
-                    rhs.into_int_value(),
-                    "",
-                )?
-                .into(),
-            ir::BinaryOp::U64GreaterEqual => self
-                .builder
-                .build_int_compare(
-                    IntPredicate::UGE,
-                    lhs.into_int_value(),
-                    rhs.into_int_value(),
-                    "",
-                )?
-                .into(),
-            ir::BinaryOp::U64Less => self
-                .builder
-                .build_int_compare(
-                    IntPredicate::ULT,
-                    lhs.into_int_value(),
-                    rhs.into_int_value(),
-                    "",
-                )?
-                .into(),
-            ir::BinaryOp::U64LessEqual => self
-                .builder
-                .build_int_compare(
-                    IntPredicate::ULE,
-                    lhs.into_int_value(),
-                    rhs.into_int_value(),
-                    "",
-                )?
-                .into(),
-            ir::BinaryOp::Equal => self
-                .builder
-                .build_int_compare(
-                    IntPredicate::EQ,
-                    lhs.into_int_value(),
-                    rhs.into_int_value(),
-                    "",
-                )?
-                .into(),
-            ir::BinaryOp::NotEqual => self
-                .builder
-                .build_int_compare(
-                    IntPredicate::NE,
-                    lhs.into_int_value(),
-                    rhs.into_int_value(),
-                    "",
-                )?
-                .into(),
-            ir::BinaryOp::Unreachable => unreachable!(),
+        match self.tcx.types.shallow_resolve(typ) {
+            Typ::F64 => self.gen_binary_f64(op, lhs, rhs),
+            Typ::I64 => self.gen_binary_i64(op, lhs, rhs),
+            Typ::U64 => self.gen_binary_u64(op, lhs, rhs),
+            Typ::Bool => self.gen_binary_bool(op, lhs, rhs),
+            _ => unreachable!(),
+        }
+    }
+
+    fn gen_binary_f64(
+        &mut self,
+        op: ir::BinaryOp,
+        lhs: BasicValueEnum<'ctx>,
+        rhs: BasicValueEnum<'ctx>,
+    ) -> Result<BasicValueEnum<'ctx>, BuilderError> {
+        use FloatPredicate::*;
+        let lhs = lhs.into_float_value();
+        let rhs = rhs.into_float_value();
+        let b = &self.builder;
+        let value = match op {
+            ir::BinaryOp::Add => b.build_float_add(lhs, rhs, "")?.into(),
+            ir::BinaryOp::Sub => b.build_float_sub(lhs, rhs, "")?.into(),
+            ir::BinaryOp::Mul => b.build_float_mul(lhs, rhs, "")?.into(),
+            ir::BinaryOp::Div => b.build_float_div(lhs, rhs, "")?.into(),
+            ir::BinaryOp::Greater => b.build_float_compare(OGT, lhs, rhs, "")?.into(),
+            ir::BinaryOp::GreaterEqual => b.build_float_compare(OGE, lhs, rhs, "")?.into(),
+            ir::BinaryOp::Less => b.build_float_compare(OLT, lhs, rhs, "")?.into(),
+            ir::BinaryOp::LessEqual => b.build_float_compare(OLE, lhs, rhs, "")?.into(),
+            ir::BinaryOp::Equal => b.build_float_compare(OEQ, lhs, rhs, "")?.into(),
+            ir::BinaryOp::NotEqual => b.build_float_compare(ONE, lhs, rhs, "")?.into(),
+            ir::BinaryOp::BitOr | ir::BinaryOp::BitAnd => unreachable!(),
         };
-        Ok(result)
+        Ok(value)
+    }
+
+    fn gen_binary_i64(
+        &mut self,
+        op: ir::BinaryOp,
+        lhs: BasicValueEnum<'ctx>,
+        rhs: BasicValueEnum<'ctx>,
+    ) -> Result<BasicValueEnum<'ctx>, BuilderError> {
+        use IntPredicate::*;
+        let lhs = lhs.into_int_value();
+        let rhs = rhs.into_int_value();
+        let b = &self.builder;
+        let value = match op {
+            ir::BinaryOp::Add => b.build_int_add(lhs, rhs, "")?.into(),
+            ir::BinaryOp::Sub => b.build_int_sub(lhs, rhs, "")?.into(),
+            ir::BinaryOp::Mul => b.build_int_mul(lhs, rhs, "")?.into(),
+            ir::BinaryOp::Div => b.build_int_signed_div(lhs, rhs, "")?.into(),
+            ir::BinaryOp::Greater => b.build_int_compare(SGT, lhs, rhs, "")?.into(),
+            ir::BinaryOp::GreaterEqual => b.build_int_compare(SGE, lhs, rhs, "")?.into(),
+            ir::BinaryOp::Less => b.build_int_compare(SLT, lhs, rhs, "")?.into(),
+            ir::BinaryOp::LessEqual => b.build_int_compare(SLE, lhs, rhs, "")?.into(),
+            ir::BinaryOp::Equal => b.build_int_compare(EQ, lhs, rhs, "")?.into(),
+            ir::BinaryOp::NotEqual => b.build_int_compare(NE, lhs, rhs, "")?.into(),
+            ir::BinaryOp::BitOr => b.build_or(lhs, rhs, "")?.into(),
+            ir::BinaryOp::BitAnd => b.build_and(lhs, rhs, "")?.into(),
+        };
+        Ok(value)
+    }
+
+    fn gen_binary_u64(
+        &mut self,
+        op: ir::BinaryOp,
+        lhs: BasicValueEnum<'ctx>,
+        rhs: BasicValueEnum<'ctx>,
+    ) -> Result<BasicValueEnum<'ctx>, BuilderError> {
+        use IntPredicate::*;
+        let lhs = lhs.into_int_value();
+        let rhs = rhs.into_int_value();
+        let b = &self.builder;
+        let value = match op {
+            ir::BinaryOp::Add => b.build_int_add(lhs, rhs, "")?.into(),
+            ir::BinaryOp::Sub => b.build_int_sub(lhs, rhs, "")?.into(),
+            ir::BinaryOp::Mul => b.build_int_mul(lhs, rhs, "")?.into(),
+            ir::BinaryOp::Div => b.build_int_unsigned_div(lhs, rhs, "")?.into(),
+            ir::BinaryOp::Greater => b.build_int_compare(UGT, lhs, rhs, "")?.into(),
+            ir::BinaryOp::GreaterEqual => b.build_int_compare(UGE, lhs, rhs, "")?.into(),
+            ir::BinaryOp::Less => b.build_int_compare(ULT, lhs, rhs, "")?.into(),
+            ir::BinaryOp::LessEqual => b.build_int_compare(ULE, lhs, rhs, "")?.into(),
+            ir::BinaryOp::Equal => b.build_int_compare(EQ, lhs, rhs, "")?.into(),
+            ir::BinaryOp::NotEqual => b.build_int_compare(NE, lhs, rhs, "")?.into(),
+            ir::BinaryOp::BitOr => b.build_or(lhs, rhs, "")?.into(),
+            ir::BinaryOp::BitAnd => b.build_and(lhs, rhs, "")?.into(),
+        };
+        Ok(value)
+    }
+
+    fn gen_binary_bool(
+        &mut self,
+        op: ir::BinaryOp,
+        lhs: BasicValueEnum<'ctx>,
+        rhs: BasicValueEnum<'ctx>,
+    ) -> Result<BasicValueEnum<'ctx>, BuilderError> {
+        use IntPredicate::*;
+        let lhs = lhs.into_int_value();
+        let rhs = rhs.into_int_value();
+        let b = &self.builder;
+        let value = match op {
+            ir::BinaryOp::Equal => b.build_int_compare(EQ, lhs, rhs, "")?.into(),
+            ir::BinaryOp::NotEqual => b.build_int_compare(NE, lhs, rhs, "")?.into(),
+            _ => unreachable!(),
+        };
+        Ok(value)
     }
 
     fn gen_operand(&mut self, operand: &ir::Operand) -> Result<BasicValueEnum<'ctx>, BuilderError> {

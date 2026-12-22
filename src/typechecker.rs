@@ -2,7 +2,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     Error, FxIndexMap, P,
-    ast::{AstNodes, BinaryAssignOp, BinaryOp, Expr, ExprId, Span, Stmt, StmtId, Type, TypeId},
+    ast::{AstNodes, BinaryOp, Expr, ExprId, Span, Stmt, StmtId, Type, TypeId},
     bind::{BindCtxt, SymbolId, SymbolKind},
     capture::ClosureCapture,
     diagnostics::Diagnostics,
@@ -398,29 +398,27 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
             c.unify(typ, lhs_typ, c.ast.exprs.span(lhs));
             c.unify(typ, rhs_typ, c.ast.exprs.span(rhs));
             match op {
-                BinaryAssignOp::Add
-                | BinaryAssignOp::Sub
-                | BinaryAssignOp::Mul
-                | BinaryAssignOp::Div => match c.types.shallow_resolve(typ) {
-                    Typ::I64 | Typ::U64 | Typ::F64 | Typ::Unknown(..) => {}
-                    _ => {
-                        let message = format!(
-                            "expect `i64`, `u64` or `f64`, found `{}`",
-                            lhs_typ.display(c)
-                        );
-                        c.error(message, c.ast.exprs.span(lhs));
-                    }
-                },
-                BinaryAssignOp::BitOr | BinaryAssignOp::BitAnd => {
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
                     match c.types.shallow_resolve(typ) {
-                        Typ::I64 | Typ::U64 | Typ::Unknown(..) => {}
+                        Typ::I64 | Typ::U64 | Typ::F64 | Typ::Unknown(..) => {}
                         _ => {
-                            let message =
-                                format!("expect `i64` or `u64`, found `{}`", lhs_typ.display(c));
+                            let message = format!(
+                                "expect `i64`, `u64` or `f64`, found `{}`",
+                                lhs_typ.display(c)
+                            );
                             c.error(message, c.ast.exprs.span(lhs));
                         }
                     }
                 }
+                BinaryOp::BitOr | BinaryOp::BitAnd => match c.types.shallow_resolve(typ) {
+                    Typ::I64 | Typ::U64 | Typ::Unknown(..) => {}
+                    _ => {
+                        let message =
+                            format!("expect `i64` or `u64`, found `{}`", lhs_typ.display(c));
+                        c.error(message, c.ast.exprs.span(lhs));
+                    }
+                },
+                _ => unreachable!(),
             }
             c.types.unit
         }

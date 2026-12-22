@@ -1,8 +1,8 @@
 use crate::{
     Error, FxIndexMap,
     ast::{
-        AstNodes, BinaryAssignOp, BinaryOp, Closure, Expr, ExprId, FnDecl, Span, Stmt, StmtId,
-        StructDecl, StructExpr, TupleStructDecl, Type, TypeId,
+        AstNodes, BinaryOp, Closure, Expr, ExprId, FnDecl, Span, Stmt, StmtId, StructDecl,
+        StructExpr, TupleStructDecl, Type, TypeId,
     },
     diagnostics::Diagnostics,
     interner::{StrId, StrInterner},
@@ -572,12 +572,12 @@ fn binary(p: &mut Parser, lhs: ExprId) -> ExprId {
 
 fn binary_assign(p: &mut Parser, lhs: ExprId) -> ExprId {
     let op = match p.token {
-        PlusEqual => BinaryAssignOp::Add,
-        MinusEqual => BinaryAssignOp::Sub,
-        StarEqual => BinaryAssignOp::Mul,
-        SlashEqual => BinaryAssignOp::Div,
-        BarEqual => BinaryAssignOp::BitOr,
-        AmpersandEqual => BinaryAssignOp::BitAnd,
+        PlusEqual => BinaryOp::Add,
+        MinusEqual => BinaryOp::Sub,
+        StarEqual => BinaryOp::Mul,
+        SlashEqual => BinaryOp::Div,
+        BarEqual => BinaryOp::BitOr,
+        AmpersandEqual => BinaryOp::BitAnd,
         _ => unreachable!(),
     };
     let precedence = p.token.precedence() as u8;
