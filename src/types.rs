@@ -367,6 +367,10 @@ impl TypeContext {
                 let t = self.substitute(t, subst);
                 self.array(t, len)
             }
+            Typ::Ref(t) => {
+                let t = self.substitute(t, subst);
+                self.reference(t)
+            }
             Typ::Unknown(var, ..) => match self.infer.probe_value(var) {
                 InferTy::Known(typ) => self.substitute(typ, subst),
                 InferTy::Unknown => typ,
@@ -404,6 +408,10 @@ impl TypeContext {
             Typ::Array(t, len) => {
                 let t = self.resolve(t);
                 self.array(t, len)
+            }
+            Typ::Ref(t) => {
+                let t = self.resolve(t);
+                self.reference(t)
             }
             Typ::Unknown(..) | Typ::TypeParam(..) => {
                 unreachable!("Cannot resolve an unknown type.")

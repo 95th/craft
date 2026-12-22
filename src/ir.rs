@@ -426,12 +426,16 @@ impl<'a> Lowering<'a> {
                 self.store_value(dest, RValue::place(value.deref()));
             }
             ast::Expr::StructField { obj, name } => {
-                let obj_typ = self.tcx.expr_types[&obj];
-                let place = self.lower_place(obj);
-                match self.resolve_typ(obj_typ) {
+                let mut typ = self.concrete_typ(self.tcx.expr_types[&obj]);
+                let mut obj = self.lower_place(obj);
+                while let &Typ::Ref(t) = self.tcx.types.shallow_resolve(typ) {
+                    typ = t;
+                    obj = obj.deref();
+                }
+                match self.resolve_typ(typ) {
                     Typ::NamedStruct(t) => {
                         let index = t.fields.get_index_of(&name).unwrap();
-                        self.store_value(dest, RValue::place(place.field(index as u16)));
+                        self.store_value(dest, RValue::place(obj.field(index as u16)));
                     }
                     Typ::Array(.., len) => {
                         self.store_constant(dest, Constant::U64(len as u64));
@@ -440,14 +444,24 @@ impl<'a> Lowering<'a> {
                 }
             }
             ast::Expr::TupleField { obj, index } => {
-                let obj = self.lower_place(obj);
+                let mut typ = self.concrete_typ(self.tcx.expr_types[&obj]);
+                let mut obj = self.lower_place(obj);
+                while let &Typ::Ref(t) = self.tcx.types.shallow_resolve(typ) {
+                    typ = t;
+                    obj = obj.deref();
+                }
                 self.store_value(dest, RValue::place(obj.field(index)));
             }
             ast::Expr::ArrayIndex { array, index } => {
-                let place = self.lower_place(array);
+                let mut typ = self.concrete_typ(self.tcx.expr_types[&array]);
+                let mut arr = self.lower_place(array);
+                while let &Typ::Ref(t) = self.tcx.types.shallow_resolve(typ) {
+                    typ = t;
+                    arr = arr.deref();
+                }
                 let index = self.lower_expr(index);
-                self.check_bounds(array, &index);
-                self.store_value(dest, RValue::place(place.index(index)));
+                self.check_bounds(typ, &index);
+                self.store_value(dest, RValue::place(arr.index(index)));
             }
             ast::Expr::Block { ref stmts, expr } => {
                 for &stmt in stmts {
@@ -686,14 +700,14 @@ impl<'a> Lowering<'a> {
             }
             ast::Expr::ArrayIndex { array, index } => {
                 let mut typ = self.concrete_typ(self.tcx.expr_types[&array]);
-                let mut place = self.lower_place(array);
+                let mut arr = self.lower_place(array);
                 while let &Typ::Ref(t) = self.tcx.types.shallow_resolve(typ) {
                     typ = t;
-                    place = place.deref();
+                    arr = arr.deref();
                 }
                 let index = self.lower_expr(index);
-                self.check_bounds(array, &index);
-                place.index(index)
+                self.check_bounds(typ, &index);
+                arr.index(index)
             }
             ast::Expr::Deref(e) => {
                 let typ = self.tcx.expr_types[&e];
@@ -715,11 +729,7 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    fn check_bounds(&mut self, array: ast::ExprId, index: &Operand) {
-        let mut typ = self.concrete_typ(self.tcx.expr_types[&array]);
-        while let &Typ::Ref(t) = self.tcx.types.shallow_resolve(typ) {
-            typ = t;
-        }
+    fn check_bounds(&mut self, typ: TypId, index: &Operand) {
         let &Typ::Array(.., len) = self.tcx.types.shallow_resolve(typ) else {
             unreachable!()
         };
