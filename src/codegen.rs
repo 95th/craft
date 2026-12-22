@@ -73,9 +73,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         self.declare_builtins();
 
         let run_ty = self.context.void_type().fn_type(&[], false);
-        let run_fn = self
-            .module
-            .add_function("run", run_ty, Some(Linkage::Private));
+        let run_fn = self.module.add_function("", run_ty, Some(Linkage::Private));
         run_fn.set_gc("statepoint-example");
         self.gen_function(self.ir.main, run_fn)?;
         self.generate_main(run_fn)?;
