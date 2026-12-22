@@ -2003,8 +2003,8 @@ mod tests {
     fn test_generic_struct_field_write() {
         let source = r#"
             struct Foo<T> { t: T }
-            fn set<T>(f: Foo<T>, v: T) { f.t = v; }
-            let foo = Foo { t: 1 };
+            fn set<T>(f: &Foo<T>, v: T) { f.t = v; }
+            let foo = &Foo { t: 1 };
             set(foo, 5);
             assert(foo.t == 5);
         "#;

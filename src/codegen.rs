@@ -156,6 +156,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 
         Command::new("clang")
             .args([
+                #[cfg(feature = "opt")]
+                "-O2",
                 "target/craft/main.o",
                 "target/release/libcraft_runtime.a",
                 "-o",
