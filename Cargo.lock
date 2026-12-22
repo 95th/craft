@@ -57,12 +57,17 @@ version = "0.1.0"
 dependencies = [
  "bitflags",
  "bitvec",
+ "craft-runtime",
  "ena",
  "indexmap",
  "inkwell",
  "rustc-hash",
  "stacker",
 ]
+
+[[package]]
+name = "craft-runtime"
+version = "0.1.0"
 
 [[package]]
 name = "ena"

@@ -1,3 +1,4 @@
+use craft_runtime as rt;
 use inkwell::{OptimizationLevel, module::Module};
 
 use crate::Error;
@@ -24,45 +25,4 @@ pub fn run_module(module: &Module) -> Result<(), Error> {
     let f = unsafe { engine.get_function::<Main>("main").unwrap() };
     unsafe { f.call() };
     Ok(())
-}
-
-mod rt {
-    use std::alloc::Layout;
-
-    pub fn alloc(size: u64) -> *mut u8 {
-        let layout = Layout::from_size_align(size as usize, 8).unwrap();
-        unsafe { std::alloc::alloc(layout) }
-    }
-
-    pub fn print_u64(n: u64) {
-        println!("{n}");
-    }
-
-    pub fn print_i64(n: i64) {
-        println!("{n}");
-    }
-
-    pub fn print_f64(n: f64) {
-        println!("{n}");
-    }
-
-    pub fn print_bool(n: bool) {
-        println!("{n}");
-    }
-
-    pub fn print_string(ptr: *const u8, len: u64) {
-        unsafe {
-            let s = std::slice::from_raw_parts(ptr, len as usize);
-            let s = std::str::from_utf8_unchecked(s);
-            println!("{s}");
-        }
-    }
-
-    pub fn print_obj() {
-        println!("<object>");
-    }
-
-    pub fn panic_fn() {
-        panic!("Panicked.")
-    }
 }
