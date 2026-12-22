@@ -76,6 +76,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let run_fn = self
             .module
             .add_function("run", run_ty, Some(Linkage::Private));
+        run_fn.set_gc("statepoint-example");
         self.gen_function(self.ir.main, run_fn)?;
         self.generate_main(run_fn)?;
 
@@ -102,6 +103,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let i32_t = self.context.i32_type();
         let main_ty = i32_t.fn_type(&[], false);
         let main_fn = self.module.add_function("main", main_ty, None);
+        main_fn.set_gc("statepoint-example");
         let bb = self.context.append_basic_block(main_fn, "entry");
         self.builder.position_at_end(bb);
         self.builder.build_call(run_fn, &[], "main")?;
@@ -126,10 +128,29 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             .unwrap();
         self.module.set_triple(&triple);
 
+        let pass_options = PassBuilderOptions::create();
+        self.module.run_passes(
+            if cfg!(feature = "opt") {
+                "default<O2>,rewrite-statepoints-for-gc"
+            } else {
+                "module(function(mem2reg)),rewrite-statepoints-for-gc"
+            },
+            &machine,
+            pass_options,
+        )?;
+
+        if cfg!(feature = "trace") {
+            println!("After passes:");
+            println!("{}", self.module.to_string());
+        }
+
         if cfg!(feature = "opt") {
             let pass_options = PassBuilderOptions::create();
-            self.module
-                .run_passes("default<O2>", &machine, pass_options)?;
+            self.module.run_passes(
+                "default<O2>,rewrite-statepoints-for-gc",
+                &machine,
+                pass_options,
+            )?;
 
             if cfg!(feature = "trace") {
                 println!("After opt:");
@@ -780,6 +801,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let fun = self
             .module
             .add_function(name, fn_typ, Some(Linkage::Private));
+        fun.set_gc("statepoint-example");
         self.functions.insert(function, fun);
         self.function_worklist.push_back(function);
         fun
