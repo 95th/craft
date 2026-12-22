@@ -5,7 +5,8 @@ edition = "2024"
 
 [features]
 jit = []
-trace = []
+trace = ["craft-runtime/trace"]
+opt = []
 default = ["trace", "jit"]
 
 [profile.release]

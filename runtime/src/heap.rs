@@ -122,6 +122,9 @@ impl RawHeap {
     }
 
     fn alloc(&mut self, size: usize, layout: &'static Layout) -> *mut u8 {
+        if cfg!(feature = "trace") {
+            println!("Allocating {size} bytes with {layout:?}");
+        }
         let len = self.get_alloc_size(size);
         assert!(self.len + len <= self.capacity());
         let header = ObjHeader {

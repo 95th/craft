@@ -1,11 +1,23 @@
 pub mod heap;
 
-use std::alloc::Layout;
+use std::cell::RefCell;
+
+use crate::heap::Heap;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn alloc(size: u64) -> *mut u8 {
-    let layout = Layout::from_size_align(size as usize, 8).unwrap();
-    unsafe { std::alloc::alloc(layout) }
+    thread_local! {
+        static HEAP: RefCell<Heap> = RefCell::new(Heap::new());
+    }
+
+    HEAP.with_borrow_mut(|heap| {
+        let size = size as usize;
+        if heap.can_allocate(size) {
+            heap.alloc(size, &heap::Layout::Scalar)
+        } else {
+            todo!()
+        }
+    })
 }
 
 #[unsafe(no_mangle)]

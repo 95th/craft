@@ -87,7 +87,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             println!("{}", self.module.to_string());
         }
         self.module.verify()?;
-        self.optimize()?;
+        if cfg!(feature = "opt") {
+            self.optimize()?;
+        }
         if cfg!(feature = "jit") {
             jit::run_module(&self.module)?;
         }
