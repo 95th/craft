@@ -716,7 +716,11 @@ impl<'a> Lowering<'a> {
     }
 
     fn check_bounds(&mut self, array: ast::ExprId, index: &Operand) {
-        let Typ::Array(.., len) = self.resolve_typ(self.tcx.expr_types[&array]) else {
+        let mut typ = self.concrete_typ(self.tcx.expr_types[&array]);
+        while let &Typ::Ref(t) = self.tcx.types.shallow_resolve(typ) {
+            typ = t;
+        }
+        let &Typ::Array(.., len) = self.tcx.types.shallow_resolve(typ) else {
             unreachable!()
         };
         let cond = self.new_reg(self.tcx.types.bool, None);
