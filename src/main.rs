@@ -2571,6 +2571,15 @@ mod tests {
             let a = foo((), ());
             let b = foo(10, 20);
             let c = foo(true, false);
+            let d = foo("hello", "hello");
+            print(a);
+            print(b);
+            print(c);
+            print(d);
+
+            struct Foo { a: u64, b: f64, c: bool, d: string }
+
+            print(Foo { a: 10, b: 20.0, c: true, d: "bar" } == Foo { a: 10, b: 20.0, c: true, d: "bar" });
         "#;
         run_ok(source);
     }

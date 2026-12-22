@@ -302,14 +302,7 @@ impl<'a> Lowering<'a> {
                 let typ = self.concrete_typ(self.tcx.expr_types[&lhs]);
                 let lhs = self.lower_expr(lhs);
                 let rhs = self.lower_expr(rhs);
-                if op == BinaryOp::Div {
-                    match self.tcx.types.shallow_resolve(typ) {
-                        Typ::I64 => self.assert_ne(&rhs, Constant::I64(0), self.tcx.types.i64),
-                        Typ::U64 => self.assert_ne(&rhs, Constant::U64(0), self.tcx.types.u64),
-                        _ => (),
-                    }
-                }
-                self.store_value(dest, RValue::Binary { op, typ, lhs, rhs });
+                self.lower_binary(dest, op, typ, lhs, rhs)
             }
             ast::Expr::BinaryAssign { lhs, op, rhs } => {
                 let typ = self.concrete_typ(self.tcx.expr_types[&lhs]);
@@ -672,10 +665,7 @@ impl<'a> Lowering<'a> {
         match self.ast.exprs[expr] {
             ast::Expr::Variable { .. } => {
                 let typ = self.tcx.expr_types[&expr];
-                match self.lower_variable(expr, typ) {
-                    Operand::Place(place) => place,
-                    Operand::Constant(..) => unreachable!(),
-                }
+                self.lower_variable(expr, typ).into_place()
             }
             ast::Expr::TupleField { obj, index } => {
                 let mut typ = self.concrete_typ(self.tcx.expr_types[&obj]);
@@ -887,6 +877,108 @@ impl<'a> Lowering<'a> {
         let tuple_typ = self.tcx.types.tuple([fn_typ, env_typ].into());
         self.concrete_typ(tuple_typ)
     }
+
+    fn lower_binary(&mut self, dest: Place, op: BinaryOp, typ: TypId, lhs: Operand, rhs: Operand) {
+        match self.tcx.types.shallow_resolve(typ).clone() {
+            Typ::I64 => {
+                if op == BinaryOp::Div {
+                    self.assert_ne(&rhs, Constant::I64(0), self.tcx.types.i64)
+                }
+                self.store_value(dest, RValue::Binary { op, typ, lhs, rhs });
+            }
+            Typ::U64 => {
+                if op == BinaryOp::Div {
+                    self.assert_ne(&rhs, Constant::U64(0), self.tcx.types.u64)
+                }
+                self.store_value(dest, RValue::Binary { op, typ, lhs, rhs });
+            }
+            Typ::Unit | Typ::Never | Typ::Closure(..) => {
+                self.store_constant(dest, Constant::Bool(op == BinaryOp::Equal))
+            }
+            Typ::F64 | Typ::Bool => self.store_value(dest, RValue::Binary { op, typ, lhs, rhs }),
+            Typ::Ref(t) => {
+                let lhs = lhs.into_place().deref();
+                let rhs = rhs.into_place().deref();
+                self.lower_binary(dest, op, t, Operand::Place(lhs), Operand::Place(rhs));
+            }
+            Typ::Array(t, len) => {
+                let lhs = lhs.into_place();
+                let rhs = rhs.into_place();
+                self.store_value(
+                    dest.clone(),
+                    RValue::Use(Operand::Constant(Constant::Bool(true))),
+                );
+                let else_block = self.create_block();
+                for i in 0..len {
+                    let lhs = Operand::Place(lhs.index(Operand::Constant(Constant::U64(i as u64))));
+                    let rhs = Operand::Place(rhs.index(Operand::Constant(Constant::U64(i as u64))));
+                    self.lower_binary(dest.clone(), op, t, lhs, rhs);
+                    let then_block = self.create_block();
+                    self.set_terminator(Terminator::Branch {
+                        cond: Operand::Place(dest.clone()),
+                        then_block,
+                        else_block,
+                    });
+                    self.current_block = then_block;
+                }
+                self.set_terminator(Terminator::Jump { target: else_block });
+                self.current_block = else_block;
+            }
+            Typ::Tuple(ref fields) => {
+                self.lower_binary_struct(dest, op, lhs, rhs, fields.iter().copied());
+            }
+            Typ::NamedTuple(ref t) => {
+                self.lower_binary_struct(dest, op, lhs, rhs, t.fields.iter().copied());
+            }
+            Typ::NamedStruct(ref t) => {
+                self.lower_binary_struct(dest, op, lhs, rhs, t.fields.values().copied());
+            }
+            Typ::String => {
+                self.store_value(dest.clone(), RValue::StrEq { lhs, rhs });
+                if op == BinaryOp::NotEqual {
+                    self.store_value(dest.clone(), RValue::Not(Operand::Place(dest)));
+                }
+            }
+            Typ::Fn(..) => {
+                self.store_value(dest.clone(), RValue::PtrEq { lhs, rhs });
+                if op == BinaryOp::NotEqual {
+                    self.store_value(dest.clone(), RValue::Not(Operand::Place(dest)));
+                }
+            }
+            Typ::Unknown(..) | Typ::TypeParam(..) => unreachable!(),
+        }
+    }
+
+    fn lower_binary_struct(
+        &mut self,
+        dest: Place,
+        op: BinaryOp,
+        lhs: Operand,
+        rhs: Operand,
+        fields: impl Iterator<Item = TypId>,
+    ) {
+        let lhs = lhs.into_place();
+        let rhs = rhs.into_place();
+        self.store_value(
+            dest.clone(),
+            RValue::Use(Operand::Constant(Constant::Bool(true))),
+        );
+        let else_block = self.create_block();
+        for (i, typ) in fields.enumerate() {
+            let lhs = Operand::Place(lhs.field(i as u16));
+            let rhs = Operand::Place(rhs.field(i as u16));
+            self.lower_binary(dest.clone(), op, typ, lhs, rhs);
+            let then_block = self.create_block();
+            self.set_terminator(Terminator::Branch {
+                cond: Operand::Place(dest.clone()),
+                then_block,
+                else_block,
+            });
+            self.current_block = then_block;
+        }
+        self.set_terminator(Terminator::Jump { target: else_block });
+        self.current_block = else_block;
+    }
 }
 
 pub type BasicBlockId = Id<BasicBlock>;
@@ -1052,6 +1144,14 @@ pub enum RValue {
         lhs: Operand,
         rhs: Operand,
     },
+    PtrEq {
+        lhs: Operand,
+        rhs: Operand,
+    },
+    StrEq {
+        lhs: Operand,
+        rhs: Operand,
+    },
     Not(Operand),
     F64Neg(Operand),
     I64Neg(Operand),
@@ -1104,6 +1204,15 @@ impl PartialEq for Constant {
 pub enum Operand {
     Constant(Constant),
     Place(Place),
+}
+
+impl Operand {
+    fn into_place(self) -> Place {
+        match self {
+            Operand::Place(place) => place,
+            Operand::Constant(_) => unreachable!(),
+        }
+    }
 }
 
 impl Ir {

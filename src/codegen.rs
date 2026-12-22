@@ -132,7 +132,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             if cfg!(feature = "opt") {
                 "default<O2>"
             } else {
-                "mem2reg"
+                "mem2reg,sroa"
             },
             &machine,
             PassBuilderOptions::create(),
@@ -301,6 +301,28 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let value = match value {
             ir::RValue::Use(operand) => self.gen_operand(operand)?,
             ir::RValue::Binary { op, typ, lhs, rhs } => self.gen_binary(*op, *typ, lhs, rhs)?,
+            ir::RValue::PtrEq { lhs, rhs } => {
+                let lhs = self.gen_operand(lhs)?.into_pointer_value();
+                let rhs = self.gen_operand(rhs)?.into_pointer_value();
+                let b = &self.builder;
+                let lhs = b.build_ptr_to_int(lhs, self.context.i64_type(), "")?;
+                let rhs = b.build_ptr_to_int(rhs, self.context.i64_type(), "")?;
+                b.build_int_compare(IntPredicate::EQ, lhs, rhs, "")?.into()
+            }
+            ir::RValue::StrEq { lhs, rhs } => {
+                let lhs = self.gen_operand(lhs)?.into_struct_value();
+                let rhs = self.gen_operand(rhs)?.into_struct_value();
+                let b = &self.builder;
+                let lhs = b
+                    .build_extract_value(lhs, 0, "lhs_ptr")?
+                    .into_pointer_value();
+                let rhs = b
+                    .build_extract_value(rhs, 0, "rhs_ptr")?
+                    .into_pointer_value();
+                let lhs = b.build_ptr_to_int(lhs, self.context.i64_type(), "")?;
+                let rhs = b.build_ptr_to_int(rhs, self.context.i64_type(), "")?;
+                b.build_int_compare(IntPredicate::EQ, lhs, rhs, "")?.into()
+            }
             ir::RValue::Not(operand) => {
                 let value = self.gen_operand(operand)?;
                 self.builder.build_not(value.into_int_value(), "")?.into()
@@ -643,19 +665,20 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 
     fn declare_builtins(&mut self) {
         let i64_type = self.context.i64_type();
-        self.declare_builtin("craft_print_f64", &[self.context.f64_type().into()]);
-        self.declare_builtin("craft_print_i64", &[i64_type.into()]);
-        self.declare_builtin("craft_print_u64", &[i64_type.into()]);
-        self.declare_builtin("craft_print_bool", &[self.context.bool_type().into()]);
+        self.declare_builtin("craft_print_f64", &[self.context.f64_type().into()], None);
+        self.declare_builtin("craft_print_i64", &[i64_type.into()], None);
+        self.declare_builtin("craft_print_u64", &[i64_type.into()], None);
+        self.declare_builtin("craft_print_bool", &[self.context.bool_type().into()], None);
         self.declare_builtin(
             "craft_print_string",
             &[
                 self.context.ptr_type(AddressSpace::default()).into(),
                 i64_type.into(),
             ],
+            None,
         );
-        self.declare_builtin("craft_print_obj", &[]);
-        self.declare_builtin("craft_panic", &[]);
+        self.declare_builtin("craft_print_obj", &[], None);
+        self.declare_builtin("craft_panic", &[], None);
         self.declare_alloc_fn();
     }
 
@@ -681,9 +704,20 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         set(Loc::Function, "allockind", 1 | 8);
     }
 
-    fn declare_builtin(&mut self, name: &'static str, args: &[BasicMetadataTypeEnum<'ctx>]) {
-        let typ = self.context.void_type().fn_type(args, false);
-        let fun = self.module.add_function(name, typ, Some(Linkage::External));
+    fn declare_builtin(
+        &mut self,
+        name: &'static str,
+        args: &[BasicMetadataTypeEnum<'ctx>],
+        ret: Option<BasicTypeEnum<'ctx>>,
+    ) {
+        let fn_typ = if let Some(ret) = ret {
+            ret.fn_type(args, false)
+        } else {
+            self.context.void_type().fn_type(args, false)
+        };
+        let fun = self
+            .module
+            .add_function(name, fn_typ, Some(Linkage::External));
         let gc_leaf = self.context.create_string_attribute("gc-leaf-function", "");
         fun.add_attribute(Loc::Function, gc_leaf);
         self.builtin_functions.insert(name, fun);
