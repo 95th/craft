@@ -131,7 +131,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             if cfg!(feature = "opt") {
                 "default<O2>,rewrite-statepoints-for-gc"
             } else {
-                "module(function(sroa,mem2reg,instcombine,dse)),rewrite-statepoints-for-gc"
+                "module(function(mem2reg))"
             },
             &machine,
             pass_options,
