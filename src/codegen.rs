@@ -133,7 +133,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             if cfg!(feature = "opt") {
                 "default<O2>,rewrite-statepoints-for-gc"
             } else {
-                "module(function(mem2reg)),rewrite-statepoints-for-gc"
+                "module(function(mem2reg,instcombine,dse,sroa)),rewrite-statepoints-for-gc"
             },
             &machine,
             pass_options,
@@ -783,6 +783,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     fn declare_builtin(&mut self, name: &'static str, args: &[BasicMetadataTypeEnum<'ctx>]) {
         let typ = self.context.void_type().fn_type(args, false);
         let fun = self.module.add_function(name, typ, Some(Linkage::External));
+        let gc_leaf = self.context.create_string_attribute("gc-leaf-function", "");
+        fun.add_attribute(Loc::Function, gc_leaf);
         self.builtin_functions.insert(name, fun);
     }
 

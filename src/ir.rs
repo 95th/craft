@@ -371,9 +371,17 @@ impl<'a> Lowering<'a> {
                             if let Typ::Tuple(fields) = self.tcx.types.shallow_resolve(callee_typ) {
                                 callee_typ = fields[0];
                                 let env_typ = fields[1];
-                                let env_typ = self.tcx.types.reference(env_typ);
-                                let env_ptr = self.new_reg(env_typ, None);
-                                self.store_value(Place::Reg(env_ptr), RValue::Ref(callee.field(1)));
+                                let env_reg = self.new_reg(env_typ, None);
+                                self.store_value(
+                                    Place::Reg(env_reg),
+                                    RValue::place(callee.field(1)),
+                                );
+                                let env_ptr_typ = self.tcx.types.reference(env_typ);
+                                let env_ptr = self.new_reg(env_ptr_typ, None);
+                                self.store_value(
+                                    Place::Reg(env_ptr),
+                                    RValue::Ref(Place::Reg(env_reg)),
+                                );
                                 args.insert(0, Operand::Place(Place::Reg(env_ptr)));
                                 callee = callee.field(0);
                             }
