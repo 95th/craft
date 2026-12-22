@@ -1594,15 +1594,15 @@ mod tests {
         let source = r#"
             struct Foo {
                 a: string,
-                b: [string]
+                b: &[string; 3]
             }
 
-            fn bar(a: string, b: [string]) -> Foo {
-                Foo { a: a, b: b }
+            fn bar(a: string, b: &[string; 3]) -> &Foo {
+                &Foo { a: a, b: b }
             }
 
             let s = "keep";
-            let foo = bar("hello", ["world", "war", "z"]);
+            let foo = bar("hello", &["world", "war", "z"]);
             print(s);
 
             let x = foo.b;
