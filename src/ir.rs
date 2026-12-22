@@ -902,27 +902,7 @@ impl<'a> Lowering<'a> {
                 self.lower_binary(dest, op, t, Operand::Place(lhs), Operand::Place(rhs));
             }
             Typ::Array(t, len) => {
-                let lhs = lhs.into_place();
-                let rhs = rhs.into_place();
-                self.store_value(
-                    dest.clone(),
-                    RValue::Use(Operand::Constant(Constant::Bool(true))),
-                );
-                let else_block = self.create_block();
-                for i in 0..len {
-                    let lhs = Operand::Place(lhs.index(Operand::Constant(Constant::U64(i as u64))));
-                    let rhs = Operand::Place(rhs.index(Operand::Constant(Constant::U64(i as u64))));
-                    self.lower_binary(dest.clone(), op, t, lhs, rhs);
-                    let then_block = self.create_block();
-                    self.set_terminator(Terminator::Branch {
-                        cond: Operand::Place(dest.clone()),
-                        then_block,
-                        else_block,
-                    });
-                    self.current_block = then_block;
-                }
-                self.set_terminator(Terminator::Jump { target: else_block });
-                self.current_block = else_block;
+                self.lower_array_eq(dest, op, lhs, rhs, t, len);
             }
             Typ::Tuple(ref fields) => {
                 self.lower_binary_struct(dest, op, lhs, rhs, fields.iter().copied());
@@ -949,6 +929,82 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    fn lower_array_eq(
+        &mut self,
+        dest: Place,
+        op: BinaryOp,
+        lhs: Operand,
+        rhs: Operand,
+        element: TypId,
+        len: u32,
+    ) {
+        let lhs = lhs.into_place();
+        let rhs = rhs.into_place();
+        self.store_value(
+            dest.clone(),
+            RValue::Use(Operand::Constant(Constant::Bool(op == BinaryOp::Equal))),
+        );
+        let i = self.new_reg(self.tcx.types.u64, None);
+        let check = self.new_reg(self.tcx.types.bool, None);
+        self.store_constant(Place::Reg(i), Constant::U64(0));
+        self.store_value(
+            Place::Reg(check),
+            RValue::Binary {
+                op: BinaryOp::Less,
+                typ: self.tcx.types.u64,
+                lhs: Operand::Place(Place::Reg(i)),
+                rhs: Operand::Constant(Constant::U64(len as u64)),
+            },
+        );
+
+        let loop_block = self.create_block();
+        let merge_block = self.create_block();
+        self.set_terminator(Terminator::Branch {
+            cond: Operand::Place(Place::Reg(check)),
+            then_block: loop_block,
+            else_block: merge_block,
+        });
+
+        self.current_block = loop_block;
+        let lhs = Operand::Place(lhs.index(Operand::Place(Place::Reg(i))));
+        let rhs = Operand::Place(rhs.index(Operand::Place(Place::Reg(i))));
+        self.lower_binary(dest.clone(), op, element, lhs, rhs);
+        let then_block = self.create_block();
+        self.set_terminator(Terminator::Branch {
+            cond: Operand::Place(dest),
+            then_block,
+            else_block: merge_block,
+        });
+        self.current_block = then_block;
+        self.store_value(
+            Place::Reg(check),
+            RValue::Binary {
+                op: BinaryOp::Less,
+                typ: self.tcx.types.u64,
+                lhs: Operand::Place(Place::Reg(i)),
+                rhs: Operand::Constant(Constant::U64(len as u64)),
+            },
+        );
+        let incr_block = self.create_block();
+        self.set_terminator(Terminator::Branch {
+            cond: Operand::Place(Place::Reg(check)),
+            then_block: incr_block,
+            else_block: merge_block,
+        });
+        self.current_block = incr_block;
+        self.store_value(
+            Place::Reg(i),
+            RValue::Binary {
+                op: BinaryOp::Sub,
+                typ: self.tcx.types.u64,
+                lhs: Operand::Place(Place::Reg(i)),
+                rhs: Operand::Constant(Constant::U64(1)),
+            },
+        );
+        self.set_terminator(Terminator::Jump { target: loop_block });
+        self.current_block = merge_block;
+    }
+
     fn lower_binary_struct(
         &mut self,
         dest: Place,
@@ -961,7 +1017,7 @@ impl<'a> Lowering<'a> {
         let rhs = rhs.into_place();
         self.store_value(
             dest.clone(),
-            RValue::Use(Operand::Constant(Constant::Bool(true))),
+            RValue::Use(Operand::Constant(Constant::Bool(op == BinaryOp::Equal))),
         );
         let else_block = self.create_block();
         for (i, typ) in fields.enumerate() {

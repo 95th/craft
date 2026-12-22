@@ -2579,7 +2579,9 @@ mod tests {
 
             struct Foo { a: u64, b: f64, c: bool, d: string }
 
-            print(Foo { a: 10, b: 20.0, c: true, d: "bar" } == Foo { a: 10, b: 20.0, c: true, d: "bar" });
+            print(foo(Foo { a: 10, b: 20.0, c: true, d: "bar" }, Foo { a: 10, b: 20.0, c: true, d: "bar" }));
+            print(foo(&Foo { a: 10, b: 20.0, c: true, d: "bar" }, &Foo { a: 10, b: 20.0, c: true, d: "bar" }));
+            print(foo(&[0; 1000], &[0; 1000]));
         "#;
         run_ok(source);
     }
