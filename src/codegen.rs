@@ -39,16 +39,13 @@ pub struct Codegen<'ctx, 'a> {
     curr_fn_value: Option<FunctionValue<'ctx>>,
     context: &'ctx Context,
     builder: Builder<'ctx>,
-    debug: DebugInfoBuilder<'ctx>,
-    file: DIFile<'ctx>,
-    scope: Option<DIScope<'ctx>>,
     module: Module<'ctx>,
     basic_blocks: FxHashMap<ir::BasicBlockId, BasicBlock<'ctx>>,
     reg_map: FxHashMap<ir::RegId, PointerValue<'ctx>>,
     builtin_functions: FxHashMap<&'static str, FunctionValue<'ctx>>,
     functions: FxHashMap<ir::FunctionId, FunctionValue<'ctx>>,
     strings: FxHashMap<StrId, StructValue<'ctx>>,
-    lines: SourceLines,
+    debug: Option<DebugInfo<'ctx>>,
 }
 
 impl<'ctx, 'a> Codegen<'ctx, 'a> {
@@ -61,30 +58,11 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     ) -> Self {
         let builder = context.create_builder();
         let module = context.create_module("main");
-
-        let version = context
-            .i32_type()
-            .const_int(debug_metadata_version() as u64, false);
-        module.add_basic_value_flag("Debug Info Version", FlagBehavior::Warning, version);
-
-        let (debug, comp_unit) = module.create_debug_info_builder(
-            true,
-            DWARFSourceLanguage::Rust,
-            "test.craft",
-            std::env::current_dir().unwrap().to_str().unwrap(),
-            "craftc",
-            false,
-            "",
-            0,
-            "",
-            DWARFEmissionKind::LineTablesOnly,
-            0,
-            false,
-            false,
-            "",
-            "",
-        );
-        let file = comp_unit.get_file();
+        let debug = if cfg!(feature = "opt") {
+            None
+        } else {
+            Some(DebugInfo::new(&module, "test.craft", source))
+        };
 
         Self {
             ir,
@@ -94,9 +72,6 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             curr_fn: ir::BasicBlockId::MAX,
             context,
             builder,
-            debug,
-            file,
-            scope: None,
             module,
             curr_fn_value: None,
             basic_blocks: FxHashMap::default(),
@@ -104,7 +79,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             builtin_functions: FxHashMap::default(),
             functions: FxHashMap::default(),
             strings: FxHashMap::default(),
-            lines: SourceLines::new(source),
+            debug,
         }
     }
 
@@ -114,38 +89,22 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         }
         self.declare_builtins();
 
-        let debug_fn_typ = self
-            .debug
-            .create_subroutine_type(self.file, None, &[], DIFlags::PUBLIC);
-        let subprogram = self.debug.create_function(
-            self.file.as_debug_info_scope(),
-            "main",
-            None,
-            self.file,
-            1,
-            debug_fn_typ,
-            true,
-            true,
-            1,
-            DIFlags::PUBLIC,
-            false,
-        );
-
         let run_ty = self.context.void_type().fn_type(&[], false);
         let run_fn = self
             .module
             .add_function("__run", run_ty, Some(Linkage::Internal));
         run_fn.set_gc("statepoint-example");
-        run_fn.set_subprogram(subprogram);
-        self.scope = Some(subprogram.as_debug_info_scope());
-
+        if let Some(debug) = self.debug.as_mut() {
+            debug.set_function(run_fn, &self.builder);
+        }
         self.generate_main(run_fn)?;
         self.gen_function(self.ir.main, run_fn)?;
 
         while let Some(function) = self.function_worklist.pop_front() {
             let func = self.function(function);
-            self.scope = Some(func.get_subprogram().unwrap().as_debug_info_scope());
-            self.builder.unset_current_debug_location();
+            if let Some(debug) = self.debug.as_mut() {
+                debug.set_function(func, &self.builder);
+            }
             self.curr_fn_value = Some(func);
             let def = self.ir.functions[&function];
             self.gen_function(def.entry, func)?;
@@ -315,7 +274,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     fn gen_stmt(&mut self, stmt: &ir::Statement) -> Result<(), BuilderError> {
         match stmt {
             ir::Statement::Assign { place, value, span } => {
-                self.set_location(*span);
+                if let Some(debug) = self.debug.as_ref() {
+                    debug.set_location(*span, self.context, &self.builder);
+                }
                 let ptr = self.gen_place(place)?;
                 let value = self.gen_rvalue(value)?;
                 self.builder.build_store(ptr, value)?;
@@ -797,27 +758,10 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let ret = self.typ(f.ret);
         let fn_typ = ret.fn_type(&params, false);
         let name = self.interner.lookup(def.name);
-        let di_fn_typ = self
-            .debug
-            .create_subroutine_type(self.file, None, &[], DIFlags::PUBLIC);
-        let subprogram = self.debug.create_function(
-            self.file.as_debug_info_scope(),
-            name,
-            None,
-            self.file,
-            1,
-            di_fn_typ,
-            true,
-            true,
-            1,
-            DIFlags::PUBLIC,
-            false,
-        );
         let fun = self
             .module
             .add_function(name, fn_typ, Some(Linkage::Internal));
         fun.set_gc("statepoint-example");
-        fun.set_subprogram(subprogram);
         self.functions.insert(function, fun);
         self.function_worklist.push_back(function);
         fun
@@ -866,16 +810,80 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let ret = self.typ(f.ret);
         ret.fn_type(&params, false)
     }
+}
 
-    fn set_location(&self, span: Span) {
+pub struct DebugInfo<'a> {
+    debug: DebugInfoBuilder<'a>,
+    file: DIFile<'a>,
+    scope: Option<DIScope<'a>>,
+    lines: SourceLines,
+}
+
+impl<'a> DebugInfo<'a> {
+    pub fn new(module: &Module<'a>, file_name: &str, source: &str) -> Self {
+        let ctx = module.get_context();
+        let version = ctx
+            .i32_type()
+            .const_int(debug_metadata_version() as u64, false);
+        module.add_basic_value_flag("Debug Info Version", FlagBehavior::Warning, version);
+
+        let (debug, comp_unit) = module.create_debug_info_builder(
+            true,
+            DWARFSourceLanguage::Rust,
+            file_name,
+            std::env::current_dir().unwrap().to_str().unwrap(),
+            "craftc",
+            false,
+            "",
+            0,
+            "",
+            DWARFEmissionKind::LineTablesOnly,
+            0,
+            false,
+            false,
+            "",
+            "",
+        );
+        let file = comp_unit.get_file();
+        Self {
+            debug,
+            file,
+            scope: None,
+            lines: SourceLines::new(source),
+        }
+    }
+
+    fn set_function(&mut self, fun: FunctionValue, builder: &Builder) {
+        let fun_typ = self
+            .debug
+            .create_subroutine_type(self.file, None, &[], DIFlags::PUBLIC);
+        let subprogram = self.debug.create_function(
+            self.file.as_debug_info_scope(),
+            fun.get_name().to_str().unwrap(),
+            None,
+            self.file,
+            1,
+            fun_typ,
+            true,
+            true,
+            1,
+            DIFlags::PUBLIC,
+            false,
+        );
+        fun.set_subprogram(subprogram);
+        self.scope = Some(subprogram.as_debug_info_scope());
+        builder.unset_current_debug_location();
+    }
+
+    fn set_location(&self, span: Span, context: &Context, builder: &Builder) {
         let (line, col) = self.lines.line_col(span.start as usize);
         let loc = self.debug.create_debug_location(
-            self.context,
+            context,
             line as u32 + 1,
             col as u32,
             self.scope.unwrap(),
             None,
         );
-        self.builder.set_current_debug_location(loc);
+        builder.set_current_debug_location(loc);
     }
 }
