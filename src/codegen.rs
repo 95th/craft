@@ -194,9 +194,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         entry: ir::BasicBlockId,
         function: FunctionValue<'ctx>,
     ) -> Result<(), BuilderError> {
-        self.reg_map.clear();
         self.curr_fn = entry;
         self.curr_fn_value = Some(function);
+        self.gen_reg_map(entry)?;
         let blocks = self.ir.reachable_reverse_postorder(entry);
         if cfg!(feature = "trace") {
             println!("Block order for {entry:?}: {blocks:?}");
@@ -250,7 +250,6 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 
     fn gen_stmt(&mut self, stmt: &ir::Statement) -> Result<(), BuilderError> {
         match stmt {
-            ir::Statement::Def(reg) => self.define_reg(*reg)?,
             ir::Statement::Assign { place, value } => {
                 let ptr = self.gen_place(place)?;
                 let value = self.gen_rvalue(value)?;
@@ -610,6 +609,17 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 
     fn gen_reg(&mut self, reg: ir::RegId) -> Result<PointerValue<'ctx>, BuilderError> {
         Ok(self.reg_map[&reg])
+    }
+
+    fn gen_reg_map(&mut self, entry: ir::BasicBlockId) -> Result<(), BuilderError> {
+        self.reg_map.clear();
+        let block = self.basic_block(entry);
+        self.builder.position_at_end(block);
+        let regs = &self.ir.reg_maps[&self.curr_fn];
+        for i in 0..regs.len() {
+            self.define_reg(i as ir::RegId)?;
+        }
+        Ok(())
     }
 
     fn define_reg(&mut self, reg: ir::RegId) -> Result<(), BuilderError> {

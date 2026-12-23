@@ -1708,12 +1708,15 @@ mod tests {
     #[test]
     fn test_huge_arrays() {
         let source = r#"
-            let x = 0;
-            for (let i = 0; i < 10000; i += 1) {
-                let a = [i; 100000];
-                x += a[99999];
+            fn foo() -> u64 {
+                let x = 0;
+                for (let i = 0; i < 10000; i += 1) {
+                    let a = [i; 100000];
+                    x += a[99999];
+                }
+                x
             }
-            print(x);
+            print(foo());
         "#;
         run_ok(source);
     }

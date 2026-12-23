@@ -802,7 +802,6 @@ impl<'a> Lowering<'a> {
         let typ = self.concrete_typ(typ);
         let reg = self.reg_map.len() as RegId;
         self.reg_map.push(Reg { typ, param });
-        self.push_stmt(Statement::Def(reg));
         reg
     }
 
@@ -1220,7 +1219,6 @@ impl Place {
 
 #[derive(Debug)]
 pub enum Statement {
-    Def(RegId),
     Assign { place: Place, value: RValue },
     Print(Operand, TypId),
     Panic,
