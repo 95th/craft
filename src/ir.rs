@@ -56,7 +56,7 @@ impl<'a> Lowering<'a> {
     }
 
     pub fn lower(mut self, stmts: &[ast::StmtId]) -> Ir {
-        let main = self.create_block();
+        let main = self.create_block("main_entry");
         self.current_block = main;
         for &stmt in stmts {
             self.lower_stmt(stmt);
@@ -78,7 +78,7 @@ impl<'a> Lowering<'a> {
                 ast::Stmt::TupleStruct(t) => t.name,
                 _ => unreachable!(),
             };
-            let entry = self.create_block();
+            let entry = self.create_block("fn_entry");
             self.current_block = entry;
             self.subst = subst;
             let fn_typ = self.concrete_typ(self.tcx.symbol_types[&symbol]);
@@ -133,7 +133,7 @@ impl<'a> Lowering<'a> {
 
     fn lower_closures(&mut self, functions: &mut FxHashMap<FunctionId, FunctionDef>) {
         while let Some((expr, id)) = self.closure_worklist.pop_front() {
-            let entry = self.create_block();
+            let entry = self.create_block("closure_entry");
             let fn_typ = self.closure_fn_typ(self.tcx.expr_types[&expr]);
             let name = self.interner.intern(&format!("closure_{id}"));
             functions.insert(
@@ -264,8 +264,8 @@ impl<'a> Lowering<'a> {
             ast::Expr::Or { lhs, rhs } => {
                 self.lower_expr_into(dest.clone(), lhs);
 
-                let merge_block = self.create_block();
-                let false_block = self.create_block();
+                let merge_block = self.create_block("or_next");
+                let false_block = self.create_block("or_rhs");
                 self.set_terminator(Terminator::Branch {
                     cond: Operand::Place(dest.clone()),
                     then_block: merge_block,
@@ -282,8 +282,8 @@ impl<'a> Lowering<'a> {
             }
             ast::Expr::And { lhs, rhs } => {
                 self.lower_expr_into(dest.clone(), lhs);
-                let merge_block = self.create_block();
-                let true_block = self.create_block();
+                let merge_block = self.create_block("and_next");
+                let true_block = self.create_block("and_rhs");
                 self.set_terminator(Terminator::Branch {
                     cond: Operand::Place(dest.clone()),
                     then_block: true_block,
@@ -467,9 +467,9 @@ impl<'a> Lowering<'a> {
             } => {
                 let cond = self.lower_expr(cond);
 
-                let then_block = self.create_block();
-                let else_block = else_clause.map(|_| self.create_block());
-                let merge_block = self.create_block();
+                let then_block = self.create_block("if_then");
+                let else_block = else_clause.map(|_| self.create_block("if_else"));
+                let merge_block = self.create_block("if_next");
 
                 self.set_terminator(Terminator::Branch {
                     cond,
@@ -500,9 +500,9 @@ impl<'a> Lowering<'a> {
                 self.lower_expr_into(place, rhs);
             }
             ast::Expr::While { cond, body } => {
-                let body_block = self.create_block();
-                let cond_block = self.create_block();
-                let merge_block = self.create_block();
+                let body_block = self.create_block("while_body");
+                let cond_block = self.create_block("while_cond");
+                let merge_block = self.create_block("while_next");
 
                 let cond_reg = self.lower_expr(cond);
                 self.set_terminator(Terminator::Branch {
@@ -537,9 +537,9 @@ impl<'a> Lowering<'a> {
                     self.lower_stmt(init);
                 }
 
-                let body_block = self.create_block();
-                let incr_block = self.create_block();
-                let merge_block = self.create_block();
+                let body_block = self.create_block("for_body");
+                let incr_block = self.create_block("for_incr");
+                let merge_block = self.create_block("for_next");
 
                 if let Some(cond) = cond {
                     let cond = self.lower_expr(cond);
@@ -580,7 +580,7 @@ impl<'a> Lowering<'a> {
                 self.set_terminator(Terminator::Jump {
                     target: context.break_target,
                 });
-                self.current_block = self.create_block();
+                self.current_block = self.create_block("break_next");
             }
             ast::Expr::Continue => {
                 let context = *self.loop_contexts.last().unwrap();
@@ -588,12 +588,12 @@ impl<'a> Lowering<'a> {
                     target: context.continue_target,
                 });
 
-                self.current_block = self.create_block();
+                self.current_block = self.create_block("continue_next");
             }
             ast::Expr::Return(expr) => {
                 let expr = expr.map(|expr| self.lower_expr(expr));
                 self.set_terminator(Terminator::Return(expr));
-                self.current_block = self.create_block();
+                self.current_block = self.create_block("return_next");
             }
             ast::Expr::Unit => {}
             ast::Expr::Closure(..) => {
@@ -756,19 +756,18 @@ impl<'a> Lowering<'a> {
     }
 
     fn assert(&mut self, cond: Operand) {
-        let continue_block = self.create_block();
-        let panic_block = self.create_block();
+        let next_block = self.create_block("asset_next");
+        let panic_block = self.create_block("panic");
         self.set_terminator(Terminator::Branch {
             cond,
-            then_block: continue_block,
+            then_block: next_block,
             else_block: panic_block,
         });
 
         self.current_block = panic_block;
         self.push_stmt(Statement::Panic);
         self.set_terminator(Terminator::Diverging);
-
-        self.current_block = continue_block;
+        self.current_block = next_block;
     }
 
     fn store_constant(&mut self, dest: Place, constant: Constant) {
@@ -786,8 +785,9 @@ impl<'a> Lowering<'a> {
         self.basic_blocks[self.current_block].terminator = terminator;
     }
 
-    fn create_block(&mut self) -> BasicBlockId {
+    fn create_block(&mut self, name: &'static str) -> BasicBlockId {
         self.basic_blocks.alloc(BasicBlock {
+            name,
             statements: Vec::new(),
             terminator: Terminator::Return(None),
         })
@@ -951,25 +951,25 @@ impl<'a> Lowering<'a> {
             },
         );
 
-        let loop_block = self.create_block();
-        let merge_block = self.create_block();
+        let loop_block = self.create_block("array_eq_body");
+        let next_block = self.create_block("array_eq_next");
         self.set_terminator(Terminator::Branch {
             cond: Operand::Place(Place::Reg(check)),
             then_block: loop_block,
-            else_block: merge_block,
+            else_block: next_block,
         });
 
         self.current_block = loop_block;
         let lhs = Operand::Place(lhs.index(Operand::Place(Place::Reg(i))));
         let rhs = Operand::Place(rhs.index(Operand::Place(Place::Reg(i))));
         self.lower_binop(dest.clone(), op, element, lhs, rhs);
-        let then_block = self.create_block();
+        let incr_block = self.create_block("array_eq_incr");
         self.set_terminator(Terminator::Branch {
             cond: Operand::Place(dest),
-            then_block,
-            else_block: merge_block,
+            then_block: incr_block,
+            else_block: next_block,
         });
-        self.current_block = then_block;
+        self.current_block = incr_block;
         self.store_value(
             Place::Reg(i),
             RValue::Binary {
@@ -991,9 +991,9 @@ impl<'a> Lowering<'a> {
         self.set_terminator(Terminator::Branch {
             cond: Operand::Place(Place::Reg(check)),
             then_block: loop_block,
-            else_block: merge_block,
+            else_block: next_block,
         });
-        self.current_block = merge_block;
+        self.current_block = next_block;
     }
 
     fn lower_array_repeat(&mut self, dest: Place, expr: ast::ExprId, len: ast::ExprId) {
@@ -1013,12 +1013,12 @@ impl<'a> Lowering<'a> {
             },
         );
 
-        let loop_block = self.create_block();
-        let merge_block = self.create_block();
+        let loop_block = self.create_block("array_repeat_body");
+        let next_block = self.create_block("array_repeat_next");
         self.set_terminator(Terminator::Branch {
             cond: Operand::Place(Place::Reg(check)),
             then_block: loop_block,
-            else_block: merge_block,
+            else_block: next_block,
         });
 
         self.current_block = loop_block;
@@ -1048,9 +1048,9 @@ impl<'a> Lowering<'a> {
         self.set_terminator(Terminator::Branch {
             cond: Operand::Place(Place::Reg(check)),
             then_block: loop_block,
-            else_block: merge_block,
+            else_block: next_block,
         });
-        self.current_block = merge_block;
+        self.current_block = next_block;
     }
 
     fn lower_binop_struct(
@@ -1067,21 +1067,21 @@ impl<'a> Lowering<'a> {
             dest.clone(),
             RValue::Use(Operand::Constant(Constant::Bool(op == BinaryOp::Equal))),
         );
-        let else_block = self.create_block();
+        let next_block = self.create_block("struct_eq_next");
         for (i, typ) in fields.enumerate() {
             let lhs = Operand::Place(lhs.field(i as u16));
             let rhs = Operand::Place(rhs.field(i as u16));
             self.lower_binop(dest.clone(), op, typ, lhs, rhs);
-            let then_block = self.create_block();
+            let then_block = self.create_block("struct_eq_body");
             self.set_terminator(Terminator::Branch {
                 cond: Operand::Place(dest.clone()),
                 then_block,
-                else_block,
+                else_block: next_block,
             });
             self.current_block = then_block;
         }
-        self.set_terminator(Terminator::Jump { target: else_block });
-        self.current_block = else_block;
+        self.set_terminator(Terminator::Jump { target: next_block });
+        self.current_block = next_block;
     }
 }
 
@@ -1191,6 +1191,7 @@ pub struct FunctionDef {
 }
 
 pub struct BasicBlock {
+    pub name: &'static str,
     pub statements: Vec<Statement>,
     pub terminator: Terminator,
 }

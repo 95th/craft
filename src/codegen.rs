@@ -570,9 +570,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 
     fn basic_block(&mut self, block: ir::BasicBlockId) -> BasicBlock<'ctx> {
         *self.basic_blocks.entry(block).or_insert_with(|| {
-            let name = format!("block_{}", block.to_idx());
+            let name = self.ir.basic_blocks[block].name;
             self.context
-                .append_basic_block(self.curr_fn_value.unwrap(), &name)
+                .append_basic_block(self.curr_fn_value.unwrap(), name)
         })
     }
 
