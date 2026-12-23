@@ -264,6 +264,27 @@ mod tests {
                 c: bool
             }
 
+            let foo = Foo {
+                a: 17,
+                b: "hello world",
+                c: true
+            };
+
+            print(foo.b);
+            print(foo.a);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_struct_nested() {
+        let source = r#"
+            struct Foo {
+                a: u64,
+                b: string,
+                c: bool
+            }
+
             struct Bar {
                 a: u64,
                 b: Foo,

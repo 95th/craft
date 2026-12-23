@@ -408,15 +408,14 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         global.set_constant(true);
         global.set_linkage(Linkage::Private);
 
-        let ptr_t = self.context.ptr_type(AddressSpace::default());
         let i64_t = self.context.i64_type();
-        let string_typ = self
-            .context
-            .struct_type(&[ptr_t.into(), i64_t.into()], false);
-        let obj = string_typ.const_named_struct(&[
-            global.as_pointer_value().into(),
-            i64_t.const_int(value.len() as u64, false).into(),
-        ]);
+        let obj = self.context.const_struct(
+            &[
+                global.as_pointer_value().into(),
+                i64_t.const_int(value.len() as u64, false).into(),
+            ],
+            false,
+        );
         self.strings.insert(s, obj);
         Ok(obj)
     }
