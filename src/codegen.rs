@@ -77,8 +77,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let run_ty = self.context.void_type().fn_type(&[], false);
         let run_fn = self.module.add_function("", run_ty, Some(Linkage::Private));
         run_fn.set_gc("statepoint-example");
-        self.gen_function(self.ir.main, run_fn)?;
         self.generate_main(run_fn)?;
+        self.gen_function(self.ir.main, run_fn)?;
 
         while let Some(function) = self.function_worklist.pop_front() {
             let func = self.function(function);
@@ -196,7 +196,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     ) -> Result<(), BuilderError> {
         self.curr_fn = entry;
         self.curr_fn_value = Some(function);
-        self.gen_reg_map(entry)?;
+        self.define_regs(entry)?;
         let blocks = self.ir.reachable_reverse_postorder(entry);
         if cfg!(feature = "trace") {
             println!("Block order for {entry:?}: {blocks:?}");
@@ -578,7 +578,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 
     fn gen_place(&mut self, place: &ir::Place) -> Result<PointerValue<'ctx>, BuilderError> {
         match place {
-            ir::Place::Reg(reg) => self.gen_reg(*reg),
+            ir::Place::Reg(reg) => Ok(self.reg_map[reg]),
             ir::Place::Field(base, index) => {
                 let obj = self.gen_place(base)?;
                 let base_typ = self.gen_place_typ(base);
@@ -607,33 +607,21 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         }
     }
 
-    fn gen_reg(&mut self, reg: ir::RegId) -> Result<PointerValue<'ctx>, BuilderError> {
-        Ok(self.reg_map[&reg])
-    }
-
-    fn gen_reg_map(&mut self, entry: ir::BasicBlockId) -> Result<(), BuilderError> {
+    fn define_regs(&mut self, entry: ir::BasicBlockId) -> Result<(), BuilderError> {
         self.reg_map.clear();
         let block = self.basic_block(entry);
         self.builder.position_at_end(block);
         let regs = &self.ir.reg_maps[&self.curr_fn];
-        for i in 0..regs.len() {
-            self.define_reg(i as ir::RegId)?;
+        for (i, r) in regs.iter().enumerate() {
+            let ty = self.typ(r.typ);
+            let ptr = self.builder.build_alloca(ty, "")?;
+            if let Some(index) = r.param {
+                let par = self.curr_fn_value.unwrap().get_nth_param(index).unwrap();
+                self.builder.build_store(ptr, par)?;
+            }
+            let prev = self.reg_map.insert(i as ir::RegId, ptr);
+            debug_assert!(prev.is_none());
         }
-        Ok(())
-    }
-
-    fn define_reg(&mut self, reg: ir::RegId) -> Result<(), BuilderError> {
-        let r = &self.ir.reg_maps[&self.curr_fn][reg as usize];
-        let ty = self.typ(r.typ);
-        let ptr = self.builder.build_alloca(ty, "")?;
-
-        if let Some(index) = r.param {
-            let par = self.curr_fn_value.unwrap().get_nth_param(index).unwrap();
-            self.builder.build_store(ptr, par)?;
-        }
-
-        let prev = self.reg_map.insert(reg, ptr);
-        debug_assert!(prev.is_none());
         Ok(())
     }
 
