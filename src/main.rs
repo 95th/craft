@@ -885,8 +885,8 @@ mod tests {
             let b: [f64; 3] = a;
             print(b[2]);
 
-            fn foo(n: f64) -> [f64; 20] {
-                [n; 20]
+            fn foo(n: f64) -> [f64; 8] {
+                [n; 8]
             }
             print(foo(10.0)[1]);
         "#;

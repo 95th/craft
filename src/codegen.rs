@@ -114,10 +114,13 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             println!("{}", self.module.to_string());
         }
         self.module.verify()?;
+
+        let machine = self.create_target_machine()?;
+        self.optimize(&machine)?;
         if cfg!(feature = "jit") {
             jit::run_module(&self.module)?;
         } else {
-            self.write_to_file()?;
+            self.write_to_file(&machine)?;
         }
         Ok(())
     }
@@ -134,7 +137,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         Ok(())
     }
 
-    fn write_to_file(&mut self) -> Result<(), Error> {
+    fn create_target_machine(&mut self) -> Result<TargetMachine, Error> {
         Target::initialize_native(&InitializationConfig::default())
             .map_err(|e| Error::Codegen(e))?;
         let triple = TargetMachine::get_default_triple();
@@ -150,20 +153,23 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             )
             .unwrap();
         self.module.set_triple(&triple);
+        Ok(machine)
+    }
 
+    fn optimize(&mut self, machine: &TargetMachine) -> Result<(), Error> {
         self.module.run_passes(
             if cfg!(feature = "opt") {
                 "default<O2>"
             } else {
                 "mem2reg,sroa"
             },
-            &machine,
+            machine,
             PassBuilderOptions::create(),
         )?;
 
         self.module.run_passes(
             "rewrite-statepoints-for-gc",
-            &machine,
+            machine,
             PassBuilderOptions::create(),
         )?;
 
@@ -172,6 +178,10 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             println!("{}", self.module.to_string());
         }
 
+        Ok(())
+    }
+
+    fn write_to_file(&mut self, machine: &TargetMachine) -> Result<(), Error> {
         std::fs::create_dir_all("target/craft").map_err(|e| Error::Codegen(e.to_string()))?;
         machine.write_to_file(
             &self.module,
