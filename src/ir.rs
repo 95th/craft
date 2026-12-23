@@ -4,7 +4,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     arena::{Arena, Id},
-    ast,
+    ast::{self, Span},
     bind::{Symbol, SymbolId, SymbolKind},
     interner::{StrId, StrInterner},
     typechecker::TyCtxt,
@@ -114,7 +114,7 @@ impl<'a> Lowering<'a> {
                 let body = self.lower_expr(f.body);
                 self.set_terminator(Terminator::Return(Some(body)));
             }
-            ast::Stmt::TupleStruct(..) => {
+            ast::Stmt::TupleStruct(tuple) => {
                 let symbol = self.ast.stmts.type_binding(function);
                 let typ = self.tcx.symbol_types[&symbol];
                 let Typ::NamedTuple(t) = self.tcx.types.shallow_resolve(typ).clone() else {
@@ -123,7 +123,11 @@ impl<'a> Lowering<'a> {
                 let dest = Place::Reg(self.new_reg(typ, None));
                 for (i, &typ) in t.fields.iter().enumerate() {
                     let reg = self.new_reg(typ, Some(i as u32));
-                    self.store_value(dest.field(i as u16), RValue::reg(reg));
+                    self.store_value(
+                        dest.field(i as u16),
+                        RValue::reg(reg),
+                        self.ast.types.span(tuple.fields[i]),
+                    );
                 }
                 self.set_terminator(Terminator::Return(Some(Operand::Place(dest))));
             }
@@ -180,6 +184,7 @@ impl<'a> Lowering<'a> {
     }
 
     fn lower_stmt(&mut self, stmt: ast::StmtId) {
+        let span = self.ast.stmts.span(stmt);
         match self.ast.stmts[stmt] {
             ast::Stmt::Let { init, .. } => {
                 let symbol = self.ast.stmts.value_binding(stmt);
@@ -188,7 +193,7 @@ impl<'a> Lowering<'a> {
                     let typ = self.tcx.types.reference(typ);
                     let operand = self.lower_expr(init);
                     let dest = self.new_reg(typ, None);
-                    self.store_value(Place::Reg(dest), RValue::HeapAlloc(operand));
+                    self.store_value(Place::Reg(dest), RValue::HeapAlloc(operand), span);
                     Place::Reg(dest)
                 } else {
                     let reg = Place::Reg(self.new_reg(typ, None));
@@ -211,7 +216,7 @@ impl<'a> Lowering<'a> {
                     let typ = self.tcx.types.reference(typ);
                     let dest = self.new_reg(typ, None);
                     let operand = Operand::Place(Place::Reg(reg));
-                    self.store_value(Place::Reg(dest), RValue::HeapAlloc(operand));
+                    self.store_value(Place::Reg(dest), RValue::HeapAlloc(operand), span);
                     reg = dest;
                 }
                 self.symbol_registers.insert(symbol, Place::Reg(reg));
@@ -242,13 +247,14 @@ impl<'a> Lowering<'a> {
     }
 
     fn unsafe_lower_expr_into(&mut self, dest: Place, expr: ast::ExprId) {
+        let span = self.ast.exprs.span(expr);
         let typ = self.tcx.expr_types[&expr];
         match self.ast.exprs[expr] {
             ast::Expr::Bool(x) => {
-                self.store_constant(dest, Constant::Bool(x));
+                self.store_constant(dest, Constant::Bool(x), span);
             }
             ast::Expr::Number(x) => {
-                self.store_constant(dest, Constant::F64(x));
+                self.store_constant(dest, Constant::F64(x), span);
             }
             ast::Expr::Int(x) => {
                 let constant = if self.resolve_typ(typ) == Typ::U64 {
@@ -256,10 +262,10 @@ impl<'a> Lowering<'a> {
                 } else {
                     Constant::I64(x as i64)
                 };
-                self.store_constant(dest, constant);
+                self.store_constant(dest, constant, span);
             }
             ast::Expr::String(s) => {
-                self.store_value(dest, RValue::String(s));
+                self.store_value(dest, RValue::String(s), span);
             }
             ast::Expr::Or { lhs, rhs } => {
                 self.lower_expr_into(dest.clone(), lhs);
@@ -302,7 +308,7 @@ impl<'a> Lowering<'a> {
                 let typ = self.concrete_typ(self.tcx.expr_types[&lhs]);
                 let lhs = self.lower_expr(lhs);
                 let rhs = self.lower_expr(rhs);
-                self.lower_binop(dest, op, typ, lhs, rhs)
+                self.lower_binop(dest, op, typ, lhs, rhs, span)
             }
             ast::Expr::BinaryAssign { lhs, op, rhs } => {
                 let typ = self.concrete_typ(self.tcx.expr_types[&lhs]);
@@ -316,11 +322,12 @@ impl<'a> Lowering<'a> {
                         lhs: Operand::Place(place),
                         rhs,
                     },
+                    span,
                 );
             }
             ast::Expr::Not(e) => {
                 let reg = self.lower_expr(e);
-                self.store_value(dest, RValue::Not(reg))
+                self.store_value(dest, RValue::Not(reg), span)
             }
             ast::Expr::Negate(e) => {
                 let reg = self.lower_expr(e);
@@ -329,7 +336,7 @@ impl<'a> Lowering<'a> {
                     Typ::I64 => RValue::I64Neg(reg),
                     _ => unreachable!(),
                 };
-                self.store_value(dest, value);
+                self.store_value(dest, value, span);
             }
             ast::Expr::Call { callee, ref args } => {
                 let symbol = self.ast.exprs.value_binding(callee);
@@ -357,7 +364,7 @@ impl<'a> Lowering<'a> {
                     let mut args = args.iter().map(|x| self.lower_expr(*x)).collect();
                     match callee {
                         Operand::Constant(Constant::Function(f)) => {
-                            self.store_value(dest, RValue::CallDirect { function: f, args })
+                            self.store_value(dest, RValue::CallDirect { function: f, args }, span)
                         }
                         Operand::Constant(..) => unreachable!(),
                         Operand::Place(mut callee) => {
@@ -374,6 +381,7 @@ impl<'a> Lowering<'a> {
                                     callee_typ,
                                     args,
                                 },
+                                span,
                             )
                         }
                     }
@@ -389,7 +397,7 @@ impl<'a> Lowering<'a> {
                 self.lower_struct_into(dest, fields);
             }
             ast::Expr::ArrayRepeat { expr, len } => {
-                self.lower_array_repeat(dest, expr, len);
+                self.lower_array_repeat(dest, expr, len, span);
             }
             ast::Expr::Struct(ref s) => {
                 let symbol = self.ast.exprs.value_binding(expr);
@@ -404,11 +412,11 @@ impl<'a> Lowering<'a> {
             }
             ast::Expr::Alloc(e) => {
                 let operand = self.lower_expr(e);
-                self.store_value(dest, RValue::HeapAlloc(operand));
+                self.store_value(dest, RValue::HeapAlloc(operand), span);
             }
             ast::Expr::Deref(e) => {
                 let value = self.lower_place(e);
-                self.store_value(dest, RValue::place(value.deref()));
+                self.store_value(dest, RValue::place(value.deref()), span);
             }
             ast::Expr::StructField { obj, name } => {
                 let mut typ = self.concrete_typ(self.tcx.expr_types[&obj]);
@@ -420,10 +428,10 @@ impl<'a> Lowering<'a> {
                 match self.resolve_typ(typ) {
                     Typ::NamedStruct(t) => {
                         let index = t.fields.get_index_of(&name).unwrap();
-                        self.store_value(dest, RValue::place(obj.field(index as u16)));
+                        self.store_value(dest, RValue::place(obj.field(index as u16)), span);
                     }
                     Typ::Array(.., len) => {
-                        self.store_constant(dest, Constant::U64(len as u64));
+                        self.store_constant(dest, Constant::U64(len as u64), span);
                     }
                     _ => unreachable!(),
                 }
@@ -435,7 +443,7 @@ impl<'a> Lowering<'a> {
                     typ = t;
                     obj = obj.deref();
                 }
-                self.store_value(dest, RValue::place(obj.field(index)));
+                self.store_value(dest, RValue::place(obj.field(index)), span);
             }
             ast::Expr::ArrayIndex { array, index } => {
                 let mut typ = self.concrete_typ(self.tcx.expr_types[&array]);
@@ -445,8 +453,8 @@ impl<'a> Lowering<'a> {
                     arr = arr.deref();
                 }
                 let index = self.lower_expr(index);
-                self.check_bounds(typ, &index);
-                self.store_value(dest, RValue::place(arr.index(index)));
+                self.check_bounds(typ, &index, span);
+                self.store_value(dest, RValue::place(arr.index(index)), span);
             }
             ast::Expr::Block { ref stmts, expr } => {
                 for &stmt in stmts {
@@ -458,7 +466,7 @@ impl<'a> Lowering<'a> {
             }
             ast::Expr::Variable { .. } => {
                 let operand = self.lower_variable(expr, typ);
-                self.store_value(dest, RValue::Use(operand));
+                self.store_value(dest, RValue::Use(operand), span);
             }
             ast::Expr::If {
                 cond,
@@ -615,15 +623,20 @@ impl<'a> Lowering<'a> {
                         let env = self.new_reg(env_typ, None);
                         for (i, (symbol, _)) in f.captures.iter().enumerate() {
                             let place = self.symbol_registers[symbol].clone();
-                            self.store_value(Place::Reg(env).field(i as u16), RValue::place(place));
+                            self.store_value(
+                                Place::Reg(env).field(i as u16),
+                                RValue::place(place),
+                                span,
+                            );
                         }
-                        self.store_constant(dest.field(0), Constant::Function(function_id));
+                        self.store_constant(dest.field(0), Constant::Function(function_id), span);
                         self.store_value(
                             dest.field(1),
                             RValue::HeapAlloc(Operand::Place(Place::Reg(env))),
+                            span,
                         );
                     }
-                    Typ::Fn(..) => self.store_constant(dest, Constant::Function(function_id)),
+                    Typ::Fn(..) => self.store_constant(dest, Constant::Function(function_id), span),
                     _ => unreachable!(),
                 };
             }
@@ -657,6 +670,7 @@ impl<'a> Lowering<'a> {
     }
 
     fn lower_place(&mut self, expr: ast::ExprId) -> Place {
+        let span = self.ast.exprs.span(expr);
         match self.ast.exprs[expr] {
             ast::Expr::Variable { .. } => {
                 let typ = self.tcx.expr_types[&expr];
@@ -685,7 +699,7 @@ impl<'a> Lowering<'a> {
                     }
                     &Typ::Array(.., len) => {
                         let reg = self.new_reg(self.tcx.types.u64, None);
-                        self.store_constant(Place::Reg(reg), Constant::U64(len as u64));
+                        self.store_constant(Place::Reg(reg), Constant::U64(len as u64), span);
                         Place::Reg(reg)
                     }
                     _ => {
@@ -701,7 +715,7 @@ impl<'a> Lowering<'a> {
                     arr = arr.deref();
                 }
                 let index = self.lower_expr(index);
-                self.check_bounds(typ, &index);
+                self.check_bounds(typ, &index, span);
                 arr.index(index)
             }
             ast::Expr::Deref(e) => {
@@ -724,7 +738,7 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    fn check_bounds(&mut self, typ: TypId, index: &Operand) {
+    fn check_bounds(&mut self, typ: TypId, index: &Operand, span: Span) {
         let &Typ::Array(.., len) = self.tcx.types.shallow_resolve(typ) else {
             unreachable!()
         };
@@ -737,11 +751,12 @@ impl<'a> Lowering<'a> {
                 lhs: index.clone(),
                 rhs: Operand::Constant(Constant::U64(len as u64)),
             },
+            span,
         );
         self.assert(Operand::Place(Place::Reg(cond)));
     }
 
-    fn assert_ne(&mut self, value: &Operand, constant: Constant, typ: TypId) {
+    fn assert_ne(&mut self, value: &Operand, constant: Constant, typ: TypId, span: Span) {
         let cond = self.new_reg(self.tcx.types.bool, None);
         self.store_value(
             Place::Reg(cond),
@@ -751,6 +766,7 @@ impl<'a> Lowering<'a> {
                 lhs: Operand::Constant(constant),
                 rhs: value.clone(),
             },
+            span,
         );
         self.assert(Operand::Place(Place::Reg(cond)));
     }
@@ -770,12 +786,16 @@ impl<'a> Lowering<'a> {
         self.current_block = next_block;
     }
 
-    fn store_constant(&mut self, dest: Place, constant: Constant) {
-        self.store_value(dest, RValue::Use(Operand::Constant(constant)));
+    fn store_constant(&mut self, dest: Place, constant: Constant, span: Span) {
+        self.store_value(dest, RValue::Use(Operand::Constant(constant)), span);
     }
 
-    fn store_value(&mut self, dest: Place, value: RValue) {
-        self.push_stmt(Statement::Assign { place: dest, value });
+    fn store_value(&mut self, dest: Place, value: RValue, span: Span) {
+        self.push_stmt(Statement::Assign {
+            place: dest,
+            value,
+            span,
+        });
     }
 
     fn set_terminator(&mut self, terminator: Terminator) {
@@ -872,51 +892,61 @@ impl<'a> Lowering<'a> {
         self.concrete_typ(tuple_typ)
     }
 
-    fn lower_binop(&mut self, dest: Place, op: BinaryOp, typ: TypId, lhs: Operand, rhs: Operand) {
+    fn lower_binop(
+        &mut self,
+        dest: Place,
+        op: BinaryOp,
+        typ: TypId,
+        lhs: Operand,
+        rhs: Operand,
+        span: Span,
+    ) {
         match self.tcx.types.shallow_resolve(typ).clone() {
             Typ::I64 => {
                 if op == BinaryOp::Div {
-                    self.assert_ne(&rhs, Constant::I64(0), self.tcx.types.i64)
+                    self.assert_ne(&rhs, Constant::I64(0), self.tcx.types.i64, span)
                 }
-                self.store_value(dest, RValue::Binary { op, typ, lhs, rhs });
+                self.store_value(dest, RValue::Binary { op, typ, lhs, rhs }, span);
             }
             Typ::U64 => {
                 if op == BinaryOp::Div {
-                    self.assert_ne(&rhs, Constant::U64(0), self.tcx.types.u64)
+                    self.assert_ne(&rhs, Constant::U64(0), self.tcx.types.u64, span)
                 }
-                self.store_value(dest, RValue::Binary { op, typ, lhs, rhs });
+                self.store_value(dest, RValue::Binary { op, typ, lhs, rhs }, span);
             }
             Typ::Unit | Typ::Never | Typ::Closure(..) => {
-                self.store_constant(dest, Constant::Bool(op == BinaryOp::Equal))
+                self.store_constant(dest, Constant::Bool(op == BinaryOp::Equal), span)
             }
-            Typ::F64 | Typ::Bool => self.store_value(dest, RValue::Binary { op, typ, lhs, rhs }),
+            Typ::F64 | Typ::Bool => {
+                self.store_value(dest, RValue::Binary { op, typ, lhs, rhs }, span)
+            }
             Typ::Ref(t) => {
                 let lhs = lhs.into_place().deref();
                 let rhs = rhs.into_place().deref();
-                self.lower_binop(dest, op, t, Operand::Place(lhs), Operand::Place(rhs));
+                self.lower_binop(dest, op, t, Operand::Place(lhs), Operand::Place(rhs), span);
             }
             Typ::Array(t, len) => {
-                self.lower_binop_array(dest, op, lhs, rhs, t, len);
+                self.lower_binop_array(dest, op, lhs, rhs, t, len, span);
             }
             Typ::Tuple(ref fields) => {
-                self.lower_binop_struct(dest, op, lhs, rhs, fields.iter().copied());
+                self.lower_binop_struct(dest, op, lhs, rhs, fields.iter().copied(), span);
             }
             Typ::NamedTuple(ref t) => {
-                self.lower_binop_struct(dest, op, lhs, rhs, t.fields.iter().copied());
+                self.lower_binop_struct(dest, op, lhs, rhs, t.fields.iter().copied(), span);
             }
             Typ::NamedStruct(ref t) => {
-                self.lower_binop_struct(dest, op, lhs, rhs, t.fields.values().copied());
+                self.lower_binop_struct(dest, op, lhs, rhs, t.fields.values().copied(), span);
             }
             Typ::String => {
-                self.store_value(dest.clone(), RValue::StrEq { lhs, rhs });
+                self.store_value(dest.clone(), RValue::StrEq { lhs, rhs }, span);
                 if op == BinaryOp::NotEqual {
-                    self.store_value(dest.clone(), RValue::Not(Operand::Place(dest)));
+                    self.store_value(dest.clone(), RValue::Not(Operand::Place(dest)), span);
                 }
             }
             Typ::Fn(..) => {
-                self.store_value(dest.clone(), RValue::PtrEq { lhs, rhs });
+                self.store_value(dest.clone(), RValue::PtrEq { lhs, rhs }, span);
                 if op == BinaryOp::NotEqual {
-                    self.store_value(dest.clone(), RValue::Not(Operand::Place(dest)));
+                    self.store_value(dest.clone(), RValue::Not(Operand::Place(dest)), span);
                 }
             }
             Typ::Unknown(..) | Typ::TypeParam(..) => unreachable!(),
@@ -931,16 +961,18 @@ impl<'a> Lowering<'a> {
         rhs: Operand,
         element: TypId,
         len: u32,
+        span: Span,
     ) {
         let lhs = lhs.into_place();
         let rhs = rhs.into_place();
         self.store_value(
             dest.clone(),
             RValue::Use(Operand::Constant(Constant::Bool(op == BinaryOp::Equal))),
+            span,
         );
         let i = self.new_reg(self.tcx.types.u64, None);
         let check = self.new_reg(self.tcx.types.bool, None);
-        self.store_constant(Place::Reg(i), Constant::U64(0));
+        self.store_constant(Place::Reg(i), Constant::U64(0), span);
         self.store_value(
             Place::Reg(check),
             RValue::Binary {
@@ -949,6 +981,7 @@ impl<'a> Lowering<'a> {
                 lhs: Operand::Place(Place::Reg(i)),
                 rhs: Operand::Constant(Constant::U64(len as u64)),
             },
+            span,
         );
 
         let loop_block = self.create_block("array_eq_body");
@@ -962,7 +995,7 @@ impl<'a> Lowering<'a> {
         self.current_block = loop_block;
         let lhs = Operand::Place(lhs.index(Operand::Place(Place::Reg(i))));
         let rhs = Operand::Place(rhs.index(Operand::Place(Place::Reg(i))));
-        self.lower_binop(dest.clone(), op, element, lhs, rhs);
+        self.lower_binop(dest.clone(), op, element, lhs, rhs, span);
         let incr_block = self.create_block("array_eq_incr");
         self.set_terminator(Terminator::Branch {
             cond: Operand::Place(dest),
@@ -978,6 +1011,7 @@ impl<'a> Lowering<'a> {
                 lhs: Operand::Place(Place::Reg(i)),
                 rhs: Operand::Constant(Constant::U64(1)),
             },
+            span,
         );
         self.store_value(
             Place::Reg(check),
@@ -987,6 +1021,7 @@ impl<'a> Lowering<'a> {
                 lhs: Operand::Place(Place::Reg(i)),
                 rhs: Operand::Constant(Constant::U64(len as u64)),
             },
+            span,
         );
         self.set_terminator(Terminator::Branch {
             cond: Operand::Place(Place::Reg(check)),
@@ -996,13 +1031,13 @@ impl<'a> Lowering<'a> {
         self.current_block = next_block;
     }
 
-    fn lower_array_repeat(&mut self, dest: Place, expr: ast::ExprId, len: ast::ExprId) {
+    fn lower_array_repeat(&mut self, dest: Place, expr: ast::ExprId, len: ast::ExprId, span: Span) {
         let value = self.lower_expr(expr);
         let len = self.ast.eval_len(len).unwrap();
 
         let i = self.new_reg(self.tcx.types.u64, None);
         let check = self.new_reg(self.tcx.types.bool, None);
-        self.store_constant(Place::Reg(i), Constant::U64(0));
+        self.store_constant(Place::Reg(i), Constant::U64(0), span);
         self.store_value(
             Place::Reg(check),
             RValue::Binary {
@@ -1011,6 +1046,7 @@ impl<'a> Lowering<'a> {
                 lhs: Operand::Place(Place::Reg(i)),
                 rhs: Operand::Constant(Constant::U64(len as u64)),
             },
+            span,
         );
 
         let loop_block = self.create_block("array_repeat_body");
@@ -1025,6 +1061,7 @@ impl<'a> Lowering<'a> {
         self.store_value(
             dest.index(Operand::Place(Place::Reg(i))),
             RValue::Use(value),
+            span,
         );
         self.store_value(
             Place::Reg(i),
@@ -1034,6 +1071,7 @@ impl<'a> Lowering<'a> {
                 lhs: Operand::Place(Place::Reg(i)),
                 rhs: Operand::Constant(Constant::U64(1)),
             },
+            span,
         );
 
         self.store_value(
@@ -1044,6 +1082,7 @@ impl<'a> Lowering<'a> {
                 lhs: Operand::Place(Place::Reg(i)),
                 rhs: Operand::Constant(Constant::U64(len as u64)),
             },
+            span,
         );
         self.set_terminator(Terminator::Branch {
             cond: Operand::Place(Place::Reg(check)),
@@ -1060,18 +1099,20 @@ impl<'a> Lowering<'a> {
         lhs: Operand,
         rhs: Operand,
         fields: impl Iterator<Item = TypId>,
+        span: Span,
     ) {
         let lhs = lhs.into_place();
         let rhs = rhs.into_place();
         self.store_value(
             dest.clone(),
             RValue::Use(Operand::Constant(Constant::Bool(op == BinaryOp::Equal))),
+            span,
         );
         let next_block = self.create_block("struct_eq_next");
         for (i, typ) in fields.enumerate() {
             let lhs = Operand::Place(lhs.field(i as u16));
             let rhs = Operand::Place(rhs.field(i as u16));
-            self.lower_binop(dest.clone(), op, typ, lhs, rhs);
+            self.lower_binop(dest.clone(), op, typ, lhs, rhs, span);
             let then_block = self.create_block("struct_eq_body");
             self.set_terminator(Terminator::Branch {
                 cond: Operand::Place(dest.clone()),
@@ -1220,7 +1261,11 @@ impl Place {
 
 #[derive(Debug)]
 pub enum Statement {
-    Assign { place: Place, value: RValue },
+    Assign {
+        place: Place,
+        value: RValue,
+        span: Span,
+    },
     Print(Operand, TypId),
     Panic,
 }

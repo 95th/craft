@@ -6,7 +6,11 @@ use inkwell::{
     basic_block::BasicBlock,
     builder::{Builder, BuilderError},
     context::Context,
-    module::{Linkage, Module},
+    debug_info::{
+        AsDIScope, DIFile, DIFlags, DIFlagsConstants, DIScope, DWARFEmissionKind,
+        DWARFSourceLanguage, DebugInfoBuilder, debug_metadata_version,
+    },
+    module::{FlagBehavior, Linkage, Module},
     passes::PassBuilderOptions,
     targets::{CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine},
     types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType},
@@ -16,8 +20,10 @@ use rustc_hash::FxHashMap;
 
 use crate::{
     Error,
+    ast::Span,
     interner::{StrId, StrInterner},
     ir, jit,
+    lines::SourceLines,
     typechecker::TyCtxt,
     types::{Typ, TypId},
 };
@@ -33,16 +39,21 @@ pub struct Codegen<'ctx, 'a> {
     curr_fn_value: Option<FunctionValue<'ctx>>,
     context: &'ctx Context,
     builder: Builder<'ctx>,
+    debug: DebugInfoBuilder<'ctx>,
+    file: DIFile<'ctx>,
+    scope: Option<DIScope<'ctx>>,
     module: Module<'ctx>,
     basic_blocks: FxHashMap<ir::BasicBlockId, BasicBlock<'ctx>>,
     reg_map: FxHashMap<ir::RegId, PointerValue<'ctx>>,
     builtin_functions: FxHashMap<&'static str, FunctionValue<'ctx>>,
     functions: FxHashMap<ir::FunctionId, FunctionValue<'ctx>>,
     strings: FxHashMap<StrId, StructValue<'ctx>>,
+    lines: SourceLines,
 }
 
 impl<'ctx, 'a> Codegen<'ctx, 'a> {
     pub fn new(
+        source: &'a str,
         ir: &'a ir::Ir,
         tcx: &'a mut TyCtxt,
         interner: &'a StrInterner,
@@ -50,6 +61,31 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     ) -> Self {
         let builder = context.create_builder();
         let module = context.create_module("main");
+
+        let version = context
+            .i32_type()
+            .const_int(debug_metadata_version() as u64, false);
+        module.add_basic_value_flag("Debug Info Version", FlagBehavior::Warning, version);
+
+        let (debug, comp_unit) = module.create_debug_info_builder(
+            true,
+            DWARFSourceLanguage::Rust,
+            "test.craft",
+            std::env::current_dir().unwrap().to_str().unwrap(),
+            "craftc",
+            false,
+            "",
+            0,
+            "",
+            DWARFEmissionKind::LineTablesOnly,
+            0,
+            false,
+            false,
+            "",
+            "",
+        );
+        let file = comp_unit.get_file();
+
         Self {
             ir,
             tcx,
@@ -58,6 +94,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             curr_fn: ir::BasicBlockId::MAX,
             context,
             builder,
+            debug,
+            file,
+            scope: None,
             module,
             curr_fn_value: None,
             basic_blocks: FxHashMap::default(),
@@ -65,6 +104,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             builtin_functions: FxHashMap::default(),
             functions: FxHashMap::default(),
             strings: FxHashMap::default(),
+            lines: SourceLines::new(source),
         }
     }
 
@@ -74,14 +114,38 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         }
         self.declare_builtins();
 
+        let debug_fn_typ = self
+            .debug
+            .create_subroutine_type(self.file, None, &[], DIFlags::PUBLIC);
+        let subprogram = self.debug.create_function(
+            self.file.as_debug_info_scope(),
+            "main",
+            None,
+            self.file,
+            1,
+            debug_fn_typ,
+            true,
+            true,
+            1,
+            DIFlags::PUBLIC,
+            false,
+        );
+
         let run_ty = self.context.void_type().fn_type(&[], false);
-        let run_fn = self.module.add_function("", run_ty, Some(Linkage::Private));
+        let run_fn = self
+            .module
+            .add_function("__run", run_ty, Some(Linkage::Internal));
         run_fn.set_gc("statepoint-example");
+        run_fn.set_subprogram(subprogram);
+        self.scope = Some(subprogram.as_debug_info_scope());
+
         self.generate_main(run_fn)?;
         self.gen_function(self.ir.main, run_fn)?;
 
         while let Some(function) = self.function_worklist.pop_front() {
             let func = self.function(function);
+            self.scope = Some(func.get_subprogram().unwrap().as_debug_info_scope());
+            self.builder.unset_current_debug_location();
             self.curr_fn_value = Some(func);
             let def = self.ir.functions[&function];
             self.gen_function(def.entry, func)?;
@@ -250,7 +314,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 
     fn gen_stmt(&mut self, stmt: &ir::Statement) -> Result<(), BuilderError> {
         match stmt {
-            ir::Statement::Assign { place, value } => {
+            ir::Statement::Assign { place, value, span } => {
+                self.set_location(*span);
                 let ptr = self.gen_place(place)?;
                 let value = self.gen_rvalue(value)?;
                 self.builder.build_store(ptr, value)?;
@@ -405,7 +470,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let global = self.module.add_global(data.get_type(), None, "");
         global.set_initializer(&data);
         global.set_constant(true);
-        global.set_linkage(Linkage::Private);
+        global.set_linkage(Linkage::Internal);
 
         let i64_t = self.context.i64_type();
         let obj = self.context.const_struct(
@@ -732,10 +797,27 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let ret = self.typ(f.ret);
         let fn_typ = ret.fn_type(&params, false);
         let name = self.interner.lookup(def.name);
+        let di_fn_typ = self
+            .debug
+            .create_subroutine_type(self.file, None, &[], DIFlags::PUBLIC);
+        let subprogram = self.debug.create_function(
+            self.file.as_debug_info_scope(),
+            name,
+            None,
+            self.file,
+            1,
+            di_fn_typ,
+            true,
+            true,
+            1,
+            DIFlags::PUBLIC,
+            false,
+        );
         let fun = self
             .module
-            .add_function(name, fn_typ, Some(Linkage::Private));
+            .add_function(name, fn_typ, Some(Linkage::Internal));
         fun.set_gc("statepoint-example");
+        fun.set_subprogram(subprogram);
         self.functions.insert(function, fun);
         self.function_worklist.push_back(function);
         fun
@@ -783,5 +865,17 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let params: Vec<_> = f.params.iter().map(|x| self.typ(*x).into()).collect();
         let ret = self.typ(f.ret);
         ret.fn_type(&params, false)
+    }
+
+    fn set_location(&self, span: Span) {
+        let (line, col) = self.lines.line_col(span.start as usize);
+        let loc = self.debug.create_debug_location(
+            self.context,
+            line as u32 + 1,
+            col as u32,
+            self.scope.unwrap(),
+            None,
+        );
+        self.builder.set_current_debug_location(loc);
     }
 }

@@ -8,6 +8,7 @@ mod diagnostics;
 mod interner;
 mod ir;
 mod jit;
+mod lines;
 mod parser;
 mod scanner;
 mod typechecker;
@@ -75,7 +76,7 @@ fn lower_and_compile(source: &str, diagnostics: &mut Diagnostics) -> Result<(), 
     let body = lowering.lower(&nodes);
 
     let context = Context::create();
-    let codegen = Codegen::new(&body, &mut ty_ctx, interner, &context);
+    let codegen = Codegen::new(source, &body, &mut ty_ctx, interner, &context);
     codegen.generate()?;
     Ok(())
 }
@@ -87,8 +88,9 @@ fn main() {
     let mut diagnostics = Diagnostics::new();
     match lower_and_compile(source, &mut diagnostics) {
         Ok(()) => {}
-        Err(_) => {
+        Err(e) => {
             diagnostics.print(source);
+            println!("{e:?}");
         }
     }
     println!("Took {:?}", start.elapsed());
