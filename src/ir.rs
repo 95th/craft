@@ -302,7 +302,7 @@ impl<'a> Lowering<'a> {
                 let typ = self.concrete_typ(self.tcx.expr_types[&lhs]);
                 let lhs = self.lower_expr(lhs);
                 let rhs = self.lower_expr(rhs);
-                self.lower_binary(dest, op, typ, lhs, rhs)
+                self.lower_binop(dest, op, typ, lhs, rhs)
             }
             ast::Expr::BinaryAssign { lhs, op, rhs } => {
                 let typ = self.concrete_typ(self.tcx.expr_types[&lhs]);
@@ -389,12 +389,7 @@ impl<'a> Lowering<'a> {
                 self.lower_struct_into(dest, fields);
             }
             ast::Expr::ArrayRepeat { expr, len } => {
-                let value = self.lower_expr(expr);
-                let len = self.ast.eval_len(len).unwrap();
-                for i in 0..len {
-                    let index = Operand::Constant(Constant::U64(i as u64));
-                    self.store_value(dest.index(index), RValue::Use(value.clone()));
-                }
+                self.lower_array_repeat(dest, expr, len);
             }
             ast::Expr::Struct(ref s) => {
                 let symbol = self.ast.exprs.value_binding(expr);
@@ -878,7 +873,7 @@ impl<'a> Lowering<'a> {
         self.concrete_typ(tuple_typ)
     }
 
-    fn lower_binary(&mut self, dest: Place, op: BinaryOp, typ: TypId, lhs: Operand, rhs: Operand) {
+    fn lower_binop(&mut self, dest: Place, op: BinaryOp, typ: TypId, lhs: Operand, rhs: Operand) {
         match self.tcx.types.shallow_resolve(typ).clone() {
             Typ::I64 => {
                 if op == BinaryOp::Div {
@@ -899,19 +894,19 @@ impl<'a> Lowering<'a> {
             Typ::Ref(t) => {
                 let lhs = lhs.into_place().deref();
                 let rhs = rhs.into_place().deref();
-                self.lower_binary(dest, op, t, Operand::Place(lhs), Operand::Place(rhs));
+                self.lower_binop(dest, op, t, Operand::Place(lhs), Operand::Place(rhs));
             }
             Typ::Array(t, len) => {
-                self.lower_array_eq(dest, op, lhs, rhs, t, len);
+                self.lower_binop_array(dest, op, lhs, rhs, t, len);
             }
             Typ::Tuple(ref fields) => {
-                self.lower_binary_struct(dest, op, lhs, rhs, fields.iter().copied());
+                self.lower_binop_struct(dest, op, lhs, rhs, fields.iter().copied());
             }
             Typ::NamedTuple(ref t) => {
-                self.lower_binary_struct(dest, op, lhs, rhs, t.fields.iter().copied());
+                self.lower_binop_struct(dest, op, lhs, rhs, t.fields.iter().copied());
             }
             Typ::NamedStruct(ref t) => {
-                self.lower_binary_struct(dest, op, lhs, rhs, t.fields.values().copied());
+                self.lower_binop_struct(dest, op, lhs, rhs, t.fields.values().copied());
             }
             Typ::String => {
                 self.store_value(dest.clone(), RValue::StrEq { lhs, rhs });
@@ -929,7 +924,7 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    fn lower_array_eq(
+    fn lower_binop_array(
         &mut self,
         dest: Place,
         op: BinaryOp,
@@ -968,7 +963,7 @@ impl<'a> Lowering<'a> {
         self.current_block = loop_block;
         let lhs = Operand::Place(lhs.index(Operand::Place(Place::Reg(i))));
         let rhs = Operand::Place(rhs.index(Operand::Place(Place::Reg(i))));
-        self.lower_binary(dest.clone(), op, element, lhs, rhs);
+        self.lower_binop(dest.clone(), op, element, lhs, rhs);
         let then_block = self.create_block();
         self.set_terminator(Terminator::Branch {
             cond: Operand::Place(dest),
@@ -976,6 +971,15 @@ impl<'a> Lowering<'a> {
             else_block: merge_block,
         });
         self.current_block = then_block;
+        self.store_value(
+            Place::Reg(i),
+            RValue::Binary {
+                op: BinaryOp::Add,
+                typ: self.tcx.types.u64,
+                lhs: Operand::Place(Place::Reg(i)),
+                rhs: Operand::Constant(Constant::U64(1)),
+            },
+        );
         self.store_value(
             Place::Reg(check),
             RValue::Binary {
@@ -985,27 +989,72 @@ impl<'a> Lowering<'a> {
                 rhs: Operand::Constant(Constant::U64(len as u64)),
             },
         );
-        let incr_block = self.create_block();
         self.set_terminator(Terminator::Branch {
             cond: Operand::Place(Place::Reg(check)),
-            then_block: incr_block,
+            then_block: loop_block,
             else_block: merge_block,
         });
-        self.current_block = incr_block;
+        self.current_block = merge_block;
+    }
+
+    fn lower_array_repeat(&mut self, dest: Place, expr: ast::ExprId, len: ast::ExprId) {
+        let value = self.lower_expr(expr);
+        let len = self.ast.eval_len(len).unwrap();
+
+        let i = self.new_reg(self.tcx.types.u64, None);
+        let check = self.new_reg(self.tcx.types.bool, None);
+        self.store_constant(Place::Reg(i), Constant::U64(0));
+        self.store_value(
+            Place::Reg(check),
+            RValue::Binary {
+                op: BinaryOp::Less,
+                typ: self.tcx.types.u64,
+                lhs: Operand::Place(Place::Reg(i)),
+                rhs: Operand::Constant(Constant::U64(len as u64)),
+            },
+        );
+
+        let loop_block = self.create_block();
+        let merge_block = self.create_block();
+        self.set_terminator(Terminator::Branch {
+            cond: Operand::Place(Place::Reg(check)),
+            then_block: loop_block,
+            else_block: merge_block,
+        });
+
+        self.current_block = loop_block;
+        self.store_value(
+            dest.index(Operand::Place(Place::Reg(i))),
+            RValue::Use(value),
+        );
         self.store_value(
             Place::Reg(i),
             RValue::Binary {
-                op: BinaryOp::Sub,
+                op: BinaryOp::Add,
                 typ: self.tcx.types.u64,
                 lhs: Operand::Place(Place::Reg(i)),
                 rhs: Operand::Constant(Constant::U64(1)),
             },
         );
-        self.set_terminator(Terminator::Jump { target: loop_block });
+
+        self.store_value(
+            Place::Reg(check),
+            RValue::Binary {
+                op: BinaryOp::Less,
+                typ: self.tcx.types.u64,
+                lhs: Operand::Place(Place::Reg(i)),
+                rhs: Operand::Constant(Constant::U64(len as u64)),
+            },
+        );
+        self.set_terminator(Terminator::Branch {
+            cond: Operand::Place(Place::Reg(check)),
+            then_block: loop_block,
+            else_block: merge_block,
+        });
         self.current_block = merge_block;
     }
 
-    fn lower_binary_struct(
+    fn lower_binop_struct(
         &mut self,
         dest: Place,
         op: BinaryOp,
@@ -1023,7 +1072,7 @@ impl<'a> Lowering<'a> {
         for (i, typ) in fields.enumerate() {
             let lhs = Operand::Place(lhs.field(i as u16));
             let rhs = Operand::Place(rhs.field(i as u16));
-            self.lower_binary(dest.clone(), op, typ, lhs, rhs);
+            self.lower_binop(dest.clone(), op, typ, lhs, rhs);
             let then_block = self.create_block();
             self.set_terminator(Terminator::Branch {
                 cond: Operand::Place(dest.clone()),

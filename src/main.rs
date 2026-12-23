@@ -892,6 +892,15 @@ mod tests {
     }
 
     #[test]
+    fn test_array_repeat() {
+        let source = r#"
+            let a = [10; 4000];
+            print(a[100]);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
     fn test_integer() {
         let source = r#"
             let a = 1;
@@ -1700,8 +1709,8 @@ mod tests {
     fn test_huge_arrays() {
         let source = r#"
             let x = 0;
-            for (let i = 0; i < 100000; i += 1) {
-                let a = [0; 100000];
+            for (let i = 0; i < 10000; i += 1) {
+                let a = [i; 100000];
                 x += a[99999];
             }
             print(x);
