@@ -772,7 +772,7 @@ impl<'a> Lowering<'a> {
     }
 
     fn assert(&mut self, cond: Operand) {
-        let next_block = self.create_block("asset_next");
+        let next_block = self.create_block("assert_next");
         let panic_block = self.create_block("panic");
         self.set_terminator(Terminator::Branch {
             cond,
