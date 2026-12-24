@@ -1765,21 +1765,21 @@ mod tests {
                 default: T
             }
 
-            fn new_vec<T>(default: T) -> Vec<T> {
-                Vec {
+            fn new_vec<T>(default: T) -> &Vec<T> {
+                &Vec {
                     arr: &[],
                     len: 0,
                     default: default
                 }
             }
 
-            fn push<T>(vec: Vec<T>, value: T) {
+            fn push<T>(vec: &Vec<T>, value: T) {
                 reserve(vec, 1);
                 vec.arr[vec.len] = value;
                 vec.len = vec.len + 1;
             }
 
-            fn reserve<T>(vec: Vec<T>, additional: u64) {
+            fn reserve<T>(vec: &Vec<T>, additional: u64) {
                 let required = vec.len + additional;
                 if vec.arr.length >= required {
                     return;
@@ -1794,12 +1794,12 @@ mod tests {
                 vec.arr = new_arr;
             }
 
-            fn get<T>(vec: Vec<T>, index: u64) -> T {
+            fn get<T>(vec: &Vec<T>, index: u64) -> T {
                 assert(index < vec.len);
                 vec.arr[index]
             }
 
-            fn pop<T>(vec: Vec<T>) -> T {
+            fn pop<T>(vec: &Vec<T>) -> T {
                 assert(vec.len > 0);
                 let value = vec.arr[vec.len - 1];
                 vec.arr[vec.len - 1] = vec.default;
@@ -2923,6 +2923,39 @@ mod tests {
         let source = r#"
             let a: &[i64; 0] = &[];
             print(a.length);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_empty_dyn_array() {
+        let source = r#"
+            let a: &[i64] = &[];
+            print(a.length);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_dyn_array_from_fixed_array() {
+        let source = r#"
+            fn make() -> &[i64] {
+                &[1, 2, 3]
+            }
+            let a = make();
+            print(a.length);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_dyn_array_from_fixed_array_repeat() {
+        let source = r#"
+            fn make() -> &[i64] {
+                &[20; 5]
+            }
+            let a = make();
+            print(a[2]);
         "#;
         run_ok(source);
     }

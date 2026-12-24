@@ -7,7 +7,7 @@ use crate::{
     ast::{self, Span},
     bind::{Symbol, SymbolId, SymbolKind},
     interner::{StrId, StrInterner},
-    typechecker::TyCtxt,
+    typechecker::{Adjustment, TyCtxt},
     types::{Typ, TypId},
 };
 pub use ast::BinaryOp;
@@ -111,8 +111,14 @@ impl<'a> Lowering<'a> {
                 for &p in f.params.iter() {
                     self.lower_stmt(p);
                 }
-                let body = self.lower_expr(f.body);
-                self.set_terminator(Terminator::Return(Some(body)));
+                let symbol = self.ast.stmts.value_binding(function);
+                let typ = self.tcx.symbol_types[&symbol];
+                let Typ::Fn(fn_ty) = self.tcx.types.shallow_resolve(typ).clone() else {
+                    unreachable!()
+                };
+                let reg = self.new_reg(fn_ty.ret, None);
+                self.lower_expr_into(Place::Reg(reg), f.body);
+                self.set_terminator(Terminator::Return(Some(Operand::Place(Place::Reg(reg)))));
             }
             ast::Stmt::TupleStruct(tuple) => {
                 let symbol = self.ast.stmts.type_binding(function);
@@ -243,7 +249,20 @@ impl<'a> Lowering<'a> {
     }
 
     fn lower_expr_into(&mut self, dest: Place, expr: ast::ExprId) {
-        crate::stack_safe(|| self.unsafe_lower_expr_into(dest, expr));
+        if let Some(&adjustment) = self.tcx.adjustments.get(&expr) {
+            let typ = self.concrete_typ(self.tcx.expr_types[&expr]);
+            let tmp = self.new_reg(typ, None);
+            crate::stack_safe(|| self.unsafe_lower_expr_into(Place::Reg(tmp), expr));
+            match adjustment {
+                Adjustment::Unsize { len } => {
+                    let span = self.ast.exprs.span(expr);
+                    self.store_value(dest.field(0), RValue::reg(tmp), span);
+                    self.store_constant(dest.field(1), Constant::U64(len as u64), span);
+                }
+            }
+        } else {
+            crate::stack_safe(|| self.unsafe_lower_expr_into(dest, expr));
+        }
     }
 
     fn unsafe_lower_expr_into(&mut self, dest: Place, expr: ast::ExprId) {

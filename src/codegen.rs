@@ -89,7 +89,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         }
         self.declare_builtins();
 
-        let run_ty = self.context.void_type().fn_type(&[], false);
+        let unit_ty = self.context.struct_type(&[], false);
+        let run_ty = unit_ty.fn_type(&[], false);
         let run_fn = self
             .module
             .add_function("__run", run_ty, Some(Linkage::Internal));
@@ -271,7 +272,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     let value = self.gen_operand(value)?;
                     self.builder.build_return(Some(&value))?;
                 } else {
-                    self.builder.build_return(None)?;
+                    let unit = self.context.const_struct(&[], false);
+                    self.builder.build_return(Some(&unit))?;
                 }
             }
             ir::Terminator::Diverging => {
