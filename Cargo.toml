@@ -6,16 +6,7 @@ edition = "2024"
 [features]
 trace = []
 opt = []
-default = []
-
-[profile.dev]
-panic = "abort"
-
-[profile.release]
-codegen-units = 1
-strip = "symbols"
-lto = "fat"
-panic = "abort"
+default = ["opt"]
 
 [workspace]
 members = ["runtime"]
