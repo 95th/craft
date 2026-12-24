@@ -194,6 +194,9 @@ pub enum Type {
         element: TypeId,
         len: ExprId,
     },
+    DynArray {
+        element: TypeId,
+    },
     Ref(TypeId),
     Error,
 }

@@ -626,7 +626,9 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
                         c.types.fresh_var()
                     }
                 },
-                Typ::Array(..) if c.interner.lookup(name) == "length" => c.types.u64,
+                Typ::Array(..) | Typ::DynArray(..) if c.interner.lookup(name) == "length" => {
+                    c.types.u64
+                }
                 _ => {
                     c.error("unknown field", c.ast.exprs.span(node));
                     c.types.fresh_var()
@@ -669,8 +671,12 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
             let element_typ = check_expr(c, expr);
             let len_typ = check_expr(c, len);
             c.unify(c.types.u64, len_typ, c.ast.exprs.span(len));
-            let len = eval_len(c, len);
-            c.types.array(element_typ, len)
+            if let Expr::Int(..) = c.ast.exprs[len] {
+                let len = eval_len(c, len);
+                c.types.array(element_typ, len)
+            } else {
+                c.types.dyn_array(element_typ)
+            }
         }
         Expr::ArrayIndex { array, index } => {
             let mut array_typ = check_expr(c, array);
@@ -681,7 +687,7 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
                 array_typ = t;
             }
             match c.types.shallow_resolve(array_typ) {
-                Typ::Array(element_typ, ..) => *element_typ,
+                Typ::Array(element_typ, ..) | Typ::DynArray(element_typ) => *element_typ,
                 _ => {
                     c.error("expect array", c.ast.exprs.span(array));
                     c.types.fresh_var()
@@ -712,6 +718,9 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
         }
         Expr::Alloc(e) => {
             let typ = check_expr(c, e);
+            if let Typ::DynArray(..) = c.types.shallow_resolve(typ) {
+                return typ;
+            }
             c.types.reference(typ)
         }
         Expr::Deref(e) => {
@@ -755,9 +764,18 @@ fn check_typ(c: &mut TypeChecker, node: TypeId) -> TypId {
             let len = eval_len(c, len);
             c.types.array(element_typ, len)
         }
+        Type::DynArray { .. } => {
+            c.error("unsized type not allowed here", c.ast.types.span(node));
+            c.types.fresh_var()
+        }
         Type::Ref(e) => {
-            let typ = check_typ(c, e);
-            c.types.reference(typ)
+            if let Type::DynArray { element } = c.ast.types[e] {
+                let typ = check_typ(c, element);
+                c.types.dyn_array(typ)
+            } else {
+                let typ = check_typ(c, e);
+                c.types.reference(typ)
+            }
         }
         Type::Error => unreachable!(),
     }
@@ -803,7 +821,7 @@ fn unify_typ_args(c: &mut TypeChecker, typ: TypId, typ_args: &[TypeId], span: Sp
 fn check_assignable_expr(c: &mut TypeChecker, expr: ExprId) {
     if let Expr::StructField { obj, .. } = c.ast.exprs[expr] {
         let obj_ty = c.expr_types[&obj];
-        if let Typ::Array(..) = c.types.shallow_resolve(obj_ty) {
+        if let Typ::Array(..) | Typ::DynArray(..) = c.types.shallow_resolve(obj_ty) {
             c.error("invalid assignment target", c.ast.exprs.span(expr));
         }
     }
@@ -906,6 +924,11 @@ fn write_typ(typ: TypId, c: &mut TypeChecker, buf: &mut String) {
             buf.push('[');
             write_typ(element, c, buf);
             write!(buf, "; {len}").unwrap();
+            buf.push(']');
+        }
+        Typ::DynArray(element) => {
+            buf.push('[');
+            write_typ(element, c, buf);
             buf.push(']');
         }
         Typ::Ref(e) => {

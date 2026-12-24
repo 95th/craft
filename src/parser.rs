@@ -442,12 +442,15 @@ fn array_typ(p: &mut Parser) -> TypeId {
     p.advance();
     let start = p.prev_span;
     let element = typ(p);
-    p.consume(Semicolon, "expect ';'");
-    let len = expression(p);
-    p.consume(CloseBracket, "expect ']'");
-    p.ast
-        .types
-        .alloc(Type::Array { element, len }, start.to(p.prev_span))
+    let typ = if p.eat(Semicolon) {
+        let len = expression(p);
+        p.consume(CloseBracket, "expect ']'");
+        Type::Array { element, len }
+    } else {
+        p.consume(CloseBracket, "expect ']'");
+        Type::DynArray { element }
+    };
+    p.ast.types.alloc(typ, start.to(p.prev_span))
 }
 
 fn ref_typ(p: &mut Parser) -> TypeId {

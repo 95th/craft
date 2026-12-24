@@ -31,6 +31,7 @@ pub enum Typ {
     Closure(ClosureTy),
     Tuple(P<[TypId]>),
     Array(TypId, u32),
+    DynArray(TypId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -128,6 +129,10 @@ impl TypeContext {
 
     pub fn array(&mut self, element: TypId, len: u32) -> TypId {
         self.intern(Typ::Array(element, len))
+    }
+
+    pub fn dyn_array(&mut self, element: TypId) -> TypId {
+        self.intern(Typ::DynArray(element))
     }
 
     pub fn function(&mut self, type_params: P<[TypId]>, params: P<[TypId]>, ret: TypId) -> TypId {
@@ -240,6 +245,7 @@ impl TypeContext {
                 a.name == b.name && self.can_unify_list(&a.type_params, &b.type_params)
             }
             (Typ::Array(a, len_a), Typ::Array(b, len_b)) => len_a == len_b && self.can_unify(a, b),
+            (Typ::DynArray(a), Typ::DynArray(b)) => self.can_unify(a, b),
             (Typ::Ref(a), Typ::Ref(b)) => self.can_unify(a, b),
             (Typ::Unknown(..), Typ::Unknown(..)) => true,
             (Typ::Unknown(_, constraint), known) | (known, Typ::Unknown(_, constraint)) => {
@@ -280,8 +286,9 @@ impl TypeContext {
                     self.unify(*a, *b);
                 }
             }
-            (Typ::Array(a, ..), Typ::Array(b, ..)) => self.unify(a, b),
-            (Typ::Ref(a), Typ::Ref(b)) => self.unify(a, b),
+            (Typ::Array(a, ..), Typ::Array(b, ..))
+            | (Typ::DynArray(a), Typ::DynArray(b))
+            | (Typ::Ref(a), Typ::Ref(b)) => self.unify(a, b),
             (Typ::Unknown(a, InferConstraint::Any), Typ::Unknown(b, InferConstraint::Any))
             | (Typ::Unknown(a, InferConstraint::Int), Typ::Unknown(b, InferConstraint::Int)) => {
                 self.infer.union(a, b);
@@ -367,6 +374,10 @@ impl TypeContext {
                 let t = self.substitute(t, subst);
                 self.array(t, len)
             }
+            Typ::DynArray(t) => {
+                let t = self.substitute(t, subst);
+                self.dyn_array(t)
+            }
             Typ::Ref(t) => {
                 let t = self.substitute(t, subst);
                 self.reference(t)
@@ -409,6 +420,10 @@ impl TypeContext {
                 let t = self.resolve(t);
                 self.array(t, len)
             }
+            Typ::DynArray(t) => {
+                let t = self.resolve(t);
+                self.dyn_array(t)
+            }
             Typ::Ref(t) => {
                 let t = self.resolve(t);
                 self.reference(t)
@@ -446,7 +461,7 @@ impl TypeContext {
                     || t.fields.iter().any(|t| self.is_unresolved(*t))
             }
             Typ::Tuple(params) => params.iter().any(|t| self.is_unresolved(*t)),
-            Typ::Array(t, ..) | Typ::Ref(t) => self.is_unresolved(t),
+            Typ::Array(t, ..) | Typ::DynArray(t) | Typ::Ref(t) => self.is_unresolved(t),
         }
     }
 
@@ -571,6 +586,11 @@ impl TypeContext {
                 buf.push('[');
                 self.write_typ(element, buf);
                 write!(buf, "; {len}").unwrap();
+                buf.push(']');
+            }
+            Typ::DynArray(element) => {
+                buf.push('[');
+                self.write_typ(element, buf);
                 buf.push(']');
             }
             Typ::Ref(e) => {

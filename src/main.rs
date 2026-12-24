@@ -1760,14 +1760,14 @@ mod tests {
     fn test_generic_growable_array() {
         let source = r#"
             struct Vec<T> {
-                arr: [T],
+                arr: &[T],
                 len: u64,
                 default: T
             }
 
             fn new_vec<T>(default: T) -> Vec<T> {
                 Vec {
-                    arr: [],
+                    arr: &[],
                     len: 0,
                     default: default
                 }
@@ -1787,7 +1787,7 @@ mod tests {
                 if vec.arr.length * 2 > required {
                     required = vec.arr.length * 2;
                 }
-                let new_arr = [vec.default; required];
+                let new_arr = &[vec.default; required];
                 for (let i = 0; i < vec.arr.length; i += 1) {
                     new_arr[i] = vec.arr[i];
                 }
@@ -2903,6 +2903,17 @@ mod tests {
             let a = X { a: &1, b: &2 };
             assert(*a.a == 1);
             assert(*a.b == 2);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_dyn_array() {
+        let source = r#"
+            let len = 100;
+            let a = &[20; len];
+            print(a[1]);
+            print(a.length);
         "#;
         run_ok(source);
     }

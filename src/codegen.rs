@@ -391,6 +391,26 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 self.builder.build_store(ptr, value)?;
                 ptr.into()
             }
+            ir::RValue::HeapAllocUninit { typ, len } => {
+                let typ = self.typ(*typ);
+                let len = self.gen_operand(len)?;
+                let size = self.builder.build_int_mul(
+                    typ.size_of().unwrap(),
+                    len.into_int_value(),
+                    "size",
+                )?;
+                let result = self.builder.build_call(
+                    self.builtin_functions["craft_alloc"],
+                    &[size.into()],
+                    "",
+                )?;
+                let ptr = result
+                    .try_as_basic_value()
+                    .basic()
+                    .unwrap()
+                    .into_pointer_value();
+                ptr.into()
+            }
             ir::RValue::Call {
                 callee,
                 callee_typ,
@@ -622,16 +642,34 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     .build_struct_gep(base_typ, obj, *index as u32, "")
             }
             ir::Place::Index(base, index) => {
-                let array = self.gen_place(base)?;
                 let index = self.gen_operand(index)?;
-                let array_typ = self.gen_place_typ(base);
-                unsafe {
-                    self.builder.build_in_bounds_gep(
-                        array_typ,
-                        array,
-                        &[self.context.i64_type().const_zero(), index.into_int_value()],
-                        "",
-                    )
+                let array_typ = base.typ(self.tcx, &self.ir.reg_maps[&self.curr_fn]);
+                match self.tcx.types.shallow_resolve(array_typ) {
+                    Typ::Array(..) => {
+                        let array = self.gen_place(base)?;
+                        let pointee_ty = self.typ(array_typ);
+                        unsafe {
+                            self.builder.build_in_bounds_gep(
+                                pointee_ty,
+                                array,
+                                &[self.context.i64_type().const_zero(), index.into_int_value()],
+                                "",
+                            )
+                        }
+                    }
+                    &Typ::Ref(t) => {
+                        let array = self.gen_place(&base.deref())?;
+                        let pointee_ty = self.typ(t);
+                        unsafe {
+                            self.builder.build_in_bounds_gep(
+                                pointee_ty,
+                                array,
+                                &[index.into_int_value()],
+                                "",
+                            )
+                        }
+                    }
+                    t => unreachable!("{t:?}"),
                 }
             }
             ir::Place::Deref(inner) => {
@@ -662,38 +700,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     }
 
     fn gen_place_typ(&mut self, place: &ir::Place) -> BasicTypeEnum<'ctx> {
-        let typ = self.place_typ(place);
+        let typ = place.typ(self.tcx, &self.ir.reg_maps[&self.curr_fn]);
         self.typ(typ)
-    }
-
-    fn place_typ(&mut self, place: &ir::Place) -> TypId {
-        match place {
-            ir::Place::Reg(reg) => self.ir.reg_maps[&self.curr_fn][*reg as usize].typ,
-            ir::Place::Field(base, index) => {
-                let base = self.place_typ(base);
-                let index = *index as usize;
-                match self.tcx.types.shallow_resolve(base).clone() {
-                    Typ::NamedStruct(t) => *t.fields.get_index(index).unwrap().1,
-                    Typ::NamedTuple(t) => t.fields[index],
-                    Typ::Tuple(fields) => fields[index],
-                    _ => unreachable!(),
-                }
-            }
-            ir::Place::Index(base, ..) => {
-                let base = self.place_typ(base);
-                match self.tcx.types.shallow_resolve(base) {
-                    Typ::Array(elem, ..) => *elem,
-                    _ => unreachable!(),
-                }
-            }
-            ir::Place::Deref(base) => {
-                let base = self.place_typ(base);
-                match self.tcx.types.shallow_resolve(base) {
-                    Typ::Ref(inner) => *inner,
-                    t => unreachable!("{t:?}"),
-                }
-            }
-        }
     }
 
     fn declare_builtins(&mut self) {
@@ -797,7 +805,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 self.context.struct_type(&fields, false).into()
             }
             Typ::Array(t, len) => self.typ(t).array_type(len).into(),
-            Typ::String => self
+            Typ::String | Typ::DynArray(..) => self
                 .context
                 .struct_type(
                     &[

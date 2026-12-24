@@ -561,6 +561,9 @@ fn bind_typ(b: &mut Binder, node: TypeId) {
             bind_typ(b, element);
             bind_expr(b, len);
         }
+        Type::DynArray { element } => {
+            bind_typ(b, element);
+        }
         Type::Ref(t) => bind_typ(b, t),
         Type::Error => unreachable!(),
     }
