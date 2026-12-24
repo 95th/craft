@@ -2917,4 +2917,13 @@ mod tests {
         "#;
         run_ok(source);
     }
+
+    #[test]
+    fn test_ref_of_empty_array() {
+        let source = r#"
+            let a: &[i64; 0] = &[];
+            print(a.length);
+        "#;
+        run_ok(source);
+    }
 }
