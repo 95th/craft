@@ -316,12 +316,14 @@ fn check_stmt(c: &mut TypeChecker, node: StmtId) -> TypId {
     match c.ast.stmts[node] {
         Stmt::Let { typ, init, .. } => {
             let init_typ = check_expr(c, init);
+            let symbol = c.ast.stmts.value_binding(node);
             if let Some(typ) = typ {
                 let typ = check_typ(c, typ);
                 c.coerce(init, typ, init_typ, c.ast.exprs.span(init));
+                c.symbol_types.insert(symbol, typ);
+            } else {
+                c.symbol_types.insert(symbol, init_typ);
             }
-            let symbol = c.ast.stmts.value_binding(node);
-            c.symbol_types.insert(symbol, init_typ);
             c.types.unit
         }
         Stmt::Fn(ref f) => {
