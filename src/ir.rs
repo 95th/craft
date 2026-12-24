@@ -419,56 +419,6 @@ impl<'a> Lowering<'a> {
                     self.store_value(dest, RValue::HeapAlloc(operand), span);
                 }
             }
-            ast::Expr::Deref(e) => {
-                let value = self.lower_place(e);
-                self.store_value(dest, RValue::place(value.deref()), span);
-            }
-            ast::Expr::StructField { obj, name } => {
-                let mut typ = self.concrete_typ(self.tcx.expr_types[&obj]);
-                let mut obj = self.lower_place(obj);
-                while let &Typ::Ref(t) = self.tcx.types.shallow_resolve(typ) {
-                    typ = t;
-                    obj = obj.deref();
-                }
-                match self.resolve_typ(typ) {
-                    Typ::NamedStruct(t) => {
-                        let index = t.fields.get_index_of(&name).unwrap();
-                        self.store_value(dest, RValue::place(obj.field(index as u16)), span);
-                    }
-                    Typ::Array(.., len) => {
-                        self.store_constant(dest, Constant::U64(len as u64), span);
-                    }
-                    Typ::DynArray(..) => {
-                        self.store_value(dest, RValue::place(obj.field(1)), span);
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            ast::Expr::TupleField { obj, index } => {
-                let mut typ = self.concrete_typ(self.tcx.expr_types[&obj]);
-                let mut obj = self.lower_place(obj);
-                while let &Typ::Ref(t) = self.tcx.types.shallow_resolve(typ) {
-                    typ = t;
-                    obj = obj.deref();
-                }
-                self.store_value(dest, RValue::place(obj.field(index)), span);
-            }
-            ast::Expr::ArrayIndex { array, index } => {
-                let mut typ = self.concrete_typ(self.tcx.expr_types[&array]);
-                let mut arr = self.lower_place(array);
-                while let &Typ::Ref(t) = self.tcx.types.shallow_resolve(typ) {
-                    typ = t;
-                    arr = arr.deref();
-                }
-                let index = self.lower_expr(index);
-                self.check_bounds(&arr, typ, &index, span);
-                let arr = match self.tcx.types.shallow_resolve(typ) {
-                    &Typ::Array(..) => arr,
-                    Typ::DynArray(..) => arr.field(0),
-                    _ => unreachable!(),
-                };
-                self.store_value(dest, RValue::place(arr.index(index)), span);
-            }
             ast::Expr::Block { ref stmts, expr } => {
                 for &stmt in stmts {
                     self.lower_stmt(stmt);
@@ -476,10 +426,6 @@ impl<'a> Lowering<'a> {
                 if let Some(expr) = expr {
                     self.lower_expr_into(dest, expr)
                 }
-            }
-            ast::Expr::Variable { .. } => {
-                let operand = self.lower_variable(expr, typ);
-                self.store_value(dest, RValue::Use(operand), span);
             }
             ast::Expr::If {
                 cond,
@@ -654,6 +600,10 @@ impl<'a> Lowering<'a> {
                 };
             }
             ast::Expr::Error => unreachable!(),
+            _ => {
+                let place = self.lower_place(expr);
+                self.store_value(dest, RValue::place(place), span);
+            }
         }
     }
 
@@ -687,7 +637,14 @@ impl<'a> Lowering<'a> {
         match self.ast.exprs[expr] {
             ast::Expr::Variable { .. } => {
                 let typ = self.tcx.expr_types[&expr];
-                self.lower_variable(expr, typ).into_place()
+                match self.lower_variable(expr, typ) {
+                    Operand::Constant(constant) => {
+                        let tmp = self.new_reg_for_expr(expr);
+                        self.store_constant(Place::Reg(tmp), constant, span);
+                        Place::Reg(tmp)
+                    }
+                    Operand::Place(place) => place,
+                }
             }
             ast::Expr::TupleField { obj, index } => {
                 let mut typ = self.concrete_typ(self.tcx.expr_types[&obj]);
