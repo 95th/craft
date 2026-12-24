@@ -1,8 +1,6 @@
-pub mod heap;
-
 use std::cell::RefCell;
 
-use crate::heap::Heap;
+use crate::heap::{Heap, Layout};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn craft_alloc(size: u64) -> *mut u8 {
@@ -13,7 +11,7 @@ pub extern "C" fn craft_alloc(size: u64) -> *mut u8 {
     HEAP.with_borrow_mut(|heap| {
         let size = size as usize;
         if heap.can_allocate(size) {
-            heap.alloc(size, &heap::Layout::Scalar)
+            heap.alloc(size, &Layout::Scalar)
         } else {
             todo!()
         }

@@ -4,10 +4,9 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-jit = []
-trace = ["craft-runtime/trace"]
+trace = []
 opt = []
-default = ["trace", "opt"]
+default = []
 
 [profile.dev]
 panic = "abort"
@@ -28,4 +27,3 @@ indexmap = "2.14.2"
 inkwell = { version = "0.11.0", features = ["llvm23-1"] }
 rustc-hash = "2.1.3"
 stacker = "0.1.25"
-craft-runtime = { path = "./runtime" }

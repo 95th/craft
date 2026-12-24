@@ -7,7 +7,6 @@ mod codegen;
 mod diagnostics;
 mod interner;
 mod ir;
-mod jit;
 mod lines;
 mod parser;
 mod scanner;

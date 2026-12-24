@@ -44,7 +44,6 @@ name = "craft"
 version = "0.1.0"
 dependencies = [
  "bitflags",
- "craft-runtime",
  "ena",
  "indexmap",
  "inkwell",

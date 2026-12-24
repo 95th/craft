@@ -22,7 +22,7 @@ use crate::{
     Error,
     ast::Span,
     interner::{StrId, StrInterner},
-    ir, jit,
+    ir,
     lines::SourceLines,
     typechecker::TyCtxt,
     types::{Typ, TypId},
@@ -91,14 +91,11 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 
         let unit_ty = self.context.struct_type(&[], false);
         let run_ty = unit_ty.fn_type(&[], false);
-        let run_fn = self
-            .module
-            .add_function("__run", run_ty, Some(Linkage::Internal));
+        let run_fn = self.module.add_function("craft_main", run_ty, None);
         run_fn.set_gc("statepoint-example");
         if let Some(debug) = self.debug.as_mut() {
             debug.set_function(run_fn, &self.builder);
         }
-        self.generate_main(run_fn)?;
         self.gen_function(self.ir.main, run_fn)?;
 
         while let Some(function) = self.function_worklist.pop_front() {
@@ -118,23 +115,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 
         let machine = self.create_target_machine()?;
         self.optimize(&machine)?;
-        if cfg!(feature = "jit") {
-            jit::run_module(&self.module)?;
-        } else {
-            self.write_to_file(&machine)?;
-        }
-        Ok(())
-    }
-
-    fn generate_main(&mut self, run_fn: FunctionValue<'_>) -> Result<(), Error> {
-        let i32_t = self.context.i32_type();
-        let main_ty = i32_t.fn_type(&[], false);
-        let main_fn = self.module.add_function("main", main_ty, None);
-        main_fn.set_gc("statepoint-example");
-        let bb = self.context.append_basic_block(main_fn, "entry");
-        self.builder.position_at_end(bb);
-        self.builder.build_call(run_fn, &[], "main")?;
-        self.builder.build_return(Some(&i32_t.const_zero()))?;
+        self.write_to_file(&machine)?;
         Ok(())
     }
 
@@ -200,23 +181,17 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             .output()
             .map_err(|e| Error::Codegen(e.to_string()))?;
 
-        Command::new("clang")
-            .args([
-                #[cfg(feature = "opt")]
-                "-O2",
-                "target/craft/main.o",
-                "target/release/libcraft_runtime.a",
-                "-o",
-                "target/craft/craft",
-            ])
-            .output()
-            .map_err(|e| Error::Codegen(e.to_string()))?;
-
-        let out = Command::new("target/craft/craft")
+        let binary = if cfg!(feature = "opt") {
+            "target/release/craft-runtime"
+        } else {
+            "target/debug/craft-runtime"
+        };
+        let out = Command::new(binary)
             .stdout(std::io::stdout())
             .stderr(std::io::stderr())
             .output()
             .map_err(|e| Error::Codegen(e.to_string()))?;
+
         if !out.status.success() {
             return Err(Error::Runtime);
         }
