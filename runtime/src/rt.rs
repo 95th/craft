@@ -13,6 +13,10 @@ pub extern "C" fn craft_alloc(size: u64) -> *mut u8 {
         static HEAP: RefCell<Heap> = RefCell::new(Heap::new());
     }
 
+    if size == 0 {
+        return std::ptr::null_mut();
+    }
+
     HEAP.with_borrow_mut(|heap| {
         let size = size as usize;
         if !heap.can_allocate(size) {
