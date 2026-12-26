@@ -235,6 +235,7 @@ impl ObjHeader {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, PartialEq, Eq, Hash)]
 #[repr(C)]
 pub enum Layout {
