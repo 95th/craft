@@ -86,7 +86,6 @@ name = "craft-runtime"
 version = "0.1.0"
 dependencies = [
  "backtrace",
- "cc",
  "memmap2",
  "rustc-hash",
 ]

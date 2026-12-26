@@ -1084,11 +1084,11 @@ impl<'a> Lowering<'a> {
 
         let typ = dest.typ(self.tcx, &self.reg_map);
         let data = match self.resolve_typ(typ) {
-            Typ::DynArray(typ) => {
+            Typ::DynArray(element) => {
                 self.store_value(
                     dest.field(0),
-                    RValue::HeapAllocUninit {
-                        typ,
+                    RValue::HeapAllocArray {
+                        element,
                         len: len.clone(),
                     },
                     span,
@@ -1405,8 +1405,8 @@ pub enum RValue {
     I64Neg(Operand),
     String(StrId),
     HeapAlloc(Operand),
-    HeapAllocUninit {
-        typ: TypId,
+    HeapAllocArray {
+        element: TypId,
         len: Operand,
     },
     Call {

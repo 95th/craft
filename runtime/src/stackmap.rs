@@ -56,7 +56,7 @@ pub struct Record {
 }
 
 #[derive(Debug)]
-struct Liveout {
+pub struct Liveout {
     reg: u16,
     size: u8,
 }

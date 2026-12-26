@@ -10,6 +10,3 @@ trace = []
 backtrace = "0.3.77"
 memmap2 = "0.9.12"
 rustc-hash = "2.1.5"
-
-[build-dependencies]
-cc = "1.15.0"

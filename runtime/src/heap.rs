@@ -47,7 +47,7 @@ impl Heap {
             let obj = to_heap.obj_mut_ptr(curr);
             let header = unsafe { *header(obj) };
             self.traverse_and_forward(&mut to_heap, obj, header.layout);
-            curr += header.len;
+            curr += header.total_len();
         }
 
         let needed = to_heap.len + additional;
@@ -98,8 +98,16 @@ impl Heap {
             }
             Layout::Array { elem, stride, len } => {
                 for i in 0..len as usize {
-                    let element = unsafe { ptr.add(i * stride as usize) };
-                    self.traverse_and_forward(to_heap, element, elem);
+                    let ptr = unsafe { ptr.add(i * stride as usize) };
+                    self.traverse_and_forward(to_heap, ptr, elem);
+                }
+            }
+            Layout::DynArray { elem, stride } => {
+                let len_bytes = unsafe { *header(ptr) }.payload_len();
+                let len = len_bytes / stride as usize;
+                for i in 0..len {
+                    let ptr = unsafe { ptr.add(i * stride as usize) };
+                    self.traverse_and_forward(to_heap, ptr, elem);
                 }
             }
         }
@@ -129,17 +137,13 @@ impl RawHeap {
     }
 
     fn alloc(&mut self, size: usize, layout: &'static Layout) -> *mut u8 {
-        let len = self.get_alloc_size(size);
-        assert!(self.len + len <= self.capacity());
+        let total_len = self.get_alloc_size(size);
+        assert!(self.len + total_len <= self.capacity());
         let obj = self.obj_mut_ptr(self.len);
         unsafe {
-            header(obj).write(ObjHeader {
-                len,
-                layout,
-                forward: std::ptr::null_mut(),
-            });
+            header(obj).write(ObjHeader::new(size, total_len, layout));
         }
-        self.len += len;
+        self.len += total_len;
         if cfg!(feature = "trace") {
             println!("Allocated {size} bytes with {layout:?} = {obj:p}");
         }
@@ -160,14 +164,18 @@ impl RawHeap {
             return h.forward;
         }
 
+        let len = h.total_len();
         let new = to_heap.obj_mut_ptr(to_heap.len);
         unsafe {
             new.sub(HEADER_LEN)
-                .copy_from_nonoverlapping(old.sub(HEADER_LEN), h.len);
+                .copy_from_nonoverlapping(old.sub(HEADER_LEN), len);
         }
-        to_heap.len += h.len;
+        to_heap.len += len;
         unsafe {
             (*header(old)).forward = new;
+        }
+        if cfg!(feature = "trace") {
+            println!("forwarded {old:p} to {new:p}");
         }
         new
     }
@@ -190,10 +198,41 @@ const _: () = {
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct ObjHeader {
-    // When true, the `len` field contains the forwarding address
     forward: *mut u8,
-    len: usize,
+    // XXXX XXXX XXXX XXXX
+    // ^^-- total_len - payload_len
+    //
+    // XXXX XXXX XXXX XXXX
+    //   ^^ ^^^^ ^^^^ ^^^^ total_len
+    len_pad: u64,
     layout: &'static Layout,
+}
+
+const HEADER_LEN_MASK: u64 = 0x00ff_ffff_ffff_ffff;
+const HEADER_LEN_BITS: u64 = 56;
+
+impl ObjHeader {
+    fn new(payload_len: usize, total_len: usize, layout: &'static Layout) -> Self {
+        let pad = total_len - payload_len;
+        assert!(pad <= u8::MAX as usize);
+        let len_pad = total_len as u64 & HEADER_LEN_MASK | (pad as u64) << HEADER_LEN_BITS;
+        Self {
+            len_pad,
+            layout,
+            forward: std::ptr::null_mut(),
+        }
+    }
+
+    fn total_len(&self) -> usize {
+        let len = self.len_pad & HEADER_LEN_MASK;
+        len as usize
+    }
+
+    fn payload_len(&self) -> usize {
+        let total_len = self.total_len();
+        let padding = (self.len_pad >> HEADER_LEN_BITS) as usize;
+        total_len - padding
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -202,11 +241,15 @@ pub enum Layout {
     Scalar,
     Ref,
     Struct {
-        fields: &'static [(u32, &'static Layout)],
+        fields: &'static [(u64, &'static Layout)],
     },
     Array {
         elem: &'static Layout,
         stride: u64,
         len: u64,
+    },
+    DynArray {
+        elem: &'static Layout,
+        stride: u64,
     },
 }

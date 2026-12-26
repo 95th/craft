@@ -12,9 +12,11 @@ use inkwell::{
     },
     module::{FlagBehavior, Linkage, Module},
     passes::PassBuilderOptions,
-    targets::{CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine},
+    targets::{
+        CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetData, TargetMachine,
+    },
     types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType},
-    values::{BasicValueEnum, FunctionValue, PointerValue, StructValue},
+    values::{BasicValueEnum, FunctionValue, GlobalValue, PointerValue, StructValue},
 };
 use rustc_hash::FxHashMap;
 
@@ -23,6 +25,7 @@ use crate::{
     ast::Span,
     interner::{StrId, StrInterner},
     ir,
+    layout::{FieldLayout, Layout, LayoutId, Layouts},
     lines::SourceLines,
     typechecker::TyCtxt,
     types::{Typ, TypId},
@@ -40,12 +43,16 @@ pub struct Codegen<'ctx, 'a> {
     context: &'ctx Context,
     builder: Builder<'ctx>,
     module: Module<'ctx>,
+    target_machine: TargetMachine,
+    target_data: TargetData,
     basic_blocks: FxHashMap<ir::BasicBlockId, BasicBlock<'ctx>>,
     reg_map: FxHashMap<ir::RegId, PointerValue<'ctx>>,
     builtin_functions: FxHashMap<&'static str, FunctionValue<'ctx>>,
     functions: FxHashMap<ir::FunctionId, FunctionValue<'ctx>>,
     strings: FxHashMap<StrId, StructValue<'ctx>>,
     debug: Option<DebugInfo<'ctx>>,
+    layouts: Layouts,
+    layout_pointers: FxHashMap<LayoutId, GlobalValue<'ctx>>,
 }
 
 impl<'ctx, 'a> Codegen<'ctx, 'a> {
@@ -55,7 +62,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         tcx: &'a mut TyCtxt,
         interner: &'a StrInterner,
         context: &'ctx Context,
-    ) -> Self {
+    ) -> Result<Self, Error> {
         let builder = context.create_builder();
         let module = context.create_module("main");
         let debug = if cfg!(feature = "opt") {
@@ -64,7 +71,24 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             Some(DebugInfo::new(&module, "test.craft", source))
         };
 
-        Self {
+        Target::initialize_native(&InitializationConfig::default())
+            .map_err(|e| Error::Codegen(e))?;
+        let triple = TargetMachine::get_default_triple();
+        let target = Target::from_triple(&triple)?;
+        let target_machine = target
+            .create_target_machine(
+                &triple,
+                "generic",
+                "",
+                OptimizationLevel::Default,
+                RelocMode::Default,
+                CodeModel::Default,
+            )
+            .unwrap();
+        module.set_triple(&triple);
+        let target_data = target_machine.get_target_data();
+
+        Ok(Self {
             ir,
             tcx,
             interner,
@@ -73,6 +97,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             context,
             builder,
             module,
+            target_machine,
+            target_data,
             curr_fn_value: None,
             basic_blocks: FxHashMap::default(),
             reg_map: FxHashMap::default(),
@@ -80,7 +106,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             functions: FxHashMap::default(),
             strings: FxHashMap::default(),
             debug,
-        }
+            layouts: Layouts::new(),
+            layout_pointers: FxHashMap::default(),
+        })
     }
 
     pub fn generate(mut self) -> Result<(), Error> {
@@ -117,70 +145,55 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         }
         self.module.verify()?;
 
-        let machine = self.create_target_machine()?;
-        self.optimize(&machine)?;
-        self.write_to_file(&machine)?;
+        self.optimize()?;
+        self.write_to_file()?;
         Ok(())
     }
 
-    fn create_target_machine(&mut self) -> Result<TargetMachine, Error> {
-        Target::initialize_native(&InitializationConfig::default())
-            .map_err(|e| Error::Codegen(e))?;
-        let triple = TargetMachine::get_default_triple();
-        let target = Target::from_triple(&triple)?;
-        let machine = target
-            .create_target_machine(
-                &triple,
-                "generic",
-                "",
-                OptimizationLevel::Default,
-                RelocMode::Default,
-                CodeModel::Default,
-            )
-            .unwrap();
-        self.module.set_triple(&triple);
-        Ok(machine)
-    }
-
-    fn optimize(&mut self, machine: &TargetMachine) -> Result<(), Error> {
+    fn optimize(&mut self) -> Result<(), Error> {
         self.module.run_passes(
             if cfg!(feature = "opt") {
                 "default<O2>"
             } else {
                 "mem2reg,sroa"
             },
-            machine,
-            PassBuilderOptions::create(),
-        )?;
-
-        self.module.run_passes(
-            "rewrite-statepoints-for-gc",
-            machine,
+            &self.target_machine,
             PassBuilderOptions::create(),
         )?;
 
         if cfg!(feature = "trace") {
-            println!("After passes:");
+            println!("After opt:");
+            println!("{}", self.module.to_string());
+        }
+
+        self.module.run_passes(
+            "rewrite-statepoints-for-gc",
+            &self.target_machine,
+            PassBuilderOptions::create(),
+        )?;
+
+        if cfg!(feature = "trace") {
+            println!("After rewrite:");
             println!("{}", self.module.to_string());
         }
 
         Ok(())
     }
 
-    fn write_to_file(&mut self, machine: &TargetMachine) -> Result<(), Error> {
+    fn write_to_file(&mut self) -> Result<(), Error> {
         std::fs::create_dir_all("target/craft").map_err(|e| Error::Codegen(e.to_string()))?;
-        machine.write_to_file(
+        self.target_machine.write_to_file(
             &self.module,
             FileType::Object,
             Path::new("target/craft/main.o"),
         )?;
-        machine.write_to_file(
+        self.target_machine.write_to_file(
             &self.module,
             FileType::Assembly,
             Path::new("target/craft/main.s"),
         )?;
 
-        Command::new("cargo")
+        let out = Command::new("cargo")
             .args([
                 "rustc",
                 #[cfg(feature = "opt")]
@@ -193,8 +206,12 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 "-C",
                 "link-dead-code",
             ])
+            .stderr(std::io::stderr())
             .output()
             .map_err(|e| Error::Codegen(e.to_string()))?;
+        if !out.status.success() {
+            return Err(Error::Codegen(format!("{}", out.status)));
+        }
 
         let binary = if cfg!(feature = "opt") {
             "target/release/craft-runtime"
@@ -369,10 +386,13 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             ir::RValue::String(s) => self.gen_string(*s)?.into(),
             ir::RValue::HeapAlloc(operand) => {
                 let value = self.gen_operand(operand)?;
-                let size = value.get_type().size_of().unwrap();
+                let typ = value.get_type();
+                let size = typ.size_of().unwrap();
+                println!("{size}");
+                let layout = self.layout_of(typ);
                 let result = self.builder.build_call(
                     self.builtin_functions["craft_alloc"],
-                    &[size.into()],
+                    &[size.into(), layout.into()],
                     "",
                 )?;
                 let ptr = result
@@ -383,17 +403,17 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 self.builder.build_store(ptr, value)?;
                 ptr.into()
             }
-            ir::RValue::HeapAllocUninit { typ, len } => {
-                let typ = self.typ(*typ);
+            ir::RValue::HeapAllocArray { element, len } => {
+                let element = self.typ(*element);
                 let len = self.gen_operand(len)?;
-                let size = self.builder.build_int_mul(
-                    typ.size_of().unwrap(),
-                    len.into_int_value(),
-                    "size",
-                )?;
+                let stride = element.size_of().unwrap();
+                let size = self
+                    .builder
+                    .build_int_mul(stride, len.into_int_value(), "size")?;
+                let layout = self.dyn_array_layout_of(element);
                 let result = self.builder.build_call(
                     self.builtin_functions["craft_alloc"],
-                    &[size.into()],
+                    &[size.into(), layout.into()],
                     "",
                 )?;
                 let ptr = result
@@ -716,10 +736,12 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     }
 
     fn declare_alloc_fn(&mut self) {
+        let i64_t = self.context.i64_type();
+        let ptr_t = self.context.ptr_type(AddressSpace::default());
         let typ = self
             .context
             .ptr_type(AddressSpace::from(GC_HEAP))
-            .fn_type(&[self.context.i64_type().into()], false);
+            .fn_type(&[i64_t.into(), ptr_t.into()], false);
         let alloc_fn = self
             .module
             .add_function("craft_alloc", typ, Some(Linkage::External));
@@ -823,6 +845,125 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let params: Vec<_> = f.params.iter().map(|x| self.typ(*x).into()).collect();
         let ret = self.typ(f.ret);
         ret.fn_type(&params, false)
+    }
+
+    fn layout_of(&mut self, typ: BasicTypeEnum<'ctx>) -> PointerValue<'ctx> {
+        let id = self.layouts.of(typ, &self.target_data);
+        self.to_layout_pointer(id)
+    }
+
+    fn dyn_array_layout_of(&mut self, element: BasicTypeEnum<'ctx>) -> PointerValue<'ctx> {
+        let elem = self.layouts.of(element, &self.target_data);
+        let stride = self.target_data.get_abi_size(&element);
+        let id = self.layouts.dyn_array(elem, stride);
+        self.to_layout_pointer(id)
+    }
+
+    fn to_layout_pointer(&mut self, layout: LayoutId) -> PointerValue<'ctx> {
+        if let Some(g) = self.layout_pointers.get(&layout) {
+            return g.as_pointer_value();
+        }
+
+        let layout_value = self.layout_value(layout);
+        let global = self
+            .module
+            .add_global(layout_value.get_type(), None, "layout");
+        global.set_linkage(Linkage::Private);
+        global.set_initializer(&layout_value);
+        self.layout_pointers.insert(layout, global);
+        global.as_pointer_value()
+    }
+
+    fn layout_value(&mut self, layout: LayoutId) -> StructValue<'ctx> {
+        let (tag, payload) = match self.layouts.get(layout).clone() {
+            Layout::Scalar => (0, self.scalar_layout()),
+            Layout::Ref => (1, self.ref_layout()),
+            Layout::Struct { fields } => (2, self.struct_layout(&fields)),
+            Layout::Array { elem, stride, len } => (3, self.array_layout(elem, stride, len)),
+            Layout::DynArray { elem, stride } => (4, self.dyn_array_layout(elem, stride)),
+        };
+        let tag = self.context.i32_type().const_int(tag, false);
+        self.context
+            .const_struct(&[tag.into(), payload.into()], false)
+    }
+
+    fn scalar_layout(&mut self) -> StructValue<'ctx> {
+        let i64_t = self.context.i64_type();
+        let ptr_t = self.context.ptr_type(AddressSpace::default());
+        self.context.const_struct(
+            &[
+                ptr_t.const_null().into(),
+                i64_t.const_zero().into(),
+                i64_t.const_zero().into(),
+            ],
+            false,
+        )
+    }
+
+    fn ref_layout(&mut self) -> StructValue<'ctx> {
+        let i64_t = self.context.i64_type();
+        let ptr_t = self.context.ptr_type(AddressSpace::default());
+        self.context.const_struct(
+            &[
+                ptr_t.const_null().into(),
+                i64_t.const_zero().into(),
+                i64_t.const_zero().into(),
+            ],
+            false,
+        )
+    }
+
+    fn struct_layout(&mut self, fields: &[FieldLayout]) -> StructValue<'ctx> {
+        let i64_t = self.context.i64_type();
+        let ptr_t = self.context.ptr_type(AddressSpace::default());
+        let field_t = self
+            .context
+            .struct_type(&[i64_t.into(), ptr_t.into()], false);
+        let len = i64_t.const_int(fields.len() as u64, false);
+        let fields: Vec<_> = fields
+            .iter()
+            .map(|f| {
+                let offset = i64_t.const_int(f.offset, false);
+                let layout = self.to_layout_pointer(f.layout);
+                self.context
+                    .const_struct(&[offset.into(), layout.into()], false)
+            })
+            .collect();
+        let fields = field_t.const_array(&fields);
+        let global = self.module.add_global(fields.get_type(), None, "fields");
+        global.set_initializer(&fields);
+        global.set_linkage(Linkage::Private);
+        let fields_ptr = global.as_pointer_value();
+        self.context.const_struct(
+            &[fields_ptr.into(), len.into(), i64_t.const_zero().into()],
+            false,
+        )
+    }
+
+    fn array_layout(&mut self, elem: LayoutId, stride: u64, len: u64) -> StructValue<'ctx> {
+        let i64_t = self.context.i64_type();
+        let elem = self.to_layout_pointer(elem);
+        self.context.const_struct(
+            &[
+                elem.into(),
+                i64_t.const_int(stride, false).into(),
+                i64_t.const_int(len, false).into(),
+            ],
+            false,
+        )
+    }
+
+    fn dyn_array_layout(&mut self, elem: LayoutId, stride: u64) -> StructValue<'ctx> {
+        let i64_t = self.context.i64_type();
+        let elem = self.to_layout_pointer(elem);
+        self.context.const_struct(
+            &[
+                elem.into(),
+                i64_t.const_int(stride, false).into(),
+                i64_t.const_zero().into(),
+            ],
+            false,
+        )
     }
 }
 

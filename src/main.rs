@@ -7,6 +7,7 @@ mod codegen;
 mod diagnostics;
 mod interner;
 mod ir;
+mod layout;
 mod lines;
 mod parser;
 mod scanner;
@@ -75,7 +76,7 @@ fn lower_and_compile(source: &str, diagnostics: &mut Diagnostics) -> Result<(), 
     let body = lowering.lower(&nodes);
 
     let context = Context::create();
-    let codegen = Codegen::new(source, &body, &mut ty_ctx, interner, &context);
+    let codegen = Codegen::new(source, &body, &mut ty_ctx, interner, &context)?;
     codegen.generate()?;
     Ok(())
 }
@@ -2920,6 +2921,29 @@ mod tests {
     }
 
     #[test]
+    fn test_heap_safepoints_zsts() {
+        let source = r#"
+            let x = &();
+
+            let a = *x;
+            let b = &();
+
+            let c = *x;
+            let d = &();
+
+            assert(a == ());
+            assert(*b == ());
+            assert(c == ());
+            assert(*d == ());
+            assert(*x == ());
+
+            let e = &();
+            assert(*e == ());
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
     fn test_heap_safepoints_nested_functions() {
         let source = r#"
             fn foo() -> &u64 {
@@ -2958,9 +2982,9 @@ mod tests {
             let len = 100;
             let a = &[20; len];
             print(a[1]);
-            print(a.length);
             let b = &10;
             assert(*b == 10);
+            print(a[0]);
         "#;
         run_ok(source);
     }
