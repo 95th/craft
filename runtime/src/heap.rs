@@ -1,4 +1,6 @@
-use std::mem::{self, MaybeUninit};
+use std::mem;
+
+use memmap2::MmapMut;
 
 const INITIAL_HEAP_SIZE: usize = 100 * 1024;
 const MAX_ALIGN: usize = 8;
@@ -34,17 +36,17 @@ impl Heap {
             if obj.is_null() {
                 continue;
             }
-            let obj = self.raw.obj_offset(obj);
             let new_obj = self.raw.forward_obj(obj, &mut to_heap);
             unsafe {
-                *root = to_heap.obj_mut_ptr(new_obj as usize);
+                *root = new_obj;
             }
         }
 
         let mut curr = 0;
         while curr < to_heap.len {
-            let header = to_heap.header(curr + HEADER_LEN);
-            self.traverse_and_forward(&mut to_heap, curr, header.layout);
+            let obj = to_heap.obj_mut_ptr(curr);
+            let header = unsafe { *header(obj) };
+            self.traverse_and_forward(&mut to_heap, obj, header.layout);
             curr += header.len;
         }
 
@@ -73,25 +75,27 @@ impl Heap {
     fn traverse_and_forward(
         &mut self,
         to_heap: &mut RawHeap,
-        offset: usize,
+        ptr: *mut u8,
         layout: &'static Layout,
     ) {
         match *layout {
             Layout::Scalar => {}
             Layout::Ref => {
-                let obj = self.raw.read_u64(offset) as usize;
+                let obj = unsafe { *(ptr as *mut *mut u8) };
                 let new_obj = self.raw.forward_obj(obj, to_heap);
-                to_heap.write_u64(offset, new_obj as u64);
+                unsafe {
+                    *(obj as *mut *mut u8) = new_obj;
+                }
             }
             Layout::Struct { fields } => {
                 for &(field, layout) in fields.iter() {
-                    let field = offset + field as usize;
+                    let field = unsafe { ptr.add(field as usize) };
                     self.traverse_and_forward(to_heap, field, layout);
                 }
             }
             Layout::Array { elem, stride, len } => {
                 for i in 0..len as usize {
-                    let element = offset + i * stride as usize;
+                    let element = unsafe { ptr.add(i * stride as usize) };
                     self.traverse_and_forward(to_heap, element, elem);
                 }
             }
@@ -101,14 +105,14 @@ impl Heap {
 
 struct RawHeap {
     len: usize,
-    data: Box<[MaybeUninit<u8>]>,
+    data: MmapMut,
 }
 
 impl RawHeap {
     fn with_capacity(capacity: usize) -> Self {
         Self {
             len: 0,
-            data: Box::new_uninit_slice(capacity),
+            data: MmapMut::map_anon(capacity).unwrap(),
         }
     }
 
@@ -122,24 +126,21 @@ impl RawHeap {
     }
 
     fn alloc(&mut self, size: usize, layout: &'static Layout) -> *mut u8 {
-        if cfg!(feature = "trace") {
-            println!("Allocating {size} bytes with {layout:?}");
-        }
         let len = self.get_alloc_size(size);
         assert!(self.len + len <= self.capacity());
-        let header = ObjHeader {
-            len,
-            layout,
-            forwarded: false,
-        };
-        let idx = self.len;
-        let ptr = self.obj_mut_ptr(idx + HEADER_LEN);
+        let obj = self.obj_mut_ptr(self.len);
         unsafe {
-            let header_ptr = ptr.sub(HEADER_LEN) as *mut ObjHeader;
-            header_ptr.write(header);
+            header(obj).write(ObjHeader {
+                len,
+                layout,
+                forward: std::ptr::null_mut(),
+            });
         }
         self.len += len;
-        ptr
+        if cfg!(feature = "trace") {
+            println!("Allocated {size} bytes with {layout:?} = {obj:p}");
+        }
+        obj
     }
 
     fn get_alloc_size(&self, size: usize) -> usize {
@@ -149,62 +150,31 @@ impl RawHeap {
         next - self.len
     }
 
-    fn header(&self, obj: usize) -> ObjHeader {
-        unsafe {
-            let ptr = self.obj_ptr(obj).sub(HEADER_LEN) as *const ObjHeader;
-            ptr.read()
-        }
-    }
-
-    fn forward_obj(&mut self, old: usize, to_heap: &mut Self) -> usize {
-        let mut header = self.header(old);
-        if header.forwarded {
-            return self.forwarding_address(old);
+    fn forward_obj(&mut self, old: *mut u8, to_heap: &mut Self) -> *mut u8 {
+        let h = unsafe { *header(old) };
+        if !h.forward.is_null() {
+            return h.forward;
         }
 
-        let new = to_heap.len;
-        to_heap.data[new..new + header.len].copy_from_slice(&self.data[old..old + header.len]);
-
-        header.forwarded = true;
-        header.len = new as usize;
+        let new = to_heap.obj_mut_ptr(to_heap.len);
         unsafe {
-            let ptr = self.obj_mut_ptr(old).sub(HEADER_LEN) as *mut ObjHeader;
-            ptr.write(header);
+            new.sub(HEADER_LEN)
+                .copy_from_nonoverlapping(old.sub(HEADER_LEN), h.len);
+        }
+        to_heap.len += h.len;
+        unsafe {
+            (*header(old)).forward = new;
         }
         new
     }
 
-    fn forwarding_address(&self, obj: usize) -> usize {
-        let header = self.header(obj);
-        debug_assert!(header.forwarded);
-        header.len
-    }
-
-    fn read_u64(&self, i: usize) -> u64 {
-        unsafe {
-            let ptr = self.data.as_ptr().add(i) as *const u64;
-            *ptr
-        }
-    }
-
-    fn write_u64(&mut self, i: usize, value: u64) {
-        unsafe {
-            let ptr = self.data.as_mut_ptr().add(i) as *mut u64;
-            *ptr = value;
-        }
-    }
-
     fn obj_mut_ptr(&mut self, obj: usize) -> *mut u8 {
-        unsafe { self.data.as_mut_ptr().add(obj) as *mut u8 }
+        unsafe { self.data.as_mut_ptr().add(obj + HEADER_LEN) }
     }
+}
 
-    fn obj_ptr(&self, obj: usize) -> *const u8 {
-        unsafe { self.data.as_ptr().add(obj) as *const u8 }
-    }
-
-    fn obj_offset(&self, obj: *mut u8) -> usize {
-        obj as usize - self.data.as_ptr() as usize
-    }
+fn header(obj: *mut u8) -> *mut ObjHeader {
+    unsafe { obj.sub(HEADER_LEN) as *mut ObjHeader }
 }
 
 const HEADER_LEN: usize = mem::size_of::<ObjHeader>();
@@ -217,7 +187,7 @@ const _: () = {
 #[repr(C)]
 struct ObjHeader {
     // When true, the `len` field contains the forwarding address
-    forwarded: bool,
+    forward: *mut u8,
     len: usize,
     layout: &'static Layout,
 }

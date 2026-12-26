@@ -8,7 +8,7 @@
             "type": "lldb",
             "request": "launch",
             "name": "Debug craft",
-            "program": "${workspaceFolder}/target/craft/craft",
+            "program": "${workspaceFolder}/target/debug/craft-runtime",
             "cwd": "${workspaceFolder}"
         },
     ]

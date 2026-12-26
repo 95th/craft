@@ -1,6 +1,11 @@
 use std::cell::RefCell;
 
-use crate::heap::{Heap, Layout};
+use rustc_hash::FxHashSet;
+
+use crate::{
+    heap::{Heap, Layout},
+    stackmap::{Location, Safepoints},
+};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn craft_alloc(size: u64) -> *mut u8 {
@@ -10,12 +15,39 @@ pub extern "C" fn craft_alloc(size: u64) -> *mut u8 {
 
     HEAP.with_borrow_mut(|heap| {
         let size = size as usize;
-        if heap.can_allocate(size) {
-            heap.alloc(size, &Layout::Scalar)
-        } else {
-            todo!()
+        if !heap.can_allocate(size) {
+            let roots = collect_roots();
+            heap.reserve(size, &roots);
         }
+        heap.alloc(size, &Layout::Scalar)
     })
+}
+
+fn collect_roots() -> Vec<*mut *mut u8> {
+    let safepoints = Safepoints::get();
+    let mut roots = FxHashSet::default();
+
+    backtrace::trace(|frame| {
+        if let Some(safepoint) = safepoints.find_function(frame.ip() as usize) {
+            for location in safepoint.record.locations.iter() {
+                if let Location::Indirect {
+                    reg: 31, offset, ..
+                } = *location
+                {
+                    let slot = frame.sp() as isize + offset as isize;
+                    roots.insert(slot as *mut *mut u8);
+                }
+            }
+        }
+        true
+    });
+
+    if cfg!(feature = "trace") {
+        for &root in roots.iter() {
+            println!("Root = {:p}, value = {:p}", root, unsafe { root.read() });
+        }
+    }
+    roots.into_iter().collect()
 }
 
 #[unsafe(no_mangle)]

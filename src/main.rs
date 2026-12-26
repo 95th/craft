@@ -1662,7 +1662,7 @@ mod tests {
             }
 
             let keep = Pair { a: 42, b: "keeper" };
-            let keep_str = "survivor";
+            let keep_str = &"survivor";
 
             let total = 0;
             for (let i = 0; i < 10000; i += 1) {
@@ -1673,7 +1673,28 @@ mod tests {
             assert(total == 49995000);
             assert(keep.a == 42);
             print(keep.b);
-            print(keep_str);
+            print(*keep_str);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_stress_gc_arrays() {
+        let source = r#"
+            fn make(n: u64) -> &[u64] {
+                &[n; n]
+            }
+
+            let keep = &5000;
+
+            let total = 0;
+            for (let i = 0; i < 1000000; i += 1) {
+                let p = make(10000);
+                total = total + p[9999];
+            }
+
+            print(*keep);
+            print(total);
         "#;
         run_ok(source);
     }
@@ -1682,14 +1703,14 @@ mod tests {
     fn test_stress_gc_deeper() {
         let source = r#"
             struct Inner { text: string }
-            struct Outer { id: u64, inner: Inner }
+            struct Outer { id: u64, inner: &Inner }
             struct Pair { a: u64, b: string }
 
             fn make(i: u64) -> &Pair {
                 &Pair { a: i, b: "tmp" }
             }
 
-            let keep = Outer { id: 7, inner: Inner { text: "deep survivor" } };
+            let keep = Outer { id: 7, inner: &Inner { text: "deep survivor" } };
             let keep_str = "survivor";
 
             let total = 0;
@@ -2890,6 +2911,29 @@ mod tests {
             assert(*b == 20);
             assert(c == 10);
             assert(*d == 30);
+            assert(*x == 10);
+
+            let e = &20;
+            assert(*e == 20);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_heap_safepoints_nested_functions() {
+        let source = r#"
+            fn foo() -> &u64 {
+                bar()
+            }
+
+            fn bar() -> &u64 {
+                &10
+            }
+
+            let a = &5;
+            let b = foo();
+            print(*a);
+            print(*b);
         "#;
         run_ok(source);
     }
@@ -2900,8 +2944,10 @@ mod tests {
             struct X { a: &u64, b: &u64 }
 
             let a = X { a: &1, b: &2 };
+            let b = &10;
             assert(*a.a == 1);
             assert(*a.b == 2);
+            assert(*b == 10);
         "#;
         run_ok(source);
     }
@@ -2913,6 +2959,8 @@ mod tests {
             let a = &[20; len];
             print(a[1]);
             print(a.length);
+            let b = &10;
+            assert(*b == 10);
         "#;
         run_ok(source);
     }
