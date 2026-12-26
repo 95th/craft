@@ -3006,4 +3006,13 @@ mod tests {
         "#;
         run_ok(source);
     }
+
+    #[test]
+    fn test_no_safepoints() {
+        let source = r#"
+            let a = 10;
+            print(a);
+        "#;
+        run_ok(source);
+    }
 }
