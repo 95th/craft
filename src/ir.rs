@@ -1,17 +1,16 @@
 use std::collections::VecDeque;
 
-use bitvec::vec::BitVec;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     arena::{Arena, Id},
-    ast,
-    bind::{SymbolId, SymbolKind},
-    capture::{CaptureInfo, ClosureCapture},
-    interner::StrId,
-    typechecker::TyCtxt,
+    ast::{self, Span},
+    bind::{Symbol, SymbolId, SymbolKind},
+    interner::{StrId, StrInterner},
+    typechecker::{Adjustment, TyCtxt},
     types::{Typ, TypId},
 };
+pub use ast::BinaryOp;
 
 #[derive(Clone, Copy)]
 struct LoopContext {
@@ -22,122 +21,141 @@ struct LoopContext {
 pub struct Lowering<'a> {
     ast: &'a ast::AstNodes,
     tcx: &'a mut TyCtxt,
+    interner: &'a mut StrInterner,
     basic_blocks: Arena<BasicBlock>,
-    reg_map: BitVec,
+    reg_map: Vec<Reg>,
     current_block: BasicBlockId,
     function_worklist: VecDeque<FunctionId>,
-    closure_worklist: VecDeque<(ast::ExprId, ClosureId)>,
+    closure_worklist: VecDeque<(ast::ExprId, FunctionId)>,
     loop_contexts: Vec<LoopContext>,
-    symbol_registers: FxHashMap<SymbolId, RegId>,
-    return_reg: RegId,
-    reg_maps: FxHashMap<BasicBlockId, BitVec>,
+    symbol_registers: FxHashMap<SymbolId, Place>,
+    reg_maps: FxHashMap<BasicBlockId, Vec<Reg>>,
     fn_registry: FnRegistry,
     subst: FxHashMap<TypId, TypId>,
-    captures: CaptureInfo,
-    next_closure_id: ClosureId,
+    param_count: u32,
 }
 
 impl<'a> Lowering<'a> {
-    pub fn new(ast: &'a ast::AstNodes, tcx: &'a mut TyCtxt) -> Self {
+    pub fn new(ast: &'a ast::AstNodes, tcx: &'a mut TyCtxt, interner: &'a mut StrInterner) -> Self {
         Self {
             ast,
             tcx,
+            interner,
             basic_blocks: Arena::new(),
-            reg_map: BitVec::new(),
+            reg_map: Vec::new(),
             current_block: BasicBlockId::MAX,
             function_worklist: VecDeque::new(),
             closure_worklist: VecDeque::new(),
             loop_contexts: Vec::new(),
             symbol_registers: FxHashMap::default(),
-            return_reg: RegId::MAX,
             reg_maps: FxHashMap::default(),
             fn_registry: FnRegistry::new(),
             subst: FxHashMap::default(),
-            captures: CaptureInfo::default(),
-            next_closure_id: 0,
+            param_count: 0,
         }
     }
 
     pub fn lower(mut self, stmts: &[ast::StmtId]) -> Ir {
-        self.captures = ClosureCapture::new(self.ast, self.tcx).collect(stmts);
-
-        let mut closures = FxHashMap::default();
-        let main = self.create_block();
+        let main = self.create_block("main_entry");
         self.current_block = main;
         for &stmt in stmts {
             self.lower_stmt(stmt);
         }
         self.reg_maps
             .insert(main, std::mem::take(&mut self.reg_map));
-        self.lower_closures(&mut closures);
 
         let mut functions = FxHashMap::default();
+        self.lower_closures(&mut functions);
+
         while let Some(function_id) = self.function_worklist.pop_front() {
             if functions.contains_key(&function_id) {
                 continue;
             }
             let (symbol, subst) = self.fn_registry.vec[function_id as usize].clone();
             let function = self.tcx.bcx.symbols[symbol].declaration;
-            let entry = self.create_block();
-            functions.insert(function_id, entry);
+            let name = match &self.ast.stmts[function] {
+                ast::Stmt::Fn(f) => f.name,
+                ast::Stmt::TupleStruct(t) => t.name,
+                _ => unreachable!(),
+            };
+            let entry = self.create_block("fn_entry");
             self.current_block = entry;
             self.subst = subst;
+            let fn_typ = self.concrete_typ(self.tcx.symbol_types[&symbol]);
+            functions.insert(
+                function_id,
+                FunctionDef {
+                    entry,
+                    typ: fn_typ,
+                    name,
+                },
+            );
             self.lower_function(function);
             self.reg_maps
                 .insert(entry, std::mem::take(&mut self.reg_map));
-            self.lower_closures(&mut closures);
+            self.lower_closures(&mut functions);
         }
 
         Ir {
             main,
             functions,
-            closures,
             basic_blocks: self.basic_blocks,
             reg_maps: self.reg_maps,
         }
     }
 
     fn lower_function(&mut self, function: ast::StmtId) {
-        let symbol = self.ast.stmts.value_binding(function);
-        let typ = self.tcx.symbol_types[&symbol];
-        let Typ::Fn(typ) = self.resolve_typ(typ) else {
-            unreachable!()
-        };
-        self.return_reg = self.new_reg_for_typ(typ.ret);
+        self.param_count = 0;
         match &self.ast.stmts[function] {
             ast::Stmt::Fn(f) => {
                 for &p in f.params.iter() {
                     self.lower_stmt(p);
                 }
-                self.lower_expr_into(self.return_reg, f.body);
+                let symbol = self.ast.stmts.value_binding(function);
+                let typ = self.tcx.symbol_types[&symbol];
+                let Typ::Fn(fn_ty) = self.tcx.types.shallow_resolve(typ).clone() else {
+                    unreachable!()
+                };
+                let reg = self.new_reg(fn_ty.ret, None);
+                self.lower_expr_into(Place::Reg(reg), f.body);
+                self.set_terminator(Terminator::Return(Some(Operand::Place(Place::Reg(reg)))));
             }
-            ast::Stmt::TupleStruct(..) => {
+            ast::Stmt::TupleStruct(tuple) => {
                 let symbol = self.ast.stmts.type_binding(function);
                 let typ = self.tcx.symbol_types[&symbol];
-                let properties = self.tcx.types.get_tuple_fields(typ);
-                let mut fields = Vec::with_capacity(properties.len());
-                let mut ref_map = BitVec::with_capacity(properties.len());
-                for &typ in properties.iter() {
-                    let reg = self.new_reg_for_typ(typ);
-                    self.push_stmt(Statement::Param { reg });
-                    fields.push(reg);
-                    ref_map.push(self.is_ref_typ(typ));
+                let Typ::NamedTuple(t) = self.tcx.types.shallow_resolve(typ).clone() else {
+                    unreachable!()
+                };
+                let dest = Place::Reg(self.new_reg(typ, None));
+                for (i, &typ) in t.fields.iter().enumerate() {
+                    let reg = self.new_reg(typ, Some(i as u32));
+                    self.store_value(
+                        dest.field(i as u16),
+                        RValue::reg(reg),
+                        self.ast.types.span(tuple.fields[i]),
+                    );
                 }
-                self.push_stmt(Statement::Assign {
-                    reg: self.return_reg,
-                    value: RValue::Struct { fields, ref_map },
-                });
+                self.set_terminator(Terminator::Return(Some(Operand::Place(dest))));
             }
             _ => unreachable!(),
         }
     }
 
-    fn lower_closures(&mut self, closures: &mut FxHashMap<ClosureId, BasicBlockId>) {
-        while let Some((closure_expr, closure_id)) = self.closure_worklist.pop_front() {
-            let entry = self.create_block();
-            closures.insert(closure_id, entry);
+    fn lower_closures(&mut self, functions: &mut FxHashMap<FunctionId, FunctionDef>) {
+        while let Some((expr, id)) = self.closure_worklist.pop_front() {
+            let entry = self.create_block("closure_entry");
+            let fn_typ = self.closure_fn_typ(self.tcx.expr_types[&expr]);
+            let name = self.interner.intern(&format!("closure_{id}"));
+            functions.insert(
+                id,
+                FunctionDef {
+                    entry,
+                    typ: fn_typ,
+                    name,
+                },
+            );
             self.current_block = entry;
-            self.lower_closure(closure_expr);
+            self.lower_closure(expr);
             self.reg_maps
                 .insert(entry, std::mem::take(&mut self.reg_map));
         }
@@ -145,62 +163,72 @@ impl<'a> Lowering<'a> {
 
     fn lower_closure(&mut self, closure: ast::ExprId) {
         let typ = self.tcx.expr_types[&closure];
-        let Typ::Fn(typ) = self.resolve_typ(typ) else {
-            unreachable!()
-        };
-        self.return_reg = self.new_reg_for_typ(typ.ret);
+        if let Typ::Closure(f) = self.tcx.types.shallow_resolve(typ).clone() {
+            let typ = self.closure_value_typ(typ);
+            let env_typ = match self.tcx.types.shallow_resolve(typ) {
+                Typ::Tuple(fields) => fields[1],
+                _ => unreachable!(),
+            };
+            let env_reg = self.new_reg(env_typ, Some(0));
+            let env = Place::Reg(env_reg).deref();
+            for (i, (symbol, _)) in f.captures.iter().enumerate() {
+                self.symbol_registers.insert(*symbol, env.field(i as u16));
+            }
+            self.param_count = 1;
+        } else {
+            self.param_count = 0;
+        }
+
         let ast::Expr::Closure(ref c) = self.ast.exprs[closure] else {
             unreachable!();
         };
         for param in c.params.iter() {
             self.lower_stmt(*param);
         }
-        if let Some(captures) = self.captures.closures.get(&closure).cloned() {
-            for symbol in captures {
-                let reg = self.new_reg(true);
-                self.push_stmt(Statement::Param { reg });
-                self.symbol_registers.insert(symbol, reg);
-            }
-        }
-        self.lower_expr_into(self.return_reg, c.body);
+        let body = self.lower_expr(c.body);
+        self.set_terminator(Terminator::Return(Some(body)));
     }
 
     fn lower_stmt(&mut self, stmt: ast::StmtId) {
+        let span = self.ast.stmts.span(stmt);
         match self.ast.stmts[stmt] {
             ast::Stmt::Let { init, .. } => {
-                let (mut reg, symbol) = self.new_reg_for_decl(stmt);
-                self.lower_expr_into(reg, init);
-                if self.is_captured(symbol) {
-                    reg = self.lower_into_cell(reg, symbol);
-                }
+                let symbol = self.ast.stmts.value_binding(stmt);
+                let typ = self.concrete_typ(self.tcx.symbol_types[&symbol]);
+                let reg = if self.tcx.captured_symbols.contains(&symbol) {
+                    let typ = self.tcx.types.reference(typ);
+                    let operand = self.lower_expr(init);
+                    let dest = self.new_reg(typ, None);
+                    self.store_value(Place::Reg(dest), RValue::HeapAlloc(operand), span);
+                    Place::Reg(dest)
+                } else {
+                    let reg = Place::Reg(self.new_reg(typ, None));
+                    self.lower_expr_into(reg.clone(), init);
+                    reg
+                };
                 self.symbol_registers.insert(symbol, reg);
             }
             ast::Stmt::Expr { expr, .. } => {
                 self.lower_expr(expr);
             }
             ast::Stmt::Param { .. } => {
-                let (mut reg, symbol) = self.new_reg_for_decl(stmt);
-                self.push_stmt(Statement::Param { reg });
-                if self.is_captured(symbol) {
-                    reg = self.lower_into_cell(reg, symbol);
+                let index = self.param_count;
+                self.param_count += 1;
+                let symbol = self.ast.stmts.value_binding(stmt);
+                let typ = self.tcx.symbol_types[&symbol];
+                let mut reg = self.new_reg(typ, Some(index));
+                let typ = self.tcx.symbol_types[&symbol];
+                if self.tcx.captured_symbols.contains(&symbol) {
+                    let typ = self.tcx.types.reference(typ);
+                    let dest = self.new_reg(typ, None);
+                    let operand = Operand::Place(Place::Reg(reg));
+                    self.store_value(Place::Reg(dest), RValue::HeapAlloc(operand), span);
+                    reg = dest;
                 }
-                self.symbol_registers.insert(symbol, reg);
+                self.symbol_registers.insert(symbol, Place::Reg(reg));
             }
             _ => {}
         }
-    }
-
-    fn lower_into_cell(&mut self, reg: RegId, symbol: SymbolId) -> RegId {
-        let is_ref = self.is_ref_typ(self.tcx.symbol_types[&symbol]);
-        let cell_reg = self.new_reg(true);
-        self.push_stmt(Statement::Assign {
-            reg: cell_reg,
-            value: RValue::Struct {
-                fields: vec![reg],
-                ref_map: BitVec::repeat(is_ref, 1),
-            },
-        });
-        cell_reg
     }
 
     fn lower_expr(&mut self, expr: ast::ExprId) -> Operand {
@@ -216,26 +244,36 @@ impl<'a> Lowering<'a> {
                     Operand::Constant(Constant::I64(x as i64))
                 }
             }
-            _ => {
-                let dest = self.new_reg_for_expr(expr);
-                self.lower_expr_into(dest, expr);
-                Operand::Reg(dest)
-            }
+            _ => Operand::Place(self.lower_place(expr)),
         }
     }
 
-    fn lower_expr_into(&mut self, dest: RegId, expr: ast::ExprId) {
-        crate::stack_safe(|| self.unsafe_lower_expr_into(dest, expr));
+    fn lower_expr_into(&mut self, dest: Place, expr: ast::ExprId) {
+        if let Some(&adjustment) = self.tcx.adjustments.get(&expr) {
+            let typ = self.concrete_typ(self.tcx.expr_types[&expr]);
+            let tmp = self.new_reg(typ, None);
+            crate::stack_safe(|| self.unsafe_lower_expr_into(Place::Reg(tmp), expr));
+            match adjustment {
+                Adjustment::Unsize { len } => {
+                    let span = self.ast.exprs.span(expr);
+                    self.store_value(dest.field(0), RValue::reg(tmp), span);
+                    self.store_constant(dest.field(1), Constant::U64(len as u64), span);
+                }
+            }
+        } else {
+            crate::stack_safe(|| self.unsafe_lower_expr_into(dest, expr));
+        }
     }
 
-    fn unsafe_lower_expr_into(&mut self, dest: RegId, expr: ast::ExprId) {
+    fn unsafe_lower_expr_into(&mut self, dest: Place, expr: ast::ExprId) {
+        let span = self.ast.exprs.span(expr);
         let typ = self.tcx.expr_types[&expr];
         match self.ast.exprs[expr] {
             ast::Expr::Bool(x) => {
-                self.store_constant(dest, Constant::Bool(x));
+                self.store_constant(dest, Constant::Bool(x), span);
             }
             ast::Expr::Number(x) => {
-                self.store_constant(dest, Constant::F64(x));
+                self.store_constant(dest, Constant::F64(x), span);
             }
             ast::Expr::Int(x) => {
                 let constant = if self.resolve_typ(typ) == Typ::U64 {
@@ -243,18 +281,18 @@ impl<'a> Lowering<'a> {
                 } else {
                     Constant::I64(x as i64)
                 };
-                self.store_constant(dest, constant);
+                self.store_constant(dest, constant, span);
             }
             ast::Expr::String(s) => {
-                self.store_value(dest, RValue::String(s));
+                self.store_value(dest, RValue::String(s), span);
             }
             ast::Expr::Or { lhs, rhs } => {
-                self.lower_expr_into(dest, lhs);
+                self.lower_expr_into(dest.clone(), lhs);
 
-                let merge_block = self.create_block();
-                let false_block = self.create_block();
+                let merge_block = self.create_block("or_next");
+                let false_block = self.create_block("or_rhs");
                 self.set_terminator(Terminator::Branch {
-                    cond: Operand::Reg(dest),
+                    cond: Operand::Place(dest.clone()),
                     then_block: merge_block,
                     else_block: false_block,
                 });
@@ -268,11 +306,11 @@ impl<'a> Lowering<'a> {
                 self.current_block = merge_block;
             }
             ast::Expr::And { lhs, rhs } => {
-                self.lower_expr_into(dest, lhs);
-                let merge_block = self.create_block();
-                let true_block = self.create_block();
+                self.lower_expr_into(dest.clone(), lhs);
+                let merge_block = self.create_block("and_next");
+                let true_block = self.create_block("and_rhs");
                 self.set_terminator(Terminator::Branch {
-                    cond: Operand::Reg(dest),
+                    cond: Operand::Place(dest.clone()),
                     then_block: true_block,
                     else_block: merge_block,
                 });
@@ -286,73 +324,29 @@ impl<'a> Lowering<'a> {
                 self.current_block = merge_block;
             }
             ast::Expr::Binary { lhs, op, rhs } => {
-                let lhs_typ = self.tcx.expr_types[&lhs];
-                let op = BinaryOp::from_ast(op, self.resolve_typ(lhs_typ));
+                let typ = self.concrete_typ(self.tcx.expr_types[&lhs]);
                 let lhs = self.lower_expr(lhs);
                 let rhs = self.lower_expr(rhs);
-                self.store_value(dest, RValue::Binary { op, lhs, rhs });
+                self.lower_binop(dest, op, typ, lhs, rhs, span)
             }
             ast::Expr::BinaryAssign { lhs, op, rhs } => {
-                let lhs_typ = self.tcx.expr_types[&lhs];
-                let op = BinaryOp::from_ast_assign(op, self.resolve_typ(lhs_typ));
+                let typ = self.concrete_typ(self.tcx.expr_types[&lhs]);
                 let place = self.lower_place(lhs);
                 let rhs = self.lower_expr(rhs);
-                match place {
-                    Place::Reg(lhs) => {
-                        self.store_value(
-                            lhs,
-                            RValue::Binary {
-                                op,
-                                lhs: Operand::Reg(lhs),
-                                rhs,
-                            },
-                        );
-                    }
-                    Place::Field(obj, index) => {
-                        let tmp = self.new_reg_for_typ(lhs_typ);
-                        self.push_stmt(Statement::Assign {
-                            reg: tmp,
-                            value: RValue::Field { base: obj, index },
-                        });
-                        self.push_stmt(Statement::Assign {
-                            reg: tmp,
-                            value: RValue::Binary {
-                                op,
-                                lhs: Operand::Reg(tmp),
-                                rhs,
-                            },
-                        });
-                        self.push_stmt(Statement::SetField {
-                            base: obj,
-                            index,
-                            value: Operand::Reg(tmp),
-                        });
-                    }
-                    Place::Index(array, index) => {
-                        let tmp = self.new_reg_for_typ(lhs_typ);
-                        self.push_stmt(Statement::Assign {
-                            reg: tmp,
-                            value: RValue::Index { base: array, index },
-                        });
-                        self.push_stmt(Statement::Assign {
-                            reg: tmp,
-                            value: RValue::Binary {
-                                op,
-                                lhs: Operand::Reg(tmp),
-                                rhs,
-                            },
-                        });
-                        self.push_stmt(Statement::SetIndex {
-                            base: array,
-                            index,
-                            value: Operand::Reg(tmp),
-                        });
-                    }
-                }
+                self.store_value(
+                    place.clone(),
+                    RValue::Binary {
+                        op,
+                        typ,
+                        lhs: Operand::Place(place),
+                        rhs,
+                    },
+                    span,
+                );
             }
             ast::Expr::Not(e) => {
                 let reg = self.lower_expr(e);
-                self.store_value(dest, RValue::Not(reg))
+                self.store_value(dest, RValue::Not(reg), span)
             }
             ast::Expr::Negate(e) => {
                 let reg = self.lower_expr(e);
@@ -361,7 +355,7 @@ impl<'a> Lowering<'a> {
                     Typ::I64 => RValue::I64Neg(reg),
                     _ => unreachable!(),
                 };
-                self.store_value(dest, value);
+                self.store_value(dest, value, span);
             }
             ast::Expr::Call { callee, ref args } => {
                 let symbol = self.ast.exprs.value_binding(callee);
@@ -373,8 +367,8 @@ impl<'a> Lowering<'a> {
                 }
 
                 if symbol == self.tcx.bcx.std.assert {
-                    let arg = self.lower_expr(args[0]);
-                    self.push_stmt(Statement::Assert(arg));
+                    let cond = self.lower_expr(args[0]);
+                    self.assert(cond);
                     return;
                 }
 
@@ -384,111 +378,65 @@ impl<'a> Lowering<'a> {
                 {
                     self.lower_struct_into(dest, args);
                 } else {
+                    let mut callee_typ = self.concrete_typ(self.tcx.expr_types[&callee]);
                     let callee = self.lower_expr(callee);
-                    let return_reg = self.new_reg_for_expr(expr);
-                    let regs: Vec<_> = args.iter().map(|arg| self.new_reg_for_expr(*arg)).collect();
-                    for i in 0..args.len() {
-                        self.lower_expr_into(regs[i], args[i]);
+                    let mut args = args.iter().map(|x| self.lower_expr(*x)).collect();
+                    match callee {
+                        Operand::Constant(Constant::Function(f)) => {
+                            self.store_value(dest, RValue::CallDirect { function: f, args }, span)
+                        }
+                        Operand::Constant(..) => unreachable!(),
+                        Operand::Place(mut callee) => {
+                            // Check if it is a closure
+                            if let Typ::Tuple(fields) = self.tcx.types.shallow_resolve(callee_typ) {
+                                args.insert(0, Operand::Place(callee.field(1)));
+                                callee = callee.field(0);
+                                callee_typ = fields[0];
+                            }
+                            self.store_value(
+                                dest,
+                                RValue::Call {
+                                    callee: Operand::Place(callee),
+                                    callee_typ,
+                                    args,
+                                },
+                                span,
+                            )
+                        }
                     }
-                    self.push_stmt(Statement::Call {
-                        callee,
-                        return_reg,
-                        args: regs,
-                    });
-                    self.store_value(dest, RValue::Use(Operand::Reg(return_reg)))
                 }
             }
             ast::Expr::Array(ref values) => {
-                let Typ::Array(el_typ) = self.resolve_typ(typ) else {
-                    unreachable!()
-                };
-                let regs: Vec<_> = values
-                    .iter()
-                    .map(|arg| self.new_reg_for_expr(*arg))
-                    .collect();
                 for i in 0..values.len() {
-                    self.lower_expr_into(regs[i], values[i]);
+                    let index = Operand::Constant(Constant::U64(i as u64));
+                    self.lower_expr_into(dest.index(index), values[i]);
                 }
-                let is_ref = self.is_ref_typ(el_typ);
-                self.store_value(
-                    dest,
-                    RValue::Array {
-                        elements: regs,
-                        is_ref,
-                    },
-                )
             }
             ast::Expr::Tuple(ref fields) => {
                 self.lower_struct_into(dest, fields);
             }
-            ast::Expr::ArrayRepeat { expr, count } => {
-                let value = self.lower_expr(expr);
-                let count = self.lower_expr(count);
-                let is_ref = self.has_ref_typ(expr);
-                self.store_value(
-                    dest,
-                    RValue::ArrayRepeat {
-                        value,
-                        count,
-                        is_ref,
-                    },
-                )
+            ast::Expr::ArrayRepeat { expr, len } => {
+                self.lower_array_repeat(dest, expr, len, span);
             }
             ast::Expr::Struct(ref s) => {
                 let symbol = self.ast.exprs.value_binding(expr);
                 let struct_typ = self.tcx.symbol_types[&symbol];
-                let properties: Vec<_> =
-                    self.tcx.types.get_struct_field_names(struct_typ).collect();
-                let regs: Vec<_> = properties
-                    .iter()
-                    .map(|name| self.new_reg_for_expr(s.fields[name]))
-                    .collect();
-                let mut ref_map = BitVec::with_capacity(properties.len());
-                for (i, name) in properties.iter().enumerate() {
+                let Typ::NamedStruct(t) = self.tcx.types.shallow_resolve(struct_typ).clone() else {
+                    unreachable!();
+                };
+                for (i, name) in t.fields.keys().enumerate() {
                     let field = s.fields[name];
-                    self.lower_expr_into(regs[i], field);
-                    ref_map.push(self.has_ref_typ(field));
-                }
-                self.store_value(
-                    dest,
-                    RValue::Struct {
-                        fields: regs,
-                        ref_map,
-                    },
-                )
-            }
-            ast::Expr::StructField { obj, name } => {
-                let obj_typ = self.tcx.expr_types[&obj];
-                let reg = self.lower_expr(obj);
-                match self.resolve_typ(obj_typ) {
-                    Typ::Named(..) => {
-                        let index = self
-                            .tcx
-                            .types
-                            .get_struct_field_index(obj_typ, name)
-                            .unwrap();
-                        self.store_value(
-                            dest,
-                            RValue::Field {
-                                base: reg,
-                                index: index as u16,
-                            },
-                        );
-                    }
-                    Typ::Array(..) => {
-                        self.store_value(dest, RValue::ArrayLength { array: reg });
-                    }
-                    _ => unreachable!(),
+                    self.lower_expr_into(dest.field(i as u16), field);
                 }
             }
-            ast::Expr::TupleField { obj, index } => {
-                let reg = self.lower_expr(obj);
-                self.store_value(dest, RValue::Field { base: reg, index });
-            }
-            ast::Expr::ArrayIndex { array, index } => {
-                let array = self.lower_expr(array);
-                let index = self.lower_expr(index);
-                self.store_value(dest, RValue::Index { base: array, index });
+            ast::Expr::Alloc(e) => {
+                let typ = dest.typ(self.tcx, &self.reg_map);
+                if let Typ::DynArray(..) = self.resolve_typ(typ) {
+                    self.lower_expr_into(dest, e);
+                } else {
+                    let operand = self.lower_expr(e);
+                    self.store_value(dest, RValue::HeapAlloc(operand), span);
+                }
             }
             ast::Expr::Block { ref stmts, expr } => {
                 for &stmt in stmts {
@@ -496,13 +444,7 @@ impl<'a> Lowering<'a> {
                 }
                 if let Some(expr) = expr {
                     self.lower_expr_into(dest, expr)
-                } else {
-                    self.store_constant(dest, Constant::Unit);
                 }
-            }
-            ast::Expr::Variable { .. } => {
-                let operand = self.lower_variable(expr, typ);
-                self.store_value(dest, RValue::Use(operand));
             }
             ast::Expr::If {
                 cond,
@@ -511,9 +453,9 @@ impl<'a> Lowering<'a> {
             } => {
                 let cond = self.lower_expr(cond);
 
-                let then_block = self.create_block();
-                let else_block = else_clause.map(|_| self.create_block());
-                let merge_block = self.create_block();
+                let then_block = self.create_block("if_then");
+                let else_block = else_clause.map(|_| self.create_block("if_else"));
+                let merge_block = self.create_block("if_next");
 
                 self.set_terminator(Terminator::Branch {
                     cond,
@@ -522,7 +464,7 @@ impl<'a> Lowering<'a> {
                 });
 
                 self.current_block = then_block;
-                self.lower_expr_into(dest, then_clause);
+                self.lower_expr_into(dest.clone(), then_clause);
                 self.set_terminator(Terminator::Jump {
                     target: merge_block,
                 });
@@ -541,30 +483,12 @@ impl<'a> Lowering<'a> {
             }
             ast::Expr::Assign { lhs, rhs } => {
                 let place = self.lower_place(lhs);
-                match place {
-                    Place::Reg(reg) => self.lower_expr_into(reg, rhs),
-                    Place::Field(obj, index) => {
-                        let value = self.lower_expr(rhs);
-                        self.push_stmt(Statement::SetField {
-                            base: obj,
-                            index,
-                            value,
-                        });
-                    }
-                    Place::Index(array, index) => {
-                        let value = self.lower_expr(rhs);
-                        self.push_stmt(Statement::SetIndex {
-                            base: array,
-                            index,
-                            value,
-                        });
-                    }
-                }
+                self.lower_expr_into(place, rhs);
             }
             ast::Expr::While { cond, body } => {
-                let body_block = self.create_block();
-                let cond_block = self.create_block();
-                let merge_block = self.create_block();
+                let body_block = self.create_block("while_body");
+                let cond_block = self.create_block("while_cond");
+                let merge_block = self.create_block("while_next");
 
                 let cond_reg = self.lower_expr(cond);
                 self.set_terminator(Terminator::Branch {
@@ -599,9 +523,9 @@ impl<'a> Lowering<'a> {
                     self.lower_stmt(init);
                 }
 
-                let body_block = self.create_block();
-                let incr_block = self.create_block();
-                let merge_block = self.create_block();
+                let body_block = self.create_block("for_body");
+                let incr_block = self.create_block("for_incr");
+                let merge_block = self.create_block("for_next");
 
                 if let Some(cond) = cond {
                     let cond = self.lower_expr(cond);
@@ -642,7 +566,7 @@ impl<'a> Lowering<'a> {
                 self.set_terminator(Terminator::Jump {
                     target: context.break_target,
                 });
-                self.current_block = self.create_block();
+                self.current_block = self.create_block("break_next");
             }
             ast::Expr::Continue => {
                 let context = *self.loop_contexts.last().unwrap();
@@ -650,51 +574,55 @@ impl<'a> Lowering<'a> {
                     target: context.continue_target,
                 });
 
-                self.current_block = self.create_block();
+                self.current_block = self.create_block("continue_next");
             }
             ast::Expr::Return(expr) => {
-                if let Some(expr) = expr {
-                    self.lower_expr_into(self.return_reg, expr);
-                }
-                self.set_terminator(Terminator::Return);
-                self.current_block = self.create_block();
+                let expr = expr.map(|expr| self.lower_expr(expr));
+                self.set_terminator(Terminator::Return(expr));
+                self.current_block = self.create_block("return_next");
             }
-            ast::Expr::Unit => {
-                self.store_constant(dest, Constant::Unit);
-            }
+            ast::Expr::Unit => {}
             ast::Expr::Closure(..) => {
-                let closure_id = self.next_closure_id;
-                self.next_closure_id += 1;
-                self.closure_worklist.push_back((expr, closure_id));
+                let function_id = self.fn_registry.create_closure(self.tcx, self.interner);
+                self.closure_worklist.push_back((expr, function_id));
 
-                let Some(captures) = self.captures.closures.get(&expr).cloned() else {
-                    self.store_constant(dest, Constant::Closure(closure_id));
-                    return;
+                let typ = self.tcx.expr_types[&expr];
+                match self.tcx.types.shallow_resolve(typ).clone() {
+                    Typ::Closure(f) => {
+                        let typ = self.closure_value_typ(typ);
+                        let env_typ = match self.tcx.types.shallow_resolve(typ) {
+                            Typ::Tuple(fields) => fields[1],
+                            _ => unreachable!(),
+                        };
+                        let env_typ = match self.tcx.types.shallow_resolve(env_typ) {
+                            Typ::Ref(t) => *t,
+                            _ => unreachable!(),
+                        };
+                        let env = self.new_reg(env_typ, None);
+                        for (i, (symbol, _)) in f.captures.iter().enumerate() {
+                            let place = self.symbol_registers[symbol].clone();
+                            self.store_value(
+                                Place::Reg(env).field(i as u16),
+                                RValue::place(place),
+                                span,
+                            );
+                        }
+                        self.store_constant(dest.field(0), Constant::Function(function_id), span);
+                        self.store_value(
+                            dest.field(1),
+                            RValue::HeapAlloc(Operand::Place(Place::Reg(env))),
+                            span,
+                        );
+                    }
+                    Typ::Fn(..) => self.store_constant(dest, Constant::Function(function_id), span),
+                    _ => unreachable!(),
                 };
-
-                let closure = self.new_reg(false);
-                let captures = captures
-                    .into_iter()
-                    .map(|symbol| {
-                        let capture_reg = self.symbol_registers[&symbol];
-                        let reg = self.new_reg(true);
-                        self.push_stmt(Statement::Assign {
-                            reg,
-                            value: RValue::Use(Operand::Reg(capture_reg)),
-                        });
-                        reg
-                    })
-                    .collect();
-                self.push_stmt(Statement::Assign {
-                    reg: dest,
-                    value: RValue::Closure {
-                        closure_id,
-                        closure,
-                        captures,
-                    },
-                });
             }
             ast::Expr::Error => unreachable!(),
+            _ => {
+                let place = self.lower_place(expr);
+                self.store_value(dest, RValue::place(place), span);
+            }
         }
     }
 
@@ -703,19 +631,11 @@ impl<'a> Lowering<'a> {
         let symbol = &self.tcx.bcx.symbols[symbol_id];
         match symbol.kind {
             SymbolKind::Let | SymbolKind::Param => {
-                let reg = self.symbol_registers[&symbol_id];
-                if self.is_captured(symbol_id) {
-                    let dest = self.new_reg_for_typ(typ);
-                    self.store_value(
-                        dest,
-                        RValue::Field {
-                            base: Operand::Reg(reg),
-                            index: 0,
-                        },
-                    );
-                    Operand::Reg(dest)
+                let place = self.symbol_registers[&symbol_id].clone();
+                if self.tcx.captured_symbols.contains(&symbol_id) {
+                    Operand::Place(place.deref())
                 } else {
-                    Operand::Reg(reg)
+                    Operand::Place(place)
                 }
             }
             SymbolKind::Fn => {
@@ -732,78 +652,147 @@ impl<'a> Lowering<'a> {
     }
 
     fn lower_place(&mut self, expr: ast::ExprId) -> Place {
+        let span = self.ast.exprs.span(expr);
         match self.ast.exprs[expr] {
             ast::Expr::Variable { .. } => {
-                let symbol = self.ast.exprs.value_binding(expr);
-                let reg = self.symbol_registers[&symbol];
-                if self.is_captured(symbol) {
-                    Place::Field(Operand::Reg(reg), 0)
-                } else {
-                    Place::Reg(reg)
+                let typ = self.tcx.expr_types[&expr];
+                match self.lower_variable(expr, typ) {
+                    Operand::Constant(constant) => {
+                        let tmp = self.new_reg_for_expr(expr);
+                        self.store_constant(Place::Reg(tmp), constant, span);
+                        Place::Reg(tmp)
+                    }
+                    Operand::Place(place) => place,
                 }
             }
             ast::Expr::TupleField { obj, index } => {
-                let obj = self.lower_expr(obj);
-                Place::Field(obj, index)
+                let mut typ = self.concrete_typ(self.tcx.expr_types[&obj]);
+                let mut obj = self.lower_place(obj);
+                while let &Typ::Ref(t) = self.tcx.types.shallow_resolve(typ) {
+                    typ = t;
+                    obj = obj.deref();
+                }
+                obj.field(index)
             }
             ast::Expr::StructField { obj, name } => {
-                let typ = self.tcx.expr_types[&obj];
-                let index = self.tcx.types.get_struct_field_index(typ, name).unwrap() as u16;
-                let obj = self.lower_expr(obj);
-                Place::Field(obj, index)
+                let mut typ = self.concrete_typ(self.tcx.expr_types[&obj]);
+                let mut obj = self.lower_place(obj);
+                while let &Typ::Ref(t) = self.tcx.types.shallow_resolve(typ) {
+                    typ = t;
+                    obj = obj.deref();
+                }
+                match self.tcx.types.shallow_resolve(typ) {
+                    Typ::NamedStruct(t) => {
+                        let index = t.fields.get_index_of(&name).unwrap() as u16;
+                        obj.field(index)
+                    }
+                    &Typ::Array(.., len) => {
+                        let reg = self.new_reg(self.tcx.types.u64, None);
+                        self.store_constant(Place::Reg(reg), Constant::U64(len as u64), span);
+                        Place::Reg(reg)
+                    }
+                    Typ::DynArray(..) => obj.field(1),
+                    _ => {
+                        unreachable!();
+                    }
+                }
             }
             ast::Expr::ArrayIndex { array, index } => {
-                let array = self.lower_expr(array);
+                let mut typ = self.concrete_typ(self.tcx.expr_types[&array]);
+                let mut arr = self.lower_place(array);
+                while let &Typ::Ref(t) = self.tcx.types.shallow_resolve(typ) {
+                    typ = t;
+                    arr = arr.deref();
+                }
                 let index = self.lower_expr(index);
-                Place::Index(array, index)
+                self.check_bounds(&arr, typ, &index, span);
+                let arr = match self.tcx.types.shallow_resolve(typ) {
+                    &Typ::Array(..) => arr,
+                    Typ::DynArray(..) => arr.field(0),
+                    _ => unreachable!(),
+                };
+                arr.index(index)
             }
-            _ => unreachable!(),
+            ast::Expr::Deref(e) => {
+                let typ = self.tcx.expr_types[&e];
+                let tmp = Place::Reg(self.new_reg(typ, None));
+                self.lower_expr_into(tmp.clone(), e);
+                tmp.deref()
+            }
+            _ => {
+                let tmp = self.new_reg_for_expr(expr);
+                self.lower_expr_into(Place::Reg(tmp), expr);
+                Place::Reg(tmp)
+            }
         }
     }
 
-    fn lower_struct_into(&mut self, dest: RegId, fields: &[ast::ExprId]) {
-        let regs: Vec<_> = fields
-            .iter()
-            .map(|arg| self.new_reg_for_expr(*arg))
-            .collect();
-        let mut ref_map = BitVec::with_capacity(fields.len());
+    fn lower_struct_into(&mut self, dest: Place, fields: &[ast::ExprId]) {
         for i in 0..fields.len() {
-            self.lower_expr_into(regs[i], fields[i]);
-            ref_map.push(self.has_ref_typ(fields[i]));
+            self.lower_expr_into(dest.field(i as u16), fields[i]);
         }
+    }
+
+    fn check_bounds(&mut self, arr: &Place, typ: TypId, index: &Operand, span: Span) {
+        let len = match self.tcx.types.shallow_resolve(typ) {
+            &Typ::Array(.., len) => Operand::Constant(Constant::U64(len as u64)),
+            Typ::DynArray(..) => Operand::Place(arr.field(1)),
+            _ => unreachable!(),
+        };
+        let cond = self.new_reg(self.tcx.types.bool, None);
         self.store_value(
-            dest,
-            RValue::Struct {
-                fields: regs,
-                ref_map,
+            Place::Reg(cond),
+            RValue::Binary {
+                op: BinaryOp::Less,
+                typ: self.tcx.types.u64,
+                lhs: index.clone(),
+                rhs: len,
             },
-        )
+            span,
+        );
+        self.assert(Operand::Place(Place::Reg(cond)));
     }
 
-    fn is_captured(&self, symbol: SymbolId) -> bool {
-        self.captures.all.contains(&symbol)
+    fn assert_ne(&mut self, value: &Operand, constant: Constant, typ: TypId, span: Span) {
+        let cond = self.new_reg(self.tcx.types.bool, None);
+        self.store_value(
+            Place::Reg(cond),
+            RValue::Binary {
+                op: BinaryOp::NotEqual,
+                typ,
+                lhs: Operand::Constant(constant),
+                rhs: value.clone(),
+            },
+            span,
+        );
+        self.assert(Operand::Place(Place::Reg(cond)));
     }
 
-    fn has_ref_typ(&mut self, expr: ast::ExprId) -> bool {
-        self.is_ref_typ(self.tcx.expr_types[&expr])
+    fn assert(&mut self, cond: Operand) {
+        let next_block = self.create_block("assert_next");
+        let panic_block = self.create_block("panic");
+        self.set_terminator(Terminator::Branch {
+            cond,
+            then_block: next_block,
+            else_block: panic_block,
+        });
+
+        self.current_block = panic_block;
+        self.push_stmt(Statement::Panic);
+        self.set_terminator(Terminator::Diverging);
+        self.current_block = next_block;
     }
 
-    fn is_ref_typ(&mut self, typ: TypId) -> bool {
-        match self.resolve_typ(typ) {
-            Typ::Unit | Typ::Bool | Typ::F64 | Typ::I64 | Typ::U64 | Typ::Fn(..) | Typ::Never => {
-                false
-            }
-            Typ::String | Typ::Named(..) | Typ::Tuple(..) | Typ::Array(..) => true,
-            Typ::Unknown(..) | Typ::TypeParam(..) => unreachable!(),
-        }
+    fn store_constant(&mut self, dest: Place, constant: Constant, span: Span) {
+        self.store_value(dest, RValue::Use(Operand::Constant(constant)), span);
     }
 
-    fn store_constant(&mut self, dest: RegId, value: Constant) {
-        self.store_value(dest, RValue::Use(Operand::Constant(value)));
-    }
-
-    fn store_value(&mut self, dest: RegId, value: RValue) {
-        self.push_stmt(Statement::Assign { reg: dest, value });
+    fn store_value(&mut self, dest: Place, value: RValue, span: Span) {
+        self.push_stmt(Statement::Assign {
+            place: dest,
+            value,
+            span,
+        });
     }
 
     fn set_terminator(&mut self, terminator: Terminator) {
@@ -813,33 +802,23 @@ impl<'a> Lowering<'a> {
         self.basic_blocks[self.current_block].terminator = terminator;
     }
 
-    fn create_block(&mut self) -> BasicBlockId {
+    fn create_block(&mut self, name: &'static str) -> BasicBlockId {
         self.basic_blocks.alloc(BasicBlock {
+            name,
             statements: Vec::new(),
-            terminator: Terminator::Return,
+            terminator: Terminator::Return(None),
         })
-    }
-
-    fn new_reg_for_decl(&mut self, stmt: ast::StmtId) -> (RegId, SymbolId) {
-        let symbol = self.ast.stmts.value_binding(stmt);
-        let typ = self.tcx.symbol_types[&symbol];
-        let reg = self.new_reg_for_typ(typ);
-        (reg, symbol)
     }
 
     fn new_reg_for_expr(&mut self, expr: ast::ExprId) -> RegId {
         let typ = self.tcx.expr_types[&expr];
-        self.new_reg_for_typ(typ)
+        self.new_reg(typ, None)
     }
 
-    fn new_reg_for_typ(&mut self, typ: TypId) -> RegId {
-        let is_ref = self.is_ref_typ(typ);
-        self.new_reg(is_ref)
-    }
-
-    fn new_reg(&mut self, is_ref: bool) -> RegId {
+    fn new_reg(&mut self, typ: TypId, param: Option<u32>) -> RegId {
+        let typ = self.concrete_typ(typ);
         let reg = self.reg_map.len() as RegId;
-        self.reg_map.push(is_ref);
+        self.reg_map.push(Reg { typ, param });
         reg
     }
 
@@ -865,18 +844,360 @@ impl<'a> Lowering<'a> {
     }
 
     fn concrete_typ(&mut self, typ: TypId) -> TypId {
+        let typ = self.closure_value_typ(typ);
         if self.subst.is_empty() {
             typ
         } else {
             self.tcx.types.substitute(typ, &self.subst)
         }
     }
+
+    fn closure_fn_typ(&mut self, typ: TypId) -> TypId {
+        let Typ::Closure(f) = self.tcx.types.shallow_resolve(typ).clone() else {
+            return typ;
+        };
+        let mut params = f.sig.params;
+        let fields = f
+            .captures
+            .iter()
+            .map(|(_, t)| {
+                let t = self.closure_value_typ(*t);
+                self.tcx.types.reference(t)
+            })
+            .collect();
+        let env = self.tcx.types.tuple(fields);
+        let env = self.tcx.types.reference(env);
+        params = [env]
+            .into_iter()
+            .chain(params.iter().map(|t| self.closure_value_typ(*t)))
+            .collect();
+        let ret = self.closure_value_typ(f.sig.ret);
+        let fn_typ = self.tcx.types.function([].into(), params, ret);
+        self.concrete_typ(fn_typ)
+    }
+
+    fn closure_value_typ(&mut self, typ: TypId) -> TypId {
+        let Typ::Closure(..) = self.tcx.types.shallow_resolve(typ) else {
+            return typ;
+        };
+        let fn_typ = self.closure_fn_typ(typ);
+        let env_typ = match self.tcx.types.shallow_resolve(fn_typ) {
+            Typ::Fn(f) => f.params[0],
+            _ => unreachable!(),
+        };
+        let tuple_typ = self.tcx.types.tuple([fn_typ, env_typ].into());
+        self.concrete_typ(tuple_typ)
+    }
+
+    fn lower_binop(
+        &mut self,
+        dest: Place,
+        op: BinaryOp,
+        typ: TypId,
+        lhs: Operand,
+        rhs: Operand,
+        span: Span,
+    ) {
+        match self.tcx.types.shallow_resolve(typ).clone() {
+            Typ::I64 => {
+                if op == BinaryOp::Div {
+                    self.assert_ne(&rhs, Constant::I64(0), self.tcx.types.i64, span)
+                }
+                self.store_value(dest, RValue::Binary { op, typ, lhs, rhs }, span);
+            }
+            Typ::U64 => {
+                if op == BinaryOp::Div {
+                    self.assert_ne(&rhs, Constant::U64(0), self.tcx.types.u64, span)
+                }
+                self.store_value(dest, RValue::Binary { op, typ, lhs, rhs }, span);
+            }
+            Typ::Unit | Typ::Never | Typ::Closure(..) => {
+                self.store_constant(dest, Constant::Bool(op == BinaryOp::Equal), span)
+            }
+            Typ::F64 | Typ::Bool => {
+                self.store_value(dest, RValue::Binary { op, typ, lhs, rhs }, span)
+            }
+            Typ::Ref(t) => {
+                let lhs = lhs.into_place().deref();
+                let rhs = rhs.into_place().deref();
+                self.lower_binop(dest, op, t, Operand::Place(lhs), Operand::Place(rhs), span);
+            }
+            Typ::Array(t, len) => {
+                self.lower_binop_array(
+                    dest,
+                    op,
+                    lhs,
+                    rhs,
+                    t,
+                    Operand::Constant(Constant::U64(len as u64)),
+                    span,
+                );
+            }
+            Typ::DynArray(t) => {
+                self.lower_binop_dyn_array(dest, op, lhs, rhs, t, span);
+            }
+            Typ::Tuple(ref fields) => {
+                self.lower_binop_struct(dest, op, lhs, rhs, fields.iter().copied(), span);
+            }
+            Typ::NamedTuple(ref t) => {
+                self.lower_binop_struct(dest, op, lhs, rhs, t.fields.iter().copied(), span);
+            }
+            Typ::NamedStruct(ref t) => {
+                self.lower_binop_struct(dest, op, lhs, rhs, t.fields.values().copied(), span);
+            }
+            Typ::String => {
+                self.store_value(dest.clone(), RValue::StrEq { lhs, rhs }, span);
+                if op == BinaryOp::NotEqual {
+                    self.store_value(dest.clone(), RValue::Not(Operand::Place(dest)), span);
+                }
+            }
+            Typ::Fn(..) => {
+                self.store_value(dest.clone(), RValue::PtrEq { lhs, rhs }, span);
+                if op == BinaryOp::NotEqual {
+                    self.store_value(dest.clone(), RValue::Not(Operand::Place(dest)), span);
+                }
+            }
+            Typ::Unknown(..) | Typ::TypeParam(..) => unreachable!(),
+        }
+    }
+
+    fn lower_binop_dyn_array(
+        &mut self,
+        dest: Place,
+        op: BinaryOp,
+        lhs: Operand,
+        rhs: Operand,
+        typ: TypId,
+        span: Span,
+    ) {
+        let lhs = lhs.into_place();
+        let rhs = rhs.into_place();
+        let lhs_len = Operand::Place(lhs.field(1));
+        let rhs_len = Operand::Place(rhs.field(1));
+        let check = self.new_reg(self.tcx.types.bool, None);
+        self.store_value(
+            dest.clone(),
+            RValue::Binary {
+                op,
+                typ: self.tcx.types.u64,
+                lhs: lhs_len.clone(),
+                rhs: rhs_len,
+            },
+            span,
+        );
+        let next_block = self.create_block("array_len_cmp_next");
+        let true_block = self.create_block("array_len_cmp_true");
+        self.set_terminator(Terminator::Branch {
+            cond: Operand::Place(Place::Reg(check)),
+            then_block: true_block,
+            else_block: next_block,
+        });
+        self.current_block = true_block;
+        let lhs_ptr = Operand::Place(lhs.field(0).deref());
+        let rhs_ptr = Operand::Place(rhs.field(0).deref());
+        self.lower_binop_array(dest, op, lhs_ptr, rhs_ptr, typ, lhs_len, span);
+        self.set_terminator(Terminator::Jump { target: next_block });
+        self.current_block = next_block;
+    }
+
+    fn lower_binop_array(
+        &mut self,
+        dest: Place,
+        op: BinaryOp,
+        lhs: Operand,
+        rhs: Operand,
+        element: TypId,
+        len: Operand,
+        span: Span,
+    ) {
+        let lhs = lhs.into_place();
+        let rhs = rhs.into_place();
+        self.store_value(
+            dest.clone(),
+            RValue::Use(Operand::Constant(Constant::Bool(op == BinaryOp::Equal))),
+            span,
+        );
+        let i = self.new_reg(self.tcx.types.u64, None);
+        let check = self.new_reg(self.tcx.types.bool, None);
+        self.store_constant(Place::Reg(i), Constant::U64(0), span);
+        self.store_value(
+            Place::Reg(check),
+            RValue::Binary {
+                op: BinaryOp::Less,
+                typ: self.tcx.types.u64,
+                lhs: Operand::Place(Place::Reg(i)),
+                rhs: len.clone(),
+            },
+            span,
+        );
+
+        let loop_block = self.create_block("array_eq_body");
+        let next_block = self.create_block("array_eq_next");
+        self.set_terminator(Terminator::Branch {
+            cond: Operand::Place(Place::Reg(check)),
+            then_block: loop_block,
+            else_block: next_block,
+        });
+
+        self.current_block = loop_block;
+        let lhs = Operand::Place(lhs.index(Operand::Place(Place::Reg(i))));
+        let rhs = Operand::Place(rhs.index(Operand::Place(Place::Reg(i))));
+        self.lower_binop(dest.clone(), op, element, lhs, rhs, span);
+        let incr_block = self.create_block("array_eq_incr");
+        self.set_terminator(Terminator::Branch {
+            cond: Operand::Place(dest),
+            then_block: incr_block,
+            else_block: next_block,
+        });
+        self.current_block = incr_block;
+        self.store_value(
+            Place::Reg(i),
+            RValue::Binary {
+                op: BinaryOp::Add,
+                typ: self.tcx.types.u64,
+                lhs: Operand::Place(Place::Reg(i)),
+                rhs: Operand::Constant(Constant::U64(1)),
+            },
+            span,
+        );
+        self.store_value(
+            Place::Reg(check),
+            RValue::Binary {
+                op: BinaryOp::Less,
+                typ: self.tcx.types.u64,
+                lhs: Operand::Place(Place::Reg(i)),
+                rhs: len,
+            },
+            span,
+        );
+        self.set_terminator(Terminator::Branch {
+            cond: Operand::Place(Place::Reg(check)),
+            then_block: loop_block,
+            else_block: next_block,
+        });
+        self.current_block = next_block;
+    }
+
+    fn lower_array_repeat(&mut self, dest: Place, expr: ast::ExprId, len: ast::ExprId, span: Span) {
+        let value = self.lower_expr(expr);
+        let len = self.lower_expr(len);
+
+        let typ = dest.typ(self.tcx, &self.reg_map);
+        let data = match self.resolve_typ(typ) {
+            Typ::DynArray(element) => {
+                self.store_value(
+                    dest.field(0),
+                    RValue::HeapAllocArray {
+                        element,
+                        len: len.clone(),
+                    },
+                    span,
+                );
+                self.store_value(dest.field(1), RValue::Use(len.clone()), span);
+                dest.field(0)
+            }
+            _ => dest,
+        };
+
+        let i = self.new_reg(self.tcx.types.u64, None);
+        let check = self.new_reg(self.tcx.types.bool, None);
+        self.store_constant(Place::Reg(i), Constant::U64(0), span);
+        self.store_value(
+            Place::Reg(check),
+            RValue::Binary {
+                op: BinaryOp::Less,
+                typ: self.tcx.types.u64,
+                lhs: Operand::Place(Place::Reg(i)),
+                rhs: len.clone(),
+            },
+            span,
+        );
+
+        let loop_block = self.create_block("array_repeat_body");
+        let next_block = self.create_block("array_repeat_next");
+        self.set_terminator(Terminator::Branch {
+            cond: Operand::Place(Place::Reg(check)),
+            then_block: loop_block,
+            else_block: next_block,
+        });
+
+        self.current_block = loop_block;
+        self.store_value(
+            data.index(Operand::Place(Place::Reg(i))),
+            RValue::Use(value),
+            span,
+        );
+        self.store_value(
+            Place::Reg(i),
+            RValue::Binary {
+                op: BinaryOp::Add,
+                typ: self.tcx.types.u64,
+                lhs: Operand::Place(Place::Reg(i)),
+                rhs: Operand::Constant(Constant::U64(1)),
+            },
+            span,
+        );
+
+        self.store_value(
+            Place::Reg(check),
+            RValue::Binary {
+                op: BinaryOp::Less,
+                typ: self.tcx.types.u64,
+                lhs: Operand::Place(Place::Reg(i)),
+                rhs: len,
+            },
+            span,
+        );
+        self.set_terminator(Terminator::Branch {
+            cond: Operand::Place(Place::Reg(check)),
+            then_block: loop_block,
+            else_block: next_block,
+        });
+        self.current_block = next_block;
+    }
+
+    fn lower_binop_struct(
+        &mut self,
+        dest: Place,
+        op: BinaryOp,
+        lhs: Operand,
+        rhs: Operand,
+        fields: impl Iterator<Item = TypId>,
+        span: Span,
+    ) {
+        let lhs = lhs.into_place();
+        let rhs = rhs.into_place();
+        self.store_value(
+            dest.clone(),
+            RValue::Use(Operand::Constant(Constant::Bool(op == BinaryOp::Equal))),
+            span,
+        );
+        let next_block = self.create_block("struct_eq_next");
+        for (i, typ) in fields.enumerate() {
+            let lhs = Operand::Place(lhs.field(i as u16));
+            let rhs = Operand::Place(rhs.field(i as u16));
+            self.lower_binop(dest.clone(), op, typ, lhs, rhs, span);
+            let then_block = self.create_block("struct_eq_body");
+            self.set_terminator(Terminator::Branch {
+                cond: Operand::Place(dest.clone()),
+                then_block,
+                else_block: next_block,
+            });
+            self.current_block = then_block;
+        }
+        self.set_terminator(Terminator::Jump { target: next_block });
+        self.current_block = next_block;
+    }
 }
 
 pub type BasicBlockId = Id<BasicBlock>;
 pub type RegId = u32;
 pub type FunctionId = u32;
-pub type ClosureId = u32;
+
+pub struct Reg {
+    pub typ: TypId,
+    pub param: Option<u32>,
+}
 
 #[derive(PartialEq, Eq, Hash)]
 struct InstanceKey {
@@ -941,54 +1262,111 @@ impl FnRegistry {
         self.map.insert(key, id);
         id
     }
+
+    fn create_closure(&mut self, tcx: &mut TyCtxt, interner: &mut StrInterner) -> FunctionId {
+        let id = self.vec.len() as FunctionId;
+        let name = format!("closure_{id}");
+        let symbol = tcx.bcx.symbols.alloc(Symbol {
+            name: interner.intern(&name),
+            kind: SymbolKind::Closure,
+            declaration: ast::StmtId::MAX,
+        });
+        self.vec.push((symbol, Default::default()));
+        let key = InstanceKey {
+            symbol,
+            type_params: Vec::new(),
+        };
+        self.map.insert(key, id);
+        id
+    }
 }
 
 pub struct Ir {
     pub main: BasicBlockId,
-    pub functions: FxHashMap<FunctionId, BasicBlockId>,
-    pub closures: FxHashMap<ClosureId, BasicBlockId>,
+    pub functions: FxHashMap<FunctionId, FunctionDef>,
     pub basic_blocks: Arena<BasicBlock>,
-    pub reg_maps: FxHashMap<BasicBlockId, BitVec>,
+    pub reg_maps: FxHashMap<BasicBlockId, Vec<Reg>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FunctionDef {
+    pub name: StrId,
+    pub typ: TypId,
+    pub entry: BasicBlockId,
 }
 
 pub struct BasicBlock {
+    pub name: &'static str,
     pub statements: Vec<Statement>,
     pub terminator: Terminator,
 }
 
-#[derive(Clone, Copy)]
-enum Place {
+#[derive(Debug, Clone)]
+pub enum Place {
     Reg(RegId),
-    Field(Operand, u16),
-    Index(Operand, Operand),
+    Field(Box<Place>, u16),
+    Index(Box<Place>, Box<Operand>),
+    Deref(Box<Place>),
+}
+
+impl Place {
+    pub fn field(&self, index: u16) -> Self {
+        Self::Field(Box::new(self.clone()), index)
+    }
+
+    pub fn index(&self, index: Operand) -> Self {
+        Self::Index(Box::new(self.clone()), Box::new(index))
+    }
+
+    pub fn deref(&self) -> Self {
+        Self::Deref(Box::new(self.clone()))
+    }
+
+    pub fn typ(&self, tcx: &mut TyCtxt, regs: &[Reg]) -> TypId {
+        match self {
+            Self::Reg(reg) => regs[*reg as usize].typ,
+            Self::Field(base, index) => {
+                let base = base.typ(tcx, regs);
+                let index = *index as usize;
+                match tcx.types.shallow_resolve(base).clone() {
+                    Typ::NamedStruct(t) => *t.fields.get_index(index).unwrap().1,
+                    Typ::NamedTuple(t) => t.fields[index],
+                    Typ::Tuple(fields) => fields[index],
+                    Typ::DynArray(t) => match index {
+                        0 => tcx.types.reference(t),
+                        1 => tcx.types.u64,
+                        _ => unreachable!(),
+                    },
+                    _ => unreachable!(),
+                }
+            }
+            Self::Index(base, ..) => {
+                let base = base.typ(tcx, regs);
+                match tcx.types.shallow_resolve(base) {
+                    Typ::Array(elem, ..) | Typ::Ref(elem) => *elem,
+                    t => unreachable!("{t:?}"),
+                }
+            }
+            Self::Deref(base) => {
+                let base = base.typ(tcx, regs);
+                match tcx.types.shallow_resolve(base) {
+                    Typ::Ref(inner) => *inner,
+                    t => unreachable!("{t:?}"),
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
 pub enum Statement {
     Assign {
-        reg: RegId,
+        place: Place,
         value: RValue,
-    },
-    SetField {
-        base: Operand,
-        index: u16,
-        value: Operand,
-    },
-    SetIndex {
-        base: Operand,
-        index: Operand,
-        value: Operand,
-    },
-    Param {
-        reg: RegId,
-    },
-    Call {
-        callee: Operand,
-        return_reg: RegId,
-        args: Vec<RegId>,
+        span: Span,
     },
     Print(Operand, TypId),
-    Assert(Operand),
+    Panic,
 }
 
 #[derive(Debug)]
@@ -1001,25 +1379,24 @@ pub enum Terminator {
         then_block: BasicBlockId,
         else_block: BasicBlockId,
     },
-    Return,
+    Return(Option<Operand>),
+    Diverging,
 }
 
 #[derive(Debug)]
 pub enum RValue {
     Use(Operand),
-    Field {
-        base: Operand,
-        index: u16,
-    },
-    ArrayLength {
-        array: Operand,
-    },
-    Index {
-        base: Operand,
-        index: Operand,
-    },
     Binary {
         op: BinaryOp,
+        typ: TypId,
+        lhs: Operand,
+        rhs: Operand,
+    },
+    PtrEq {
+        lhs: Operand,
+        rhs: Operand,
+    },
+    StrEq {
         lhs: Operand,
         rhs: Operand,
     },
@@ -1027,177 +1404,65 @@ pub enum RValue {
     F64Neg(Operand),
     I64Neg(Operand),
     String(StrId),
-    Struct {
-        fields: Vec<RegId>,
-        ref_map: BitVec,
+    HeapAlloc(Operand),
+    HeapAllocArray {
+        element: TypId,
+        len: Operand,
     },
-    Array {
-        elements: Vec<RegId>,
-        is_ref: bool,
+    Call {
+        callee: Operand,
+        callee_typ: TypId,
+        args: Vec<Operand>,
     },
-    ArrayRepeat {
-        value: Operand,
-        count: Operand,
-        is_ref: bool,
+    CallDirect {
+        function: FunctionId,
+        args: Vec<Operand>,
     },
-    Closure {
-        closure_id: ClosureId,
-        closure: RegId,
-        captures: Vec<RegId>,
-    },
+}
+
+impl RValue {
+    fn reg(reg: RegId) -> Self {
+        Self::place(Place::Reg(reg))
+    }
+
+    fn place(place: Place) -> Self {
+        Self::Use(Operand::Place(place))
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub enum Constant {
-    Unit,
     Bool(bool),
     I64(i64),
     U64(u64),
     F64(f64),
     Function(FunctionId),
-    Closure(ClosureId),
 }
 
 impl PartialEq for Constant {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Unit, Self::Unit) => true,
             (Self::Bool(l), Self::Bool(r)) => l == r,
             (Self::I64(l), Self::I64(r)) => l == r,
             (Self::U64(l), Self::U64(r)) => l == r,
             (Self::F64(l), Self::F64(r)) => l.to_bits() == r.to_bits(),
             (Self::Function(l), Self::Function(r)) => l == r,
-            (Self::Closure(l), Self::Closure(r)) => l == r,
             _ => false,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum Operand {
     Constant(Constant),
-    Reg(RegId),
+    Place(Place),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BinaryOp {
-    F64Add,
-    F64Sub,
-    F64Mul,
-    F64Div,
-    F64Greater,
-    F64GreaterEqual,
-    F64Less,
-    F64LessEqual,
-    F64Equal,
-    F64NotEqual,
-
-    I64Add,
-    I64Sub,
-    I64Mul,
-    I64Div,
-    I64Greater,
-    I64GreaterEqual,
-    I64Less,
-    I64LessEqual,
-    I64Or,
-    I64And,
-
-    U64Add,
-    U64Sub,
-    U64Mul,
-    U64Div,
-    U64Greater,
-    U64GreaterEqual,
-    U64Less,
-    U64LessEqual,
-    U64Or,
-    U64And,
-
-    Equal,
-    NotEqual,
-
-    Unreachable,
-}
-
-impl BinaryOp {
-    fn from_ast(op: ast::BinaryOp, typ: Typ) -> Self {
-        match typ {
-            Typ::F64 => match op {
-                ast::BinaryOp::Add => Self::F64Add,
-                ast::BinaryOp::Sub => Self::F64Sub,
-                ast::BinaryOp::Mul => Self::F64Mul,
-                ast::BinaryOp::Div => Self::F64Div,
-                ast::BinaryOp::Greater => Self::F64Greater,
-                ast::BinaryOp::GreaterEqual => Self::F64GreaterEqual,
-                ast::BinaryOp::Less => Self::F64Less,
-                ast::BinaryOp::LessEqual => Self::F64LessEqual,
-                ast::BinaryOp::Equal => Self::F64Equal,
-                ast::BinaryOp::NotEqual => Self::F64NotEqual,
-                _ => unreachable!(),
-            },
-            Typ::I64 => match op {
-                ast::BinaryOp::Add => Self::I64Add,
-                ast::BinaryOp::Sub => Self::I64Sub,
-                ast::BinaryOp::Mul => Self::I64Mul,
-                ast::BinaryOp::Div => Self::I64Div,
-                ast::BinaryOp::Greater => Self::I64Greater,
-                ast::BinaryOp::GreaterEqual => Self::I64GreaterEqual,
-                ast::BinaryOp::Less => Self::I64Less,
-                ast::BinaryOp::LessEqual => Self::I64LessEqual,
-                ast::BinaryOp::Equal => Self::Equal,
-                ast::BinaryOp::NotEqual => Self::NotEqual,
-                ast::BinaryOp::BitOr => Self::I64Or,
-                ast::BinaryOp::BitAnd => Self::I64And,
-            },
-            Typ::U64 => match op {
-                ast::BinaryOp::Add => Self::U64Add,
-                ast::BinaryOp::Sub => Self::U64Sub,
-                ast::BinaryOp::Mul => Self::U64Mul,
-                ast::BinaryOp::Div => Self::U64Div,
-                ast::BinaryOp::Greater => Self::U64Greater,
-                ast::BinaryOp::GreaterEqual => Self::U64GreaterEqual,
-                ast::BinaryOp::Less => Self::U64Less,
-                ast::BinaryOp::LessEqual => Self::U64LessEqual,
-                ast::BinaryOp::Equal => Self::Equal,
-                ast::BinaryOp::NotEqual => Self::NotEqual,
-                ast::BinaryOp::BitOr => Self::U64Or,
-                ast::BinaryOp::BitAnd => Self::U64And,
-            },
-            _ => match op {
-                ast::BinaryOp::Equal => Self::Equal,
-                ast::BinaryOp::NotEqual => Self::NotEqual,
-                _ => Self::Unreachable,
-            },
-        }
-    }
-
-    fn from_ast_assign(op: ast::BinaryAssignOp, typ: Typ) -> Self {
-        match typ {
-            Typ::F64 => match op {
-                ast::BinaryAssignOp::Add => Self::F64Add,
-                ast::BinaryAssignOp::Sub => Self::F64Sub,
-                ast::BinaryAssignOp::Mul => Self::F64Mul,
-                ast::BinaryAssignOp::Div => Self::F64Div,
-                _ => unreachable!(),
-            },
-            Typ::I64 => match op {
-                ast::BinaryAssignOp::Add => Self::I64Add,
-                ast::BinaryAssignOp::Sub => Self::I64Sub,
-                ast::BinaryAssignOp::Mul => Self::I64Mul,
-                ast::BinaryAssignOp::Div => Self::I64Div,
-                ast::BinaryAssignOp::BitOr => Self::I64Or,
-                ast::BinaryAssignOp::BitAnd => Self::I64And,
-            },
-            Typ::U64 => match op {
-                ast::BinaryAssignOp::Add => Self::U64Add,
-                ast::BinaryAssignOp::Sub => Self::U64Sub,
-                ast::BinaryAssignOp::Mul => Self::U64Mul,
-                ast::BinaryAssignOp::Div => Self::U64Div,
-                ast::BinaryAssignOp::BitOr => Self::U64Or,
-                ast::BinaryAssignOp::BitAnd => Self::U64And,
-            },
-            _ => Self::Unreachable,
+impl Operand {
+    fn into_place(self) -> Place {
+        match self {
+            Operand::Place(place) => place,
+            Operand::Constant(_) => unreachable!(),
         }
     }
 }
@@ -1214,7 +1479,7 @@ impl Ir {
                 f(else_block);
             }
             Terminator::Jump { target } => f(target),
-            Terminator::Return => {}
+            Terminator::Return(..) | Terminator::Diverging => {}
         }
     }
 
@@ -1243,126 +1508,4 @@ impl Ir {
         dfs(self, entry, &mut seen, &mut list);
         list
     }
-
-    pub fn regs(&self, entry: BasicBlockId) -> Regs<'_> {
-        Regs { ir: self, entry }
-    }
-}
-
-pub struct Regs<'a> {
-    ir: &'a Ir,
-    entry: BasicBlockId,
-}
-
-impl<'a> Regs<'a> {
-    pub fn visit_stmt(&self, stmt: &Statement, visitor: &mut impl RegVisitor) {
-        match *stmt {
-            Statement::Assign { reg, ref value } => {
-                self.visit_rvalue(value, visitor);
-                visitor.on_def(reg);
-            }
-            Statement::SetField {
-                base: reg, value, ..
-            } => {
-                self.visit_operand(reg, visitor);
-                self.visit_operand(value, visitor);
-            }
-            Statement::SetIndex {
-                base: reg,
-                index,
-                value,
-            } => {
-                self.visit_operand(reg, visitor);
-                self.visit_operand(index, visitor);
-                self.visit_operand(value, visitor);
-            }
-            Statement::Param { reg } => {
-                visitor.on_def(reg);
-            }
-            Statement::Print(operand, ..) => self.visit_operand(operand, visitor),
-            Statement::Call {
-                callee,
-                return_reg,
-                ref args,
-            } => {
-                self.visit_operand(callee, visitor);
-                for arg in args {
-                    visitor.on_use(*arg);
-                }
-                visitor.on_def(return_reg);
-            }
-            Statement::Assert(operand) => self.visit_operand(operand, visitor),
-        }
-    }
-
-    pub fn visit_terminator(&self, block: BasicBlockId, visitor: &mut impl RegVisitor) {
-        match self.ir.basic_blocks[block].terminator {
-            Terminator::Jump { .. } => {}
-            Terminator::Branch { cond, .. } => self.visit_operand(cond, visitor),
-            Terminator::Return => {
-                if self.entry != self.ir.main {
-                    // Return variable is required even though there is no explicit read.
-                    visitor.on_use(0);
-                }
-            }
-        }
-    }
-
-    pub fn visit_rvalue(&self, value: &RValue, visitor: &mut impl RegVisitor) {
-        match *value {
-            RValue::Use(operand) => self.visit_operand(operand, visitor),
-            RValue::Field { base, .. } => self.visit_operand(base, visitor),
-            RValue::ArrayLength { array } => {
-                self.visit_operand(array, visitor);
-            }
-            RValue::Index { base, index } => {
-                self.visit_operand(base, visitor);
-                self.visit_operand(index, visitor);
-            }
-            RValue::Binary { lhs, rhs, .. } => {
-                self.visit_operand(lhs, visitor);
-                self.visit_operand(rhs, visitor);
-            }
-            RValue::Not(operand) => self.visit_operand(operand, visitor),
-            RValue::F64Neg(operand) => self.visit_operand(operand, visitor),
-            RValue::I64Neg(operand) => self.visit_operand(operand, visitor),
-            RValue::String(..) => {}
-            RValue::Struct { ref fields, .. } => {
-                for value in fields.iter() {
-                    visitor.on_use(*value);
-                }
-            }
-            RValue::Array { ref elements, .. } => {
-                for e in elements.iter() {
-                    visitor.on_use(*e);
-                }
-            }
-            RValue::ArrayRepeat { value, count, .. } => {
-                self.visit_operand(value, visitor);
-                self.visit_operand(count, visitor);
-            }
-            RValue::Closure {
-                closure,
-                ref captures,
-                ..
-            } => {
-                visitor.on_use(closure);
-                for capture in captures {
-                    visitor.on_use(*capture);
-                }
-            }
-        }
-    }
-
-    pub fn visit_operand(&self, operand: Operand, visitor: &mut impl RegVisitor) {
-        match operand {
-            Operand::Constant(..) => {}
-            Operand::Reg(reg) => visitor.on_use(reg),
-        }
-    }
-}
-
-pub trait RegVisitor {
-    fn on_def(&mut self, reg: RegId);
-    fn on_use(&mut self, reg: RegId);
 }

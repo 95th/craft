@@ -2,18 +2,27 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     Error, FxIndexMap, P,
-    ast::{AstNodes, BinaryAssignOp, BinaryOp, Expr, ExprId, Span, Stmt, StmtId, Type, TypeId},
+    ast::{AstNodes, BinaryOp, Expr, ExprId, Span, Stmt, StmtId, Type, TypeId},
     bind::{BindCtxt, SymbolId, SymbolKind},
+    capture::ClosureCapture,
     diagnostics::Diagnostics,
     interner::StrInterner,
     types::{FnTy, InferConstraint, Typ, TypId, TypeContext},
 };
 
+#[derive(Default)]
 pub struct TyCtxt {
     pub bcx: BindCtxt,
     pub types: TypeContext,
     pub expr_types: FxHashMap<ExprId, TypId>,
     pub symbol_types: FxHashMap<SymbolId, TypId>,
+    pub captured_symbols: FxHashSet<SymbolId>,
+    pub adjustments: FxHashMap<ExprId, Adjustment>,
+}
+
+#[derive(Clone, Copy)]
+pub enum Adjustment {
+    Unsize { len: u32 },
 }
 
 pub struct TypeChecker<'a> {
@@ -24,9 +33,11 @@ pub struct TypeChecker<'a> {
     types: TypeContext,
     containing_return_typ: Option<TypId>,
     symbol_types: FxHashMap<SymbolId, TypId>,
+    captured_symbols: FxHashSet<SymbolId>,
     expr_types: FxHashMap<ExprId, TypId>,
     integer_literals: Vec<(ExprId, TypId)>,
     deferred_negation_checks: Vec<(ExprId, TypId)>,
+    adjustments: FxHashMap<ExprId, Adjustment>,
     has_error: bool,
     diverges: bool,
 }
@@ -46,9 +57,11 @@ impl<'a> TypeChecker<'a> {
             types: TypeContext::new(),
             containing_return_typ: None,
             symbol_types: FxHashMap::default(),
+            captured_symbols: FxHashSet::default(),
             expr_types: FxHashMap::default(),
             integer_literals: Vec::new(),
             deferred_negation_checks: Vec::new(),
+            adjustments: FxHashMap::default(),
             has_error: false,
             diverges: false,
         }
@@ -69,6 +82,8 @@ impl<'a> TypeChecker<'a> {
             types: self.types,
             expr_types: self.expr_types,
             symbol_types: self.symbol_types,
+            captured_symbols: self.captured_symbols,
+            adjustments: self.adjustments,
         })
     }
 
@@ -110,6 +125,36 @@ impl<'a> TypeChecker<'a> {
             let actual = actual.display(self);
             self.error(format!("expect `{expected}`, found `{actual}`"), span);
         }
+    }
+
+    fn coerce(&mut self, expr: ExprId, expected: TypId, actual: TypId, span: Span) {
+        if let Typ::Never = self.types.shallow_resolve(actual) {
+            return;
+        }
+
+        if self.types.can_unify(expected, actual) {
+            self.types.unify(expected, actual);
+            return;
+        }
+
+        let a = self.types.shallow_resolve(expected).clone();
+        let b = self.types.shallow_resolve(actual).clone();
+        match (a, b) {
+            (Typ::DynArray(a), Typ::Ref(b)) => {
+                if let &Typ::Array(b, len) = self.types.shallow_resolve(b)
+                    && self.types.can_unify(a, b)
+                {
+                    self.types.unify(a, b);
+                    self.adjustments.insert(expr, Adjustment::Unsize { len });
+                    return;
+                }
+            }
+            _ => {}
+        }
+
+        let expected = expected.display(self);
+        let actual = actual.display(self);
+        self.error(format!("expect `{expected}`, found `{actual}`"), span);
     }
 
     fn error(&mut self, message: impl Into<String>, span: Span) {
@@ -228,8 +273,7 @@ fn define_types(c: &mut TypeChecker, node: StmtId) {
                 let typ = check_typ(c, typ);
                 fields.insert(name, typ);
             }
-            let typ = c.types.named(symbol, type_params);
-            c.types.add_struct(symbol, typ, fields);
+            let typ = c.types.named_struct(symbol, type_params, fields);
             c.unify(c.symbol_types[&symbol], typ, c.ast.stmts.span(node));
         }
         Stmt::TupleStruct(ref s) => {
@@ -241,8 +285,9 @@ fn define_types(c: &mut TypeChecker, node: StmtId) {
                 fields.push(typ);
             }
             let fields = P::<[_]>::from(fields);
-            let typ = c.types.named(symbol, type_params.clone());
-            c.types.add_tuple_struct(symbol, typ, fields.clone());
+            let typ = c
+                .types
+                .named_tuple(symbol, type_params.clone(), fields.clone());
             c.unify(c.symbol_types[&symbol], typ, c.ast.stmts.span(node));
 
             let fn_typ = c.types.function(type_params, fields, typ);
@@ -271,12 +316,14 @@ fn check_stmt(c: &mut TypeChecker, node: StmtId) -> TypId {
     match c.ast.stmts[node] {
         Stmt::Let { typ, init, .. } => {
             let init_typ = check_expr(c, init);
+            let symbol = c.ast.stmts.value_binding(node);
             if let Some(typ) = typ {
                 let typ = check_typ(c, typ);
-                c.unify(typ, init_typ, c.ast.exprs.span(init));
+                c.coerce(init, typ, init_typ, c.ast.exprs.span(init));
+                c.symbol_types.insert(symbol, typ);
+            } else {
+                c.symbol_types.insert(symbol, init_typ);
             }
-            let symbol = c.ast.stmts.value_binding(node);
-            c.symbol_types.insert(symbol, init_typ);
             c.types.unit
         }
         Stmt::Fn(ref f) => {
@@ -288,7 +335,7 @@ fn check_stmt(c: &mut TypeChecker, node: StmtId) -> TypId {
 
             let prev_containing_return_typ = c.containing_return_typ.replace(ret);
             let body_typ = check_expr(c, f.body);
-            c.unify(ret, body_typ, c.ast.exprs.span(f.body));
+            c.coerce(f.body, ret, body_typ, c.ast.exprs.span(f.body));
             c.containing_return_typ = prev_containing_return_typ;
             c.types.unit
         }
@@ -334,15 +381,15 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
             let lhs_typ = check_expr(c, lhs);
             let rhs_typ = check_expr(c, rhs);
             check_assignable_expr(c, lhs);
-            c.unify(lhs_typ, rhs_typ, c.ast.exprs.span(rhs));
+            c.coerce(rhs, lhs_typ, rhs_typ, c.ast.exprs.span(rhs));
             c.types.unit
         }
         Expr::Binary { lhs, op, rhs } => {
             let lhs_typ = check_expr(c, lhs);
             let rhs_typ = check_expr(c, rhs);
             let typ = c.types.fresh_var();
-            c.unify(typ, lhs_typ, c.ast.exprs.span(lhs));
-            c.unify(typ, rhs_typ, c.ast.exprs.span(rhs));
+            c.coerce(lhs, typ, lhs_typ, c.ast.exprs.span(lhs));
+            c.coerce(rhs, typ, rhs_typ, c.ast.exprs.span(rhs));
             match op {
                 BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
                     match c.types.shallow_resolve(typ) {
@@ -389,47 +436,45 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
             let lhs_typ = check_expr(c, lhs);
             let rhs_typ = check_expr(c, rhs);
             let typ = c.types.fresh_var();
-            c.unify(typ, lhs_typ, c.ast.exprs.span(lhs));
-            c.unify(typ, rhs_typ, c.ast.exprs.span(rhs));
+            c.coerce(lhs, typ, lhs_typ, c.ast.exprs.span(lhs));
+            c.coerce(rhs, typ, rhs_typ, c.ast.exprs.span(rhs));
             match op {
-                BinaryAssignOp::Add
-                | BinaryAssignOp::Sub
-                | BinaryAssignOp::Mul
-                | BinaryAssignOp::Div => match c.types.shallow_resolve(typ) {
-                    Typ::I64 | Typ::U64 | Typ::F64 | Typ::Unknown(..) => {}
-                    _ => {
-                        let message = format!(
-                            "expect `i64`, `u64` or `f64`, found `{}`",
-                            lhs_typ.display(c)
-                        );
-                        c.error(message, c.ast.exprs.span(lhs));
-                    }
-                },
-                BinaryAssignOp::BitOr | BinaryAssignOp::BitAnd => {
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
                     match c.types.shallow_resolve(typ) {
-                        Typ::I64 | Typ::U64 | Typ::Unknown(..) => {}
+                        Typ::I64 | Typ::U64 | Typ::F64 | Typ::Unknown(..) => {}
                         _ => {
-                            let message =
-                                format!("expect `i64` or `u64`, found `{}`", lhs_typ.display(c));
+                            let message = format!(
+                                "expect `i64`, `u64` or `f64`, found `{}`",
+                                lhs_typ.display(c)
+                            );
                             c.error(message, c.ast.exprs.span(lhs));
                         }
                     }
                 }
+                BinaryOp::BitOr | BinaryOp::BitAnd => match c.types.shallow_resolve(typ) {
+                    Typ::I64 | Typ::U64 | Typ::Unknown(..) => {}
+                    _ => {
+                        let message =
+                            format!("expect `i64` or `u64`, found `{}`", lhs_typ.display(c));
+                        c.error(message, c.ast.exprs.span(lhs));
+                    }
+                },
+                _ => unreachable!(),
             }
             c.types.unit
         }
         Expr::And { lhs, rhs } | Expr::Or { lhs, rhs } => {
             let lhs_typ = check_expr(c, lhs);
-            c.unify(c.types.bool, lhs_typ, c.ast.exprs.span(lhs));
+            c.coerce(lhs, c.types.bool, lhs_typ, c.ast.exprs.span(lhs));
             let prev_diverges = std::mem::take(&mut c.diverges);
             let rhs_typ = check_expr(c, rhs);
-            c.unify(c.types.bool, rhs_typ, c.ast.exprs.span(rhs));
+            c.coerce(rhs, c.types.bool, rhs_typ, c.ast.exprs.span(rhs));
             c.diverges = prev_diverges;
             c.types.bool
         }
         Expr::Not(expr) => {
             let typ = check_expr(c, expr);
-            c.unify(c.types.bool, typ, c.ast.exprs.span(expr));
+            c.coerce(expr, c.types.bool, typ, c.ast.exprs.span(expr));
             c.types.bool
         }
         Expr::Negate(expr) => {
@@ -464,7 +509,7 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
             else_clause,
         } => {
             let cond_typ = check_expr(c, cond);
-            c.unify(c.types.bool, cond_typ, c.ast.exprs.span(cond));
+            c.coerce(cond, c.types.bool, cond_typ, c.ast.exprs.span(cond));
 
             let prev_diverges = std::mem::take(&mut c.diverges);
             let then_clause_typ = check_expr(c, then_clause);
@@ -481,7 +526,8 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
                 } else if else_diverges {
                     then_clause_typ
                 } else {
-                    c.unify(
+                    c.coerce(
+                        else_clause,
                         then_clause_typ,
                         else_clause_typ,
                         c.ast.exprs.span(else_clause),
@@ -490,18 +536,23 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
                 }
             } else {
                 c.diverges = prev_diverges;
-                c.unify(c.types.unit, then_clause_typ, c.ast.exprs.span(then_clause));
+                c.coerce(
+                    then_clause,
+                    c.types.unit,
+                    then_clause_typ,
+                    c.ast.exprs.span(then_clause),
+                );
                 c.types.unit
             }
         }
         Expr::Block { ref stmts, expr } => crate::stack_safe(|| check_scope(c, stmts, expr)),
         Expr::While { cond, body } => {
             let cond_typ = check_expr(c, cond);
-            c.unify(c.types.bool, cond_typ, c.ast.exprs.span(cond));
+            c.coerce(cond, c.types.bool, cond_typ, c.ast.exprs.span(cond));
             let prev_diverges = c.diverges;
             let body_typ = check_expr(c, body);
             c.diverges = prev_diverges;
-            c.unify(c.types.unit, body_typ, c.ast.exprs.span(body));
+            c.coerce(body, c.types.unit, body_typ, c.ast.exprs.span(body));
             c.types.unit
         }
         Expr::Break => {
@@ -514,9 +565,13 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
         }
         Expr::Call { callee, ref args } => {
             let callee_typ = check_expr(c, callee);
-            let Typ::Fn(f) = c.types.shallow_resolve(callee_typ).clone() else {
-                c.error("call expression requires function", c.ast.exprs.span(node));
-                return c.types.fresh_var();
+            let f = match c.types.shallow_resolve(callee_typ).clone() {
+                Typ::Fn(f) => f,
+                Typ::Closure(f) => f.sig,
+                _ => {
+                    c.error("call expression requires function", c.ast.exprs.span(node));
+                    return c.types.fresh_var();
+                }
             };
             if args.len() != f.params.len() {
                 c.error(
@@ -527,7 +582,7 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
             }
             for (&arg, param) in args.iter().zip(f.params.iter()) {
                 let arg_typ = check_expr(c, arg);
-                c.unify(*param, arg_typ, c.ast.exprs.span(arg));
+                c.coerce(arg, *param, arg_typ, c.ast.exprs.span(arg));
             }
             f.ret
         }
@@ -537,7 +592,8 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
             } else {
                 c.types.unit
             };
-            c.unify(
+            c.coerce(
+                node,
                 value_typ,
                 c.containing_return_typ.unwrap(),
                 c.ast.exprs.span(node),
@@ -551,12 +607,15 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
             c.types.tuple(types)
         }
         Expr::TupleField { obj, index } => {
-            let expr_typ = check_expr(c, obj);
+            let mut expr_typ = check_expr(c, obj);
+            while let &Typ::Ref(t) = c.types.shallow_resolve(expr_typ) {
+                expr_typ = t;
+            }
             let typ = match c.types.shallow_resolve(expr_typ) {
                 Typ::Tuple(types) => types.get(index as usize).copied(),
-                Typ::Named(..) => c.types.get_tuple_field_typ(expr_typ, index as usize),
+                Typ::NamedTuple(t) => t.fields.get(index as usize).copied(),
                 _ => {
-                    c.error("expect a tuple", c.ast.exprs.span(obj));
+                    c.error("unknown field", c.ast.exprs.span(obj));
                     return c.types.fresh_var();
                 }
             };
@@ -569,24 +628,28 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
         }
         Expr::Struct(ref s) => {
             let symbol = c.ast.exprs.value_binding(node);
-            let struct_typ = c.types.instantiate(c.symbol_types[&symbol]);
+            let typ = c.types.instantiate(c.symbol_types[&symbol]);
             if let Some(typ_args) = s.typ_args.as_deref() {
-                unify_typ_args(c, struct_typ, typ_args, c.ast.exprs.span(node));
+                unify_typ_args(c, typ, typ_args, c.ast.exprs.span(node));
             }
+
+            let Typ::NamedStruct(struct_typ) = c.types.shallow_resolve(typ).clone() else {
+                unreachable!()
+            };
 
             for (name, &value) in s.fields.iter() {
                 let typ = check_expr(c, value);
-                if let Some(field_typ) = c.types.get_struct_field_typ(struct_typ, *name) {
-                    c.unify(field_typ, typ, c.ast.exprs.span(value));
+                if let Some(&field_typ) = struct_typ.fields.get(name) {
+                    c.coerce(value, field_typ, typ, c.ast.exprs.span(value));
                 } else {
                     c.error("unknown field", c.ast.exprs.span(value));
                 }
             }
 
             let mut missing = Vec::new();
-            for name in c.types.get_struct_field_names(struct_typ) {
-                if !s.fields.contains_key(&name) {
-                    missing.push(c.interner.lookup(name));
+            for name in struct_typ.fields.keys() {
+                if !s.fields.contains_key(name) {
+                    missing.push(c.interner.lookup(*name));
                 }
             }
             if !missing.is_empty() {
@@ -596,19 +659,24 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
                     c.ast.exprs.span(node),
                 );
             }
-            struct_typ
+            typ
         }
         Expr::StructField { obj, name } => {
-            let expr_typ = check_expr(c, obj);
+            let mut expr_typ = check_expr(c, obj);
+            while let &Typ::Ref(t) = c.types.shallow_resolve(expr_typ) {
+                expr_typ = t;
+            }
             match c.types.shallow_resolve(expr_typ) {
-                Typ::Named(..) => match c.types.get_struct_field_typ(expr_typ, name) {
-                    Some(typ) => typ,
+                Typ::NamedStruct(t) => match t.fields.get(&name) {
+                    Some(typ) => *typ,
                     _ => {
                         c.error("unknown field", c.ast.exprs.span(obj));
                         c.types.fresh_var()
                     }
                 },
-                Typ::Array(..) if c.interner.lookup(name) == "length" => c.types.u64,
+                Typ::Array(..) | Typ::DynArray(..) if c.interner.lookup(name) == "length" => {
+                    c.types.u64
+                }
                 _ => {
                     c.error("unknown field", c.ast.exprs.span(node));
                     c.types.fresh_var()
@@ -626,7 +694,7 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
             }
             if let Some(cond) = cond {
                 let typ = check_expr(c, cond);
-                c.unify(c.types.bool, typ, c.ast.exprs.span(cond));
+                c.coerce(cond, c.types.bool, typ, c.ast.exprs.span(cond));
             }
             if let Some(incr) = incr {
                 let prev_diverges = c.diverges;
@@ -636,30 +704,38 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
             let prev_diverges = c.diverges;
             let body_typ = check_expr(c, body);
             c.diverges = prev_diverges;
-            c.unify(c.types.unit, body_typ, c.ast.exprs.span(body));
+            c.coerce(body, c.types.unit, body_typ, c.ast.exprs.span(body));
             c.types.unit
         }
         Expr::Array(ref elements) => {
             let element_typ = c.types.fresh_var();
             for &expr in elements {
                 let typ = check_expr(c, expr);
-                c.unify(element_typ, typ, c.ast.exprs.span(expr));
+                c.coerce(expr, element_typ, typ, c.ast.exprs.span(expr));
             }
-            c.types.array(element_typ)
+            c.types.array(element_typ, elements.len() as u32)
         }
-        Expr::ArrayRepeat { expr, count } => {
+        Expr::ArrayRepeat { expr, len } => {
             let element_typ = check_expr(c, expr);
-            let count_typ = check_expr(c, count);
-            c.unify(c.types.u64, count_typ, c.ast.exprs.span(count));
-            c.types.array(element_typ)
+            let len_typ = check_expr(c, len);
+            c.coerce(len, c.types.u64, len_typ, c.ast.exprs.span(len));
+            if let Expr::Int(..) = c.ast.exprs[len] {
+                let len = eval_len(c, len);
+                c.types.array(element_typ, len)
+            } else {
+                c.types.dyn_array(element_typ)
+            }
         }
         Expr::ArrayIndex { array, index } => {
-            let array_typ = check_expr(c, array);
+            let mut array_typ = check_expr(c, array);
             let index_typ = check_expr(c, index);
-            c.unify(c.types.u64, index_typ, c.ast.exprs.span(index));
+            c.coerce(index, c.types.u64, index_typ, c.ast.exprs.span(index));
 
+            while let &Typ::Ref(t) = c.types.shallow_resolve(array_typ) {
+                array_typ = t;
+            }
             match c.types.shallow_resolve(array_typ) {
-                Typ::Array(element_typ) => *element_typ,
+                Typ::Array(element_typ, ..) | Typ::DynArray(element_typ) => *element_typ,
                 _ => {
                     c.error("expect array", c.ast.exprs.span(array));
                     c.types.fresh_var()
@@ -674,9 +750,36 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
                 .unwrap_or_else(|| c.types.fresh_var());
             let prev_containing_return_typ = c.containing_return_typ.replace(ret);
             let body_typ = check_expr(c, f.body);
-            c.unify(ret, body_typ, c.ast.exprs.span(f.body));
+            c.coerce(f.body, ret, body_typ, c.ast.exprs.span(f.body));
             c.containing_return_typ = prev_containing_return_typ;
-            c.types.function([].into(), params, ret)
+            let captures = ClosureCapture::new(c.ast, &c.bcx).collect(node);
+            if captures.is_empty() {
+                c.types.function([].into(), params, ret)
+            } else {
+                c.captured_symbols.extend(&captures);
+                let captures = captures
+                    .into_iter()
+                    .map(|symbol| (symbol, c.symbol_types[&symbol]))
+                    .collect();
+                c.types.closure(node, params, ret, captures)
+            }
+        }
+        Expr::Alloc(e) => {
+            let typ = check_expr(c, e);
+            if let Typ::DynArray(..) = c.types.shallow_resolve(typ) {
+                return typ;
+            }
+            c.types.reference(typ)
+        }
+        Expr::Deref(e) => {
+            let typ = check_expr(c, e);
+            match c.types.shallow_resolve(typ) {
+                Typ::Ref(t) => *t,
+                _ => {
+                    c.error("expect reference", c.ast.exprs.span(e));
+                    c.types.fresh_var()
+                }
+            }
         }
         Expr::Error => unreachable!(),
     }
@@ -702,9 +805,25 @@ fn check_typ(c: &mut TypeChecker, node: TypeId) -> TypId {
             let types = items.iter().map(|t| check_typ(c, *t)).collect();
             c.types.tuple(types)
         }
-        Type::Array(element) => {
-            let typ = check_typ(c, element);
-            c.types.array(typ)
+        Type::Array { element, len } => {
+            let element_typ = check_typ(c, element);
+            let len_typ = check_expr(c, len);
+            c.coerce(len, c.types.u64, len_typ, c.ast.exprs.span(len));
+            let len = eval_len(c, len);
+            c.types.array(element_typ, len)
+        }
+        Type::DynArray { .. } => {
+            c.error("unsized type not allowed here", c.ast.types.span(node));
+            c.types.fresh_var()
+        }
+        Type::Ref(e) => {
+            if let Type::DynArray { element } = c.ast.types[e] {
+                let typ = check_typ(c, element);
+                c.types.dyn_array(typ)
+            } else {
+                let typ = check_typ(c, e);
+                c.types.reference(typ)
+            }
         }
         Type::Error => unreachable!(),
     }
@@ -750,8 +869,18 @@ fn unify_typ_args(c: &mut TypeChecker, typ: TypId, typ_args: &[TypeId], span: Sp
 fn check_assignable_expr(c: &mut TypeChecker, expr: ExprId) {
     if let Expr::StructField { obj, .. } = c.ast.exprs[expr] {
         let obj_ty = c.expr_types[&obj];
-        if let Typ::Array(..) = c.types.shallow_resolve(obj_ty) {
+        if let Typ::Array(..) | Typ::DynArray(..) = c.types.shallow_resolve(obj_ty) {
             c.error("invalid assignment target", c.ast.exprs.span(expr));
+        }
+    }
+}
+
+fn eval_len(c: &mut TypeChecker, expr: ExprId) -> u32 {
+    match c.ast.eval_len(expr) {
+        Ok(n) => n,
+        Err(err) => {
+            c.error(err, c.ast.exprs.span(expr));
+            return 0;
         }
     }
 }
@@ -765,8 +894,23 @@ impl TypId {
 }
 
 fn write_typ(typ: TypId, c: &mut TypeChecker, buf: &mut String) {
+    use std::fmt::Write;
+
     match c.types.shallow_resolve(typ).clone() {
-        Typ::Named(t) => {
+        Typ::NamedStruct(t) => {
+            buf.push_str(c.interner.lookup(c.bcx.symbols[t.name].name));
+            if !t.type_params.is_empty() {
+                buf.push('<');
+                let mut sep = "";
+                for p in t.type_params.iter() {
+                    buf.push_str(sep);
+                    write_typ(*p, c, buf);
+                    sep = ", ";
+                }
+                buf.push('>');
+            }
+        }
+        Typ::NamedTuple(t) => {
             buf.push_str(c.interner.lookup(c.bcx.symbols[t.name].name));
             if !t.type_params.is_empty() {
                 buf.push('<');
@@ -802,6 +946,9 @@ fn write_typ(typ: TypId, c: &mut TypeChecker, buf: &mut String) {
             buf.push_str(") -> ");
             write_typ(f.ret, c, buf);
         }
+        Typ::Closure(f) => {
+            write!(buf, "closure:{}", f.decl.to_idx()).unwrap();
+        }
         Typ::Unit => buf.push_str("()"),
         Typ::Bool => buf.push_str("bool"),
         Typ::F64 => buf.push_str("f64"),
@@ -821,10 +968,20 @@ fn write_typ(typ: TypId, c: &mut TypeChecker, buf: &mut String) {
             }
             buf.push(')')
         }
-        Typ::Array(element) => {
+        Typ::Array(element, len) => {
+            buf.push('[');
+            write_typ(element, c, buf);
+            write!(buf, "; {len}").unwrap();
+            buf.push(']');
+        }
+        Typ::DynArray(element) => {
             buf.push('[');
             write_typ(element, c, buf);
             buf.push(']');
+        }
+        Typ::Ref(e) => {
+            buf.push('&');
+            write_typ(e, c, buf);
         }
     }
 }

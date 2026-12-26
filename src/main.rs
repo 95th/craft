@@ -3,23 +3,21 @@ mod ast;
 mod ast_visitor;
 mod bind;
 mod capture;
-mod chunk;
 mod codegen;
 mod diagnostics;
-mod heap;
 mod interner;
 mod ir;
-mod ir_opt;
-mod liveness;
+mod layout;
+mod lines;
 mod parser;
 mod scanner;
 mod typechecker;
 mod types;
-mod vm;
 
 use std::time::Instant;
 
 use indexmap::IndexMap;
+use inkwell::{builder::BuilderError, context::Context, support::LLVMString};
 use rustc_hash::FxBuildHasher;
 
 use crate::{
@@ -27,12 +25,25 @@ use crate::{
     ir::Lowering, parser::Parser, typechecker::TypeChecker,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Error {
     Parse,
     Bind,
     TypeCheck,
+    Codegen(String),
     Runtime,
+}
+
+impl From<BuilderError> for Error {
+    fn from(value: BuilderError) -> Self {
+        Self::Codegen(value.to_string())
+    }
+}
+
+impl From<LLVMString> for Error {
+    fn from(value: LLVMString) -> Self {
+        Self::Codegen(value.to_string())
+    }
 }
 
 type FxIndexMap<K, V> = IndexMap<K, V, FxBuildHasher>;
@@ -49,7 +60,7 @@ fn stack_safe<T>(f: impl FnOnce() -> T) -> T {
     stacker::maybe_grow(32 * 1024, 1024 * 1024, f)
 }
 
-fn lower_and_compile(source: &str, diagnostics: &mut Diagnostics) -> Result<chunk::Code, Error> {
+fn lower_and_compile(source: &str, diagnostics: &mut Diagnostics) -> Result<(), Error> {
     let ast = &mut AstNodes::new();
     let interner = &mut StrInterner::new();
     let mut parser = Parser::new(source, ast, interner, diagnostics);
@@ -61,15 +72,13 @@ fn lower_and_compile(source: &str, diagnostics: &mut Diagnostics) -> Result<chun
     let checker = TypeChecker::new(ast, interner, diagnostics, bind_ctx);
     let mut ty_ctx = checker.check(&nodes)?;
 
-    let lowering = Lowering::new(ast, &mut ty_ctx);
-    let mut body = lowering.lower(&nodes);
+    let lowering = Lowering::new(ast, &mut ty_ctx, interner);
+    let body = lowering.lower(&nodes);
 
-    ir_opt::optimize(&mut body);
-
-    let codegen = Codegen::new(&body, &mut ty_ctx, interner);
-    let code = codegen.generate();
-
-    Ok(code)
+    let context = Context::create();
+    let codegen = Codegen::new(source, &body, &mut ty_ctx, interner, &context)?;
+    codegen.generate()?;
+    Ok(())
 }
 
 fn main() {
@@ -78,12 +87,10 @@ fn main() {
     let start = Instant::now();
     let mut diagnostics = Diagnostics::new();
     match lower_and_compile(source, &mut diagnostics) {
-        Ok(code) => {
-            let mut vm = vm::VM::new(code);
-            vm.run().expect("OK");
-        }
-        Err(_) => {
+        Ok(()) => {}
+        Err(e) => {
             diagnostics.print(source);
+            println!("{e:?}");
         }
     }
     println!("Took {:?}", start.elapsed());
@@ -97,8 +104,8 @@ mod tests {
         let mut diagnostics = Diagnostics::new();
         let code = lower_and_compile(source, &mut diagnostics);
         diagnostics.print(source);
-        let mut vm = vm::VM::new(code?);
-        vm.run()
+        code?;
+        Ok(())
     }
 
     fn run_ok(source: &str) {
@@ -150,7 +157,7 @@ mod tests {
                 }
                 a + b
             }
-            foo(foo(1, 2), x);
+            print(foo(foo(1, 2), x));
         "#;
         run_ok(source)
     }
@@ -172,7 +179,7 @@ mod tests {
         let source = r#"
             fn foo(x: f64) -> f64 { x + 1.0 }
             let x = 1.0;
-            1.0 + foo(x);
+            print(1.0 + foo(x));
         "#;
         run_ok(source)
     }
@@ -188,7 +195,7 @@ mod tests {
     #[test]
     fn test_tuple() {
         let source = r#"
-            let s = (1, 2, ("hello world", 20));
+            let s = (1, false, (44.0, 20));
             print(s.2.0);
         "#;
         run_ok(source);
@@ -211,11 +218,13 @@ mod tests {
             let foo = (10, "hello world", true);
             print(foo.0);
             print(foo.1);
+            print(foo.2);
 
             foo.0 = 20;
             foo.1 = "bye world";
             print(foo.0);
             print(foo.1);
+            print(foo.2);
         "#;
         run_ok(source);
     }
@@ -243,13 +252,34 @@ mod tests {
             let foo = Foo {
                 a: 10.0
             };
-            bar(foo);
+            print(bar(foo));
         "#;
         run_ok(source)
     }
 
     #[test]
     fn test_struct_multiple_fields() {
+        let source = r#"
+            struct Foo {
+                a: u64,
+                b: string,
+                c: bool
+            }
+
+            let foo = Foo {
+                a: 17,
+                b: "hello world",
+                c: true
+            };
+
+            print(foo.b);
+            print(foo.a);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_struct_nested() {
         let source = r#"
             struct Foo {
                 a: u64,
@@ -760,7 +790,7 @@ mod tests {
             fn bar(n: f64) -> f64 {
                 n + 1.0
             }
-            let x = if true { foo } else { bar };
+            let x = if false { foo } else { bar };
             print(x(10.0));
         "#;
         run_ok(source);
@@ -852,13 +882,22 @@ mod tests {
             let a = [1.0, 2.0, 3.0];
             print(a);
 
-            let b: [f64] = a;
+            let b: [f64; 3] = a;
             print(b[2]);
 
-            fn foo(n: f64) -> [f64] {
-                [n; 20]
+            fn foo(n: f64) -> [f64; 8] {
+                [n; 8]
             }
             print(foo(10.0)[1]);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_array_repeat() {
+        let source = r#"
+            let a = [10; 4000];
+            print(a[100]);
         "#;
         run_ok(source);
     }
@@ -912,7 +951,7 @@ mod tests {
     #[test]
     fn test_repro_codegen_number_where_int_type_expected() {
         let source = r#"
-            fn foo(n: u64) -> [u64] {
+            fn foo(n: u64) -> [u64; 20] {
                 [n; 20]
             }
             print(foo(10000000012028230)[1]);
@@ -981,7 +1020,7 @@ mod tests {
     #[test]
     fn test_nested_arrays_using_generic_method() {
         let source = r#"
-            fn ten_of<T>(value: T) -> [T] {
+            fn ten_of<T>(value: T) -> [T; 10] {
                 [value; 10]
             }
 
@@ -1586,15 +1625,15 @@ mod tests {
         let source = r#"
             struct Foo {
                 a: string,
-                b: [string]
+                b: &[string; 3]
             }
 
-            fn bar(a: string, b: [string]) -> Foo {
-                Foo { a: a, b: b }
+            fn bar(a: string, b: &[string; 3]) -> &Foo {
+                &Foo { a: a, b: b }
             }
 
             let s = "keep";
-            let foo = bar("hello", ["world", "war", "z"]);
+            let foo = bar("hello", &["world", "war", "z"]);
             print(s);
 
             let x = foo.b;
@@ -1619,12 +1658,12 @@ mod tests {
         let source = r#"
             struct Pair { a: u64, b: string }
 
-            fn make(i: u64) -> Pair {
-                Pair { a: i, b: "tmp" }
+            fn make(i: u64) -> &Pair {
+                &Pair { a: i, b: "tmp" }
             }
 
             let keep = Pair { a: 42, b: "keeper" };
-            let keep_str = "survivor";
+            let keep_str = &"survivor";
 
             let total = 0;
             for (let i = 0; i < 10000; i += 1) {
@@ -1635,7 +1674,28 @@ mod tests {
             assert(total == 49995000);
             assert(keep.a == 42);
             print(keep.b);
-            print(keep_str);
+            print(*keep_str);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_stress_gc_arrays() {
+        let source = r#"
+            fn make(n: u64) -> &[u64] {
+                &[n; n]
+            }
+
+            let keep = &5000;
+
+            let total = 0;
+            for (let i = 0; i < 1000000; i += 1) {
+                let p = make(10000);
+                total = total + p[9999];
+            }
+
+            print(*keep);
+            print(total);
         "#;
         run_ok(source);
     }
@@ -1644,14 +1704,14 @@ mod tests {
     fn test_stress_gc_deeper() {
         let source = r#"
             struct Inner { text: string }
-            struct Outer { id: u64, inner: Inner }
+            struct Outer { id: u64, inner: &Inner }
             struct Pair { a: u64, b: string }
 
-            fn make(i: u64) -> Pair {
-                Pair { a: i, b: "tmp" }
+            fn make(i: u64) -> &Pair {
+                &Pair { a: i, b: "tmp" }
             }
 
-            let keep = Outer { id: 7, inner: Inner { text: "deep survivor" } };
+            let keep = Outer { id: 7, inner: &Inner { text: "deep survivor" } };
             let keep_str = "survivor";
 
             let total = 0;
@@ -1671,9 +1731,15 @@ mod tests {
     #[test]
     fn test_huge_arrays() {
         let source = r#"
-            for (let i = 0; i < 100000; i += 1) {
-                let a = [0; i];
+            fn foo() -> u64 {
+                let x = 0;
+                for (let i = 0; i < 10000; i += 1) {
+                    let a = [i; 100000];
+                    x += a[99999];
+                }
+                x
             }
+            print(foo());
         "#;
         run_ok(source);
     }
@@ -1685,6 +1751,7 @@ mod tests {
             assert(a.length == 3);
             let b = [a; 20];
             assert(b.length == 20);
+            print(b.length);
         "#;
         run_ok(source);
     }
@@ -1714,26 +1781,26 @@ mod tests {
     fn test_generic_growable_array() {
         let source = r#"
             struct Vec<T> {
-                arr: [T],
+                arr: &[T],
                 len: u64,
                 default: T
             }
 
-            fn new_vec<T>(default: T) -> Vec<T> {
-                Vec {
-                    arr: [],
+            fn new_vec<T>(default: T) -> &Vec<T> {
+                &Vec {
+                    arr: &[],
                     len: 0,
                     default: default
                 }
             }
 
-            fn push<T>(vec: Vec<T>, value: T) {
+            fn push<T>(vec: &Vec<T>, value: T) {
                 reserve(vec, 1);
                 vec.arr[vec.len] = value;
                 vec.len = vec.len + 1;
             }
 
-            fn reserve<T>(vec: Vec<T>, additional: u64) {
+            fn reserve<T>(vec: &Vec<T>, additional: u64) {
                 let required = vec.len + additional;
                 if vec.arr.length >= required {
                     return;
@@ -1741,19 +1808,19 @@ mod tests {
                 if vec.arr.length * 2 > required {
                     required = vec.arr.length * 2;
                 }
-                let new_arr = [vec.default; required];
+                let new_arr = &[vec.default; required];
                 for (let i = 0; i < vec.arr.length; i += 1) {
                     new_arr[i] = vec.arr[i];
                 }
                 vec.arr = new_arr;
             }
 
-            fn get<T>(vec: Vec<T>, index: u64) -> T {
+            fn get<T>(vec: &Vec<T>, index: u64) -> T {
                 assert(index < vec.len);
                 vec.arr[index]
             }
 
-            fn pop<T>(vec: Vec<T>) -> T {
+            fn pop<T>(vec: &Vec<T>) -> T {
                 assert(vec.len > 0);
                 let value = vec.arr[vec.len - 1];
                 vec.arr[vec.len - 1] = vec.default;
@@ -1938,9 +2005,8 @@ mod tests {
                 a: T,
                 b: U
             }
-
-            let f: Foo<Foo<i64, i64>, Foo<u64, u64>> = Foo { a:  Foo { a: 1, b: 2 }, b:  Foo { a: 1, b: 2 } };
-            print(f.b);
+            let f: Foo<Foo<i64, i64>, Foo<u64, u64>> = Foo { a:  Foo { a: 1, b: 2 }, b:  Foo { a: 3, b: 4 } };
+            print(f.b.a);
         "#;
         run_ok(source);
     }
@@ -1962,15 +2028,15 @@ mod tests {
         let source = r#"
             struct Foo<T> { t: T }
 
-            fn get<T>(f: Foo<T>) -> T {
+            fn get<T>(f: &Foo<T>) -> T {
                 f.t
             }
 
-            fn set<T>(f: Foo<T>, t: T) {
+            fn set<T>(f: &Foo<T>, t: T) {
                 f.t = t;
             }
 
-            let f = Foo { t: 20 };
+            let f = &Foo { t: 20 };
             assert(get(f) == 20);
             set(f, 40);
             assert(get(f) == 40);
@@ -1992,8 +2058,8 @@ mod tests {
     fn test_generic_struct_field_write() {
         let source = r#"
             struct Foo<T> { t: T }
-            fn set<T>(f: Foo<T>, v: T) { f.t = v; }
-            let foo = Foo { t: 1 };
+            fn set<T>(f: &Foo<T>, v: T) { f.t = v; }
+            let foo = &Foo { t: 1 };
             set(foo, 5);
             assert(foo.t == 5);
         "#;
@@ -2055,8 +2121,8 @@ mod tests {
         let source = r#"
             let total = 0;
             for (let i = 0; i < 5; i += 1) {
-            let x = if i == 0 { continue; } else { 20 };
-            total = total + x;
+                let x = if i == 0 { continue; } else { 20 };
+                total = total + x;
             }
             assert(total == 80);
         "#;
@@ -2403,16 +2469,13 @@ mod tests {
     #[test]
     fn test_closure_and_fn_mix() {
         let source = r#"
-            let y = 20;
             let s = || {
-                print(y);
+                print(1000);
             };
             fn foo() {
                 print(1000);
             }
-            let f = if foo != foo { foo } else { s };
-            f();
-            y = 10;
+            let f = if 1 == 2 { foo } else { s };
             f();
         "#;
         run_ok(source);
@@ -2521,6 +2584,458 @@ mod tests {
                 d();
             };
             x();
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_zst_assign() {
+        let source = r#"
+            struct Foo {
+                f: ()
+            }
+
+            let f = Foo { f: () };
+            let g = Foo { f: {} };
+            if f == g {
+                print("Hello");
+            }
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_zst_return() {
+        let source = r#"
+            fn foo() {
+                print("hello");
+            }
+            let f = foo();
+            if f == () {
+                print("Bar");
+            }
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_zst_with_generics() {
+        let source = r#"
+            fn foo<T>(t: T, u: T) -> bool {
+                t == u
+            }
+            let a = foo((), ());
+            let b = foo(10, 20);
+            let c = foo(true, false);
+            let d = foo("hello", "hello");
+            print(a);
+            print(b);
+            print(c);
+            print(d);
+
+            struct Foo { a: u64, b: f64, c: bool, d: string }
+
+            print(foo(Foo { a: 10, b: 20.0, c: true, d: "bar" }, Foo { a: 10, b: 20.0, c: true, d: "bar" }));
+            print(foo(&Foo { a: 10, b: 20.0, c: true, d: "bar" }, &Foo { a: 10, b: 20.0, c: true, d: "bar" }));
+            print(foo(&[0; 1000], &[0; 1000]));
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_sized() {
+        let source = r#"
+            let a = true;
+            let b = false;
+            let c = 10;
+            let d = c + c;
+            let e = false;
+            print(e);
+            print(d);
+            print(c);
+            print(b);
+            print(a);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_sized_fn() {
+        let source = r#"
+            fn foo(n: u64) -> u64 { n }
+
+            print(foo(10));
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_sized_fn_unit_return() {
+        let source = r#"
+            fn foo(n: u64) { print(n); }
+            foo(10);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_sized_fn_bool_params() {
+        let source = r#"
+            fn foo(a: bool, b: bool) { print(a == b); }
+            foo(true, false);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_sized_struct() {
+        let source = r#"
+            struct First { a: u64, b: bool }
+            struct Mix { a: u64, b: bool, c: (), d: First }
+
+            let m = Mix { a: 10, b: true, c: (), d: First { a: 30, b: true } };
+            print(m.a);
+            print(m.b);
+            print(m.c);
+            print(m.d.a);
+            print(m.d.b);
+
+            let n = m;
+            print(n.a);
+            print(n.b);
+            print(n.c);
+            print(n.d.a);
+            print(n.d.b);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_sized_struct_return() {
+        let source = r#"
+            struct First { a: u64, b: bool }
+            struct Mix { a: u64, b: bool, c: (), d: First }
+
+            fn foo() -> Mix {
+                Mix { a: 10, b: true, c: (), d: First { a: 30, b: true } }
+            }
+
+            let f = foo();
+            print(f.d.a);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_heap_struct() {
+        let source = r#"
+            struct Foo { a: u64, b: bool, c: u64 }
+
+            let foo = &Foo { a: 20, b: false, c: 2000 };
+            let bar = foo;
+            print(foo.a);
+
+            *foo = Foo { a: 30, b: true, c: 20 };
+            print(bar.a);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_heap_u64() {
+        let source = r#"
+            let a: &u64 = &2000;
+            let b = a;
+            *b = 1000;
+            print(*a);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_heap_field() {
+        let source = r#"
+            struct Foo {
+                a: u64,
+                b: &Bar,
+                c: bool
+            }
+
+            struct Bar(u64, u64);
+
+            let foo = Foo {
+                a: 100,
+                b: &Bar(10, 20),
+                c: true
+            };
+            print(foo.b.0);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_index_deep_nesting_all_stack() {
+        let source = r#"
+            struct Foo { a: [Bar; 2] }
+            struct Bar { b: [u64; 2] }
+
+            let foo = Foo {
+                a: [Bar { b: [1,2] }, Bar { b: [3,4] } ]
+            };
+            print(foo.a[1].b[0]);
+            foo.a[1].b[0] = 20;
+            print(foo.a[1].b[0]);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_index_deep_nesting_array_on_heap() {
+        let source = r#"
+            struct Foo { a: [Bar; 2] }
+            struct Bar { b: &[u64; 2] }
+
+            let foo = Foo {
+                a: [Bar { b: &[1,2] }, Bar { b: &[3,4] } ]
+            };
+            print(foo.a[1].b[1]);
+            foo.a[1].b[1] = 20;
+            print(foo.a[1].b[1]);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_index_deep_nesting_array_on_heap_2() {
+        let source = r#"
+            struct Foo { a: &[Bar; 2] }
+            struct Bar { b: &[u64; 2] }
+
+            let foo = Foo {
+                a: &[Bar { b: &[1,2] }, Bar { b: &[3,4] } ]
+            };
+            print(foo.a[1].b[1]);
+            foo.a[1].b[1] = 20;
+            print(foo.a[1].b[1]);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_index_deep_nesting_only_struct_on_heap() {
+        let source = r#"
+            struct Foo { a: &Bar, b: &Bar }
+            struct Bar { b: [u64; 2] }
+
+            let foo = Foo {
+                a: &Bar { b: [1,2] },
+                b: &Bar { b: [3,4] }
+            };
+            assert(foo.a.b[1] == 2);
+            foo.a.b[1] = 20;
+            assert(foo.a.b[1] == 20);
+            assert(foo.b.b[1] == 4);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_index_deep_nesting_only_struct_on_heap_2() {
+        let source = r#"
+            struct Foo { a: [&Bar; 2] }
+            struct Bar { b: [u64; 2] }
+
+            let foo = Foo {
+                a: [&Bar { b: [1,2] }, &Bar { b: [3,4] } ]
+            };
+            print(foo.a[1].b[1]);
+            foo.a[1].b[1] = 20;
+            assert(foo.a[1].b[1] == 20);
+            assert(foo.a[0].b[1] == 2);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_index_deep_nesting_all_on_heap() {
+        let source = r#"
+            struct Foo { a: &[&Bar; 2] }
+            struct Bar { b: &[u64; 2] }
+
+            let foo = Foo {
+                a: &[&Bar { b: &[1,2] }, &Bar { b: &[3,4] } ]
+            };
+            print(foo.a[1].b[1]);
+            foo.a[1].b[1] = 20;
+            print(foo.a[1].b[1]);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_index_deep_nesting_all_on_heap_minimize() {
+        let source = r#"
+            struct Foo<T>(T);
+
+            let foo = Foo(&10);
+            let bar = Foo(&foo);
+            print(*(*bar.0).0);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_heap_safepoints() {
+        let source = r#"
+            let a = &1;
+            let b = &2;
+            print(*a);
+            print(*b);
+            let c = &3;
+            print(*c);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_heap_safepoints_2() {
+        let source = r#"
+            let x = &10;
+
+            let a = *x;
+            let b = &20;
+
+            let c = *x;
+            let d = &30;
+
+            assert(a == 10);
+            assert(*b == 20);
+            assert(c == 10);
+            assert(*d == 30);
+            assert(*x == 10);
+
+            let e = &20;
+            assert(*e == 20);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_heap_safepoints_zsts() {
+        let source = r#"
+            let x = &();
+
+            let a = *x;
+            let b = &();
+
+            let c = *x;
+            let d = &();
+
+            assert(a == ());
+            assert(*b == ());
+            assert(c == ());
+            assert(*d == ());
+            assert(*x == ());
+
+            let e = &();
+            assert(*e == ());
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_heap_safepoints_nested_functions() {
+        let source = r#"
+            fn foo() -> &u64 {
+                bar()
+            }
+
+            fn bar() -> &u64 {
+                &10
+            }
+
+            let a = &5;
+            let b = foo();
+            print(*a);
+            print(*b);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_heap_safepoints_in_struct() {
+        let source = r#"
+            struct X { a: &u64, b: &u64 }
+
+            let a = X { a: &1, b: &2 };
+            let b = &10;
+            assert(*a.a == 1);
+            assert(*a.b == 2);
+            assert(*b == 10);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_dyn_array() {
+        let source = r#"
+            let len = 100;
+            let a = &[20; len];
+            print(a[1]);
+            let b = &10;
+            assert(*b == 10);
+            print(a[0]);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_ref_of_empty_array() {
+        let source = r#"
+            let a: &[i64; 0] = &[];
+            print(a.length);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_empty_dyn_array() {
+        let source = r#"
+            let a: &[i64] = &[];
+            print(a.length);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_dyn_array_from_fixed_array() {
+        let source = r#"
+            fn make() -> &[i64] {
+                &[1, 2, 3]
+            }
+            let a = make();
+            print(a.length);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_dyn_array_from_fixed_array_repeat() {
+        let source = r#"
+            fn make() -> &[i64] {
+                &[20; 5]
+            }
+            let a = make();
+            print(a[2]);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_no_safepoints() {
+        let source = r#"
+            let a = 10;
+            print(a);
         "#;
         run_ok(source);
     }

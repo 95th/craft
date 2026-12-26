@@ -1,8 +1,8 @@
 use crate::{
     Error, FxIndexMap,
     ast::{
-        AstNodes, BinaryAssignOp, BinaryOp, Closure, Expr, ExprId, FnDecl, Span, Stmt, StmtId,
-        StructDecl, StructExpr, TupleStructDecl, Type, TypeId,
+        AstNodes, BinaryOp, Closure, Expr, ExprId, FnDecl, Span, Stmt, StmtId, StructDecl,
+        StructExpr, TupleStructDecl, Type, TypeId,
     },
     diagnostics::Diagnostics,
     interner::{StrId, StrInterner},
@@ -346,6 +346,7 @@ fn typ(p: &mut Parser) -> TypeId {
         Fn => fn_typ(p),
         OpenParen => tuple_typ(p),
         OpenBracket => array_typ(p),
+        Ampersand => ref_typ(p),
         _ => {
             p.error("unexpected token");
             p.ast.types.alloc(Type::Error, p.scanner.span())
@@ -440,11 +441,23 @@ fn tuple_typ(p: &mut Parser) -> TypeId {
 fn array_typ(p: &mut Parser) -> TypeId {
     p.advance();
     let start = p.prev_span;
-    let element_typ = typ(p);
-    p.consume(CloseBracket, "expect ']'");
-    p.ast
-        .types
-        .alloc(Type::Array(element_typ), start.to(p.prev_span))
+    let element = typ(p);
+    let typ = if p.eat(Semicolon) {
+        let len = expression(p);
+        p.consume(CloseBracket, "expect ']'");
+        Type::Array { element, len }
+    } else {
+        p.consume(CloseBracket, "expect ']'");
+        Type::DynArray { element }
+    };
+    p.ast.types.alloc(typ, start.to(p.prev_span))
+}
+
+fn ref_typ(p: &mut Parser) -> TypeId {
+    p.advance();
+    let start = p.prev_span;
+    let typ = typ(p);
+    p.ast.types.alloc(Type::Ref(typ), start.to(p.prev_span))
 }
 
 fn expression(p: &mut Parser) -> ExprId {
@@ -493,12 +506,12 @@ fn array(p: &mut Parser) -> ExprId {
 
     let expr = expression(p);
     if p.eat(Semicolon) {
-        let count = expression(p);
+        let len = expression(p);
         p.consume(CloseBracket, "expect ']'");
         return p
             .ast
             .exprs
-            .alloc(Expr::ArrayRepeat { expr, count }, start.to(p.prev_span));
+            .alloc(Expr::ArrayRepeat { expr, len }, start.to(p.prev_span));
     }
 
     let mut exprs = vec![expr];
@@ -562,12 +575,12 @@ fn binary(p: &mut Parser, lhs: ExprId) -> ExprId {
 
 fn binary_assign(p: &mut Parser, lhs: ExprId) -> ExprId {
     let op = match p.token {
-        PlusEqual => BinaryAssignOp::Add,
-        MinusEqual => BinaryAssignOp::Sub,
-        StarEqual => BinaryAssignOp::Mul,
-        SlashEqual => BinaryAssignOp::Div,
-        BarEqual => BinaryAssignOp::BitOr,
-        AmpersandEqual => BinaryAssignOp::BitAnd,
+        PlusEqual => BinaryOp::Add,
+        MinusEqual => BinaryOp::Sub,
+        StarEqual => BinaryOp::Mul,
+        SlashEqual => BinaryOp::Div,
+        BarEqual => BinaryOp::BitOr,
+        AmpersandEqual => BinaryOp::BitAnd,
         _ => unreachable!(),
     };
     let precedence = p.token.precedence() as u8;
@@ -598,6 +611,7 @@ fn check_valid_assignment_target(p: &mut Parser, expr: ExprId) {
             | Expr::StructField { .. }
             | Expr::TupleField { .. }
             | Expr::ArrayIndex { .. }
+            | Expr::Deref(..)
     ) {
         p.error_at("invalid assignment target", span);
     }
@@ -697,21 +711,18 @@ fn unary(p: &mut Parser) -> ExprId {
     p.advance();
     let start = p.prev_span;
     let expr = parse_precedence(p, Precedence::Unary as u8);
-    match op {
-        Bang => p.ast.exprs.alloc(Expr::Not(expr), start.to(p.prev_span)),
-        Minus => {
-            match p.ast.exprs[expr] {
-                Expr::Int(n) => return p.ast.exprs.alloc(Expr::Int(-n), start.to(p.prev_span)),
-                Expr::Number(n) => {
-                    return p.ast.exprs.alloc(Expr::Number(-n), start.to(p.prev_span));
-                }
-                _ => {}
-            }
-
-            p.ast.exprs.alloc(Expr::Negate(expr), start.to(p.prev_span))
-        }
+    let expr = match op {
+        Bang => Expr::Not(expr),
+        Minus => match p.ast.exprs[expr] {
+            Expr::Int(n) => Expr::Int(-n),
+            Expr::Number(n) => Expr::Number(-n),
+            _ => Expr::Negate(expr),
+        },
+        Ampersand => Expr::Alloc(expr),
+        Star => Expr::Deref(expr),
         _ => unreachable!(),
-    }
+    };
+    p.ast.exprs.alloc(expr, start.to(p.prev_span))
 }
 
 fn integer(p: &mut Parser) -> ExprId {
@@ -1005,7 +1016,7 @@ fn parse_prefix(p: &mut Parser) -> Option<ExprId> {
     Some(match p.token {
         OpenParen => tuple(p),
         OpenBracket => array(p),
-        Minus | Bang => unary(p),
+        Minus | Bang | Star | Ampersand => unary(p),
         IntegerLiteral => integer(p),
         NumberLiteral => number(p),
         StringLiteral => string(p),
