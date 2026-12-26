@@ -206,10 +206,11 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 "-C",
                 "link-dead-code",
             ])
-            .stderr(std::io::stderr())
             .output()
             .map_err(|e| Error::Codegen(e.to_string()))?;
         if !out.status.success() {
+            let err = String::from_utf8_lossy_owned(out.stderr);
+            println!("{err}");
             return Err(Error::Codegen(format!("{}", out.status)));
         }
 
