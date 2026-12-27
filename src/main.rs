@@ -3039,4 +3039,72 @@ mod tests {
         "#;
         run_ok(source);
     }
+
+    #[test]
+    fn test_nested_heap_references() {
+        let source = r#"
+            struct Foo { bar: &Bar }
+            struct Bar { baz: &[Baz] }
+            struct Baz { n: &u64 }
+
+            let f = Foo {
+                bar: &Bar {
+                    baz: &[
+                        Baz { n: &1 },
+                        Baz { n: &2 }
+                    ]
+                }
+            };
+            let safepoint = &10;
+            print(*f.bar.baz[0].n);
+            print(*safepoint);
+        "#;
+        run_ok(source);
+    }
+    #[test]
+    fn test_nested_heap_references_2() {
+        let source = r#"
+            struct Foo { bar: &Bar }
+            struct Bar { baz: &[Baz] }
+            struct Baz { n: &u64 }
+
+            let b = &[
+                Baz { n: &1 },
+                Baz { n: &2 }
+            ];
+            print(*b[0].n);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_ref_in_stack_array() {
+        let source = r#"
+            let b = [&1, &2];
+            assert(*b[0] == 1);
+            assert(*b[1] == 2);
+            
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_ref_in_heap_array() {
+        let source = r#"
+            let b = &[&1, &2];
+            assert(*b[0] == 1);
+            assert(*b[1] == 2);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_ref_in_heap_array_2() {
+        let source = r#"
+            let r = &1;
+            let b = &[r, r];
+            assert(*b[0] == 1);
+        "#;
+        run_ok(source);
+    }
 }
