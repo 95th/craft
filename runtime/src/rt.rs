@@ -19,7 +19,7 @@ pub extern "C" fn craft_alloc(size: u64, layout: &'static Layout) -> *mut u8 {
 
     HEAP.with_borrow_mut(|heap| {
         let size = size as usize;
-        if !heap.can_allocate(size) {
+        if cfg!(feature = "stress-gc") || !heap.can_allocate(size) {
             let roots = collect_roots();
             heap.reserve(size, &roots);
         }
