@@ -2153,9 +2153,9 @@ mod tests {
             struct Outer { id: u64, inner: Inner }
             struct Pair { a: u64, b: string }
 
-            fn make(i: u64) -> Pair { Pair { a: i, b: "tmp" } }
+            fn make(i: u64) -> &Pair { &Pair { a: i, b: "tmp" } }
 
-            let keep = Outer { id: 7, inner: Inner { text: "deep survivor" } };
+            let keep = &Outer { id: 7, inner: Inner { text: "deep survivor" } };
             let total = 0;
             for (let i = 0; i < 10000; i += 1) {
                 let p = make(i);
