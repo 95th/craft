@@ -385,11 +385,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     .into()
             }
             ir::RValue::String(s) => self.gen_string(*s)?.into(),
-            ir::RValue::HeapAlloc(operand) => {
-                let value = self.gen_operand(operand)?;
-                let typ = value.get_type();
+            ir::RValue::HeapAlloc(typ) => {
+                let typ = self.typ(*typ);
                 let size = typ.size_of().unwrap();
-                println!("{size}");
                 let layout = self.layout_of(typ);
                 let result = self.builder.build_call(
                     self.builtin_functions["craft_alloc"],
@@ -401,7 +399,6 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     .basic()
                     .unwrap()
                     .into_pointer_value();
-                self.builder.build_store(ptr, value)?;
                 ptr.into()
             }
             ir::RValue::HeapAllocArray { element, len } => {

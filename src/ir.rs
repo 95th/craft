@@ -196,10 +196,10 @@ impl<'a> Lowering<'a> {
                 let symbol = self.ast.stmts.value_binding(stmt);
                 let typ = self.concrete_typ(self.tcx.symbol_types[&symbol]);
                 let reg = if self.tcx.captured_symbols.contains(&symbol) {
-                    let typ = self.tcx.types.reference(typ);
-                    let operand = self.lower_expr(init);
-                    let dest = self.new_reg(typ, None);
-                    self.store_value(Place::Reg(dest), RValue::HeapAlloc(operand), span);
+                    let heap_typ = self.tcx.types.reference(typ);
+                    let dest = self.new_reg(heap_typ, None);
+                    self.store_value(Place::Reg(dest), RValue::HeapAlloc(typ), span);
+                    self.lower_expr_into(Place::Reg(dest).deref(), init);
                     Place::Reg(dest)
                 } else {
                     let reg = Place::Reg(self.new_reg(typ, None));
@@ -219,10 +219,10 @@ impl<'a> Lowering<'a> {
                 let mut reg = self.new_reg(typ, Some(index));
                 let typ = self.tcx.symbol_types[&symbol];
                 if self.tcx.captured_symbols.contains(&symbol) {
-                    let typ = self.tcx.types.reference(typ);
-                    let dest = self.new_reg(typ, None);
-                    let operand = Operand::Place(Place::Reg(reg));
-                    self.store_value(Place::Reg(dest), RValue::HeapAlloc(operand), span);
+                    let heap_typ = self.tcx.types.reference(typ);
+                    let dest = self.new_reg(heap_typ, None);
+                    self.store_value(Place::Reg(dest), RValue::HeapAlloc(typ), span);
+                    self.store_value(Place::Reg(dest).deref(), RValue::reg(reg), span);
                     reg = dest;
                 }
                 self.symbol_registers.insert(symbol, Place::Reg(reg));
@@ -434,8 +434,12 @@ impl<'a> Lowering<'a> {
                 if let Typ::DynArray(..) = self.resolve_typ(typ) {
                     self.lower_expr_into(dest, e);
                 } else {
-                    let operand = self.lower_expr(e);
-                    self.store_value(dest, RValue::HeapAlloc(operand), span);
+                    let typ = match self.tcx.types.shallow_resolve(typ) {
+                        Typ::Ref(t) => *t,
+                        _ => unreachable!(),
+                    };
+                    self.store_value(dest.clone(), RValue::HeapAlloc(typ), span);
+                    self.lower_expr_into(dest.deref(), e);
                 }
             }
             ast::Expr::Block { ref stmts, expr } => {
@@ -590,29 +594,22 @@ impl<'a> Lowering<'a> {
                 match self.tcx.types.shallow_resolve(typ).clone() {
                     Typ::Closure(f) => {
                         let typ = self.closure_value_typ(typ);
-                        let env_typ = match self.tcx.types.shallow_resolve(typ) {
+                        let env_ref_typ = match self.tcx.types.shallow_resolve(typ) {
                             Typ::Tuple(fields) => fields[1],
                             _ => unreachable!(),
                         };
-                        let env_typ = match self.tcx.types.shallow_resolve(env_typ) {
+                        let env_typ = match self.tcx.types.shallow_resolve(env_ref_typ) {
                             Typ::Ref(t) => *t,
                             _ => unreachable!(),
                         };
-                        let env = self.new_reg(env_typ, None);
+                        self.store_constant(dest.field(0), Constant::Function(function_id), span);
+                        self.store_value(dest.field(1), RValue::HeapAlloc(env_typ), span);
+
+                        let env = dest.field(1).deref();
                         for (i, (symbol, _)) in f.captures.iter().enumerate() {
                             let place = self.symbol_registers[symbol].clone();
-                            self.store_value(
-                                Place::Reg(env).field(i as u16),
-                                RValue::place(place),
-                                span,
-                            );
+                            self.store_value(env.field(i as u16), RValue::place(place), span);
                         }
-                        self.store_constant(dest.field(0), Constant::Function(function_id), span);
-                        self.store_value(
-                            dest.field(1),
-                            RValue::HeapAlloc(Operand::Place(Place::Reg(env))),
-                            span,
-                        );
                     }
                     Typ::Fn(..) => self.store_constant(dest, Constant::Function(function_id), span),
                     _ => unreachable!(),
@@ -713,12 +710,7 @@ impl<'a> Lowering<'a> {
                 };
                 arr.index(index)
             }
-            ast::Expr::Deref(e) => {
-                let typ = self.tcx.expr_types[&e];
-                let tmp = Place::Reg(self.new_reg(typ, None));
-                self.lower_expr_into(tmp.clone(), e);
-                tmp.deref()
-            }
+            ast::Expr::Deref(e) => self.lower_place(e).deref(),
             _ => {
                 let tmp = self.new_reg_for_expr(expr);
                 self.lower_expr_into(Place::Reg(tmp), expr);
@@ -1404,7 +1396,7 @@ pub enum RValue {
     F64Neg(Operand),
     I64Neg(Operand),
     String(StrId),
-    HeapAlloc(Operand),
+    HeapAlloc(TypId),
     HeapAllocArray {
         element: TypId,
         len: Operand,
