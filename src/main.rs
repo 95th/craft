@@ -752,6 +752,25 @@ mod tests {
     }
 
     #[test]
+    fn test_loop_break_expr_mismatch() {
+        let source = r#"
+            fn foo() {
+                let i = 0;
+                loop {
+                    print(i);
+                    i += 1;
+                    if i == 10 {
+                        break "hello";
+                    }
+                }
+            }
+
+            print(foo());
+        "#;
+        run_err(source, Error::TypeCheck);
+    }
+
+    #[test]
     fn test_functions() {
         let source = r#"
             fn foo(n: f64) {
