@@ -3107,4 +3107,20 @@ mod tests {
         "#;
         run_ok(source);
     }
+
+    #[test]
+    fn test_dyn_array_in_struct() {
+        let source = r#"
+            struct Foo {
+                a: &[i64]
+            }
+
+            let n = 3;
+            let f = &Foo { a: &[10; n] };
+            let x = &5;
+            print(*x);
+            print(f.a[0]);
+        "#;
+        run_ok(source);
+    }
 }

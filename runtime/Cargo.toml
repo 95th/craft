@@ -6,7 +6,7 @@ edition = "2024"
 [features]
 trace = []
 stress-gc = []
-default = []
+default = ["stress-gc"]
 
 [dependencies]
 backtrace = "0.3.77"

@@ -821,11 +821,21 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 self.context.struct_type(&fields, false).into()
             }
             Typ::Array(t, len) => self.typ(t).array_type(len).into(),
-            Typ::String | Typ::DynArray(..) => self
+            Typ::String => self
                 .context
                 .struct_type(
                     &[
                         self.context.ptr_type(AddressSpace::default()).into(),
+                        self.context.i64_type().into(),
+                    ],
+                    false,
+                )
+                .into(),
+            Typ::DynArray(..) => self
+                .context
+                .struct_type(
+                    &[
+                        self.context.ptr_type(AddressSpace::from(GC_HEAP)).into(),
                         self.context.i64_type().into(),
                     ],
                     false,
