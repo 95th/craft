@@ -714,6 +714,26 @@ mod tests {
     }
 
     #[test]
+    fn test_loop_diverges() {
+        let source = r#"
+            fn foo() -> string {
+                let i = 0;
+                loop {
+                    print(i);
+                    i += 1;
+                    if i < 10 {
+                        continue;
+                    }
+                    return "hello";
+                }
+            }
+
+            print(foo());
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
     fn test_functions() {
         let source = r#"
             fn foo(n: f64) {
