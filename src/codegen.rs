@@ -120,10 +120,6 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let unit_ty = self.context.struct_type(&[], false);
         let run_ty = unit_ty.fn_type(&[], false);
         let run_fn = self.module.add_function("craft_main", run_ty, None);
-        run_fn.add_attribute(
-            Loc::Function,
-            self.context.create_string_attribute("frame-pointer", "all"),
-        );
         run_fn.set_gc("statepoint-example");
         if let Some(debug) = self.debug.as_mut() {
             debug.set_function(run_fn, &self.builder);
@@ -792,10 +788,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let fun = self
             .module
             .add_function(name, fn_typ, Some(Linkage::Internal));
-        fun.add_attribute(
-            Loc::Function,
-            self.context.create_string_attribute("frame-pointer", "all"),
-        );
+
         fun.set_gc("statepoint-example");
         self.functions.insert(function, fun);
         self.function_worklist.push_back(function);
