@@ -87,7 +87,7 @@ impl Heap {
                 }
                 let new_obj = self.raw.forward_obj(obj, to_heap);
                 unsafe {
-                    *(obj as *mut *mut u8) = new_obj;
+                    *(ptr as *mut *mut u8) = new_obj;
                 }
             }
             Layout::Struct { fields } => {

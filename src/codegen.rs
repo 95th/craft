@@ -192,6 +192,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             FileType::Assembly,
             Path::new("target/craft/main.s"),
         )?;
+        self.module.print_to_file("target/craft/main.ll")?;
 
         let out = Command::new("cargo")
             .args([
