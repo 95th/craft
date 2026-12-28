@@ -12,10 +12,11 @@ use crate::{
 };
 pub use ast::BinaryOp;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct LoopContext {
     continue_target: BasicBlockId,
     break_target: BasicBlockId,
+    break_dest: Place,
 }
 
 pub struct Lowering<'a> {
@@ -489,6 +490,19 @@ impl<'a> Lowering<'a> {
                 let place = self.lower_place(lhs);
                 self.lower_expr_into(place, rhs);
             }
+            ast::Expr::Loop { body } => {
+                let loop_block = self.create_block("loop_body");
+                let next_block = self.create_block("loop_next");
+                self.set_terminator(Terminator::Jump { target: loop_block });
+
+                self.current_block = loop_block;
+                self.enter_loop(loop_block, next_block, dest);
+                self.lower_expr(body);
+                self.loop_contexts.pop();
+                self.set_terminator(Terminator::Jump { target: loop_block });
+
+                self.current_block = next_block;
+            }
             ast::Expr::While { cond, body } => {
                 let body_block = self.create_block("while_body");
                 let cond_block = self.create_block("while_cond");
@@ -502,7 +516,7 @@ impl<'a> Lowering<'a> {
                 });
 
                 self.current_block = body_block;
-                self.enter_loop(cond_block, merge_block);
+                self.enter_loop(cond_block, merge_block, dest);
                 self.lower_expr(body);
                 self.loop_contexts.pop();
                 self.set_terminator(Terminator::Jump { target: cond_block });
@@ -543,7 +557,7 @@ impl<'a> Lowering<'a> {
                 }
 
                 self.current_block = body_block;
-                self.enter_loop(incr_block, merge_block);
+                self.enter_loop(incr_block, merge_block, dest);
                 self.lower_expr(body);
                 self.loop_contexts.pop();
                 self.set_terminator(Terminator::Jump { target: incr_block });
@@ -565,17 +579,26 @@ impl<'a> Lowering<'a> {
 
                 self.current_block = merge_block;
             }
-            ast::Expr::Break => {
-                let context = *self.loop_contexts.last().unwrap();
+            ast::Expr::Break(expr) => {
+                let LoopContext {
+                    break_target,
+                    ref break_dest,
+                    ..
+                } = *self.loop_contexts.last().unwrap();
+                if let Some(expr) = expr {
+                    self.lower_expr_into(break_dest.clone(), expr);
+                }
                 self.set_terminator(Terminator::Jump {
-                    target: context.break_target,
+                    target: break_target,
                 });
                 self.current_block = self.create_block("break_next");
             }
             ast::Expr::Continue => {
-                let context = *self.loop_contexts.last().unwrap();
+                let LoopContext {
+                    continue_target, ..
+                } = *self.loop_contexts.last().unwrap();
                 self.set_terminator(Terminator::Jump {
-                    target: context.continue_target,
+                    target: continue_target,
                 });
 
                 self.current_block = self.create_block("continue_next");
@@ -622,19 +645,6 @@ impl<'a> Lowering<'a> {
             | ast::Expr::Deref(..) => {
                 let place = self.lower_place(expr);
                 self.store_value(dest, RValue::place(place), span);
-            }
-            ast::Expr::Loop { body } => {
-                let loop_block = self.create_block("loop_body");
-                let next_block = self.create_block("loop_next");
-                self.set_terminator(Terminator::Jump { target: loop_block });
-
-                self.current_block = loop_block;
-                self.enter_loop(loop_block, next_block);
-                self.lower_expr(body);
-                self.loop_contexts.pop();
-                self.set_terminator(Terminator::Jump { target: loop_block });
-
-                self.current_block = next_block;
             }
             ast::Expr::Error => unreachable!(),
         }
@@ -840,10 +850,16 @@ impl<'a> Lowering<'a> {
             .push(statement);
     }
 
-    fn enter_loop(&mut self, continue_target: BasicBlockId, break_target: BasicBlockId) {
+    fn enter_loop(
+        &mut self,
+        continue_target: BasicBlockId,
+        break_target: BasicBlockId,
+        break_dest: Place,
+    ) {
         self.loop_contexts.push(LoopContext {
             continue_target,
             break_target,
+            break_dest,
         })
     }
 

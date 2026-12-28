@@ -32,6 +32,7 @@ pub struct TypeChecker<'a> {
     bcx: BindCtxt,
     types: TypeContext,
     containing_return_typ: Option<TypId>,
+    containing_loop_typ: Option<TypId>,
     symbol_types: FxHashMap<SymbolId, TypId>,
     captured_symbols: FxHashSet<SymbolId>,
     expr_types: FxHashMap<ExprId, TypId>,
@@ -56,6 +57,7 @@ impl<'a> TypeChecker<'a> {
             bcx,
             types: TypeContext::new(),
             containing_return_typ: None,
+            containing_loop_typ: None,
             symbol_types: FxHashMap::default(),
             captured_symbols: FxHashSet::default(),
             expr_types: FxHashMap::default(),
@@ -548,22 +550,60 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
         Expr::Block { ref stmts, expr } => crate::stack_safe(|| check_scope(c, stmts, expr)),
         Expr::Loop { body } => {
             let prev_diverges = c.diverges;
+            let loop_typ = c.types.fresh_var();
+            let prev_containing_loop_typ = c.containing_loop_typ.replace(loop_typ);
             let body_typ = check_expr(c, body);
             c.diverges = prev_diverges;
+            c.containing_loop_typ = prev_containing_loop_typ;
             c.coerce(body, c.types.unit, body_typ, c.ast.exprs.span(body));
-            c.types.never
+            loop_typ
         }
         Expr::While { cond, body } => {
             let cond_typ = check_expr(c, cond);
+            let prev_containing_loop_typ = c.containing_loop_typ.replace(c.types.unit);
             c.coerce(cond, c.types.bool, cond_typ, c.ast.exprs.span(cond));
             let prev_diverges = c.diverges;
             let body_typ = check_expr(c, body);
             c.diverges = prev_diverges;
+            c.containing_loop_typ = prev_containing_loop_typ;
             c.coerce(body, c.types.unit, body_typ, c.ast.exprs.span(body));
             c.types.unit
         }
-        Expr::Break => {
+        Expr::For {
+            init,
+            cond,
+            incr,
+            body,
+        } => {
+            if let Some(init) = init {
+                check_stmt(c, init);
+            }
+            if let Some(cond) = cond {
+                let typ = check_expr(c, cond);
+                c.coerce(cond, c.types.bool, typ, c.ast.exprs.span(cond));
+            }
+            if let Some(incr) = incr {
+                let prev_diverges = c.diverges;
+                check_expr(c, incr);
+                c.diverges = prev_diverges;
+            }
+            let prev_diverges = c.diverges;
+            let prev_containing_loop_typ = c.containing_loop_typ.replace(c.types.unit);
+            let body_typ = check_expr(c, body);
+            c.diverges = prev_diverges;
+            c.containing_loop_typ = prev_containing_loop_typ;
+            c.coerce(body, c.types.unit, body_typ, c.ast.exprs.span(body));
+            c.types.unit
+        }
+        Expr::Break(expr) => {
             c.diverges = true;
+            let t = if let Some(expr) = expr {
+                check_expr(c, expr)
+            } else {
+                c.types.unit
+            };
+            let loop_typ = c.containing_loop_typ.unwrap();
+            c.unify(loop_typ, t, c.ast.exprs.span(node));
             c.types.never
         }
         Expr::Continue => {
@@ -689,30 +729,6 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
                     c.types.fresh_var()
                 }
             }
-        }
-        Expr::For {
-            init,
-            cond,
-            incr,
-            body,
-        } => {
-            if let Some(init) = init {
-                check_stmt(c, init);
-            }
-            if let Some(cond) = cond {
-                let typ = check_expr(c, cond);
-                c.coerce(cond, c.types.bool, typ, c.ast.exprs.span(cond));
-            }
-            if let Some(incr) = incr {
-                let prev_diverges = c.diverges;
-                check_expr(c, incr);
-                c.diverges = prev_diverges;
-            }
-            let prev_diverges = c.diverges;
-            let body_typ = check_expr(c, body);
-            c.diverges = prev_diverges;
-            c.coerce(body, c.types.unit, body_typ, c.ast.exprs.span(body));
-            c.types.unit
         }
         Expr::Array(ref elements) => {
             let element_typ = c.types.fresh_var();

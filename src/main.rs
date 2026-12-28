@@ -721,10 +721,28 @@ mod tests {
                 loop {
                     print(i);
                     i += 1;
-                    if i < 10 {
-                        continue;
+                    if i == 10 {
+                        return "hello";
                     }
-                    return "hello";
+                }
+            }
+
+            print(foo());
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_loop_break_expr() {
+        let source = r#"
+            fn foo() -> string {
+                let i = 0;
+                loop {
+                    print(i);
+                    i += 1;
+                    if i == 10 {
+                        break "hello";
+                    }
                 }
             }
 

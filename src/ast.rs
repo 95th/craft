@@ -91,7 +91,7 @@ pub enum Expr {
         incr: Option<ExprId>,
         body: ExprId,
     },
-    Break,
+    Break(Option<ExprId>),
     Continue,
     Call {
         callee: ExprId,

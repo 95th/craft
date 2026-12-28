@@ -438,7 +438,17 @@ fn bind_expr(b: &mut Binder, node: ExprId) {
             }
             bind_expr(b, callee);
         }
-        Expr::Break | Expr::Continue => {
+        Expr::Break(expr) => {
+            if b.loop_depth == 0 {
+                b.diagnostics
+                    .push("cannot use outside of a loop", b.ast.exprs.span(node));
+                b.has_error = true;
+            }
+            if let Some(expr) = expr {
+                bind_expr(b, expr);
+            }
+        }
+        Expr::Continue => {
             if b.loop_depth == 0 {
                 b.diagnostics
                     .push("cannot use outside of a loop", b.ast.exprs.span(node));

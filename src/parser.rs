@@ -757,7 +757,11 @@ fn boolean(p: &mut Parser) -> ExprId {
 
 fn break_expr(p: &mut Parser) -> ExprId {
     p.advance();
-    p.ast.exprs.alloc(Expr::Break, p.prev_span)
+    let mut expr = None;
+    if p.token != Semicolon {
+        expr = Some(expression(p));
+    }
+    p.ast.exprs.alloc(Expr::Break(expr), p.prev_span)
 }
 
 fn continue_expr(p: &mut Parser) -> ExprId {

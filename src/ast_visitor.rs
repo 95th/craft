@@ -39,8 +39,13 @@ impl AstNodes {
             | ast::Expr::Int(_)
             | ast::Expr::String(..)
             | ast::Expr::Variable { .. }
-            | ast::Expr::Break
             | ast::Expr::Continue => {}
+
+            ast::Expr::Break(expr) => {
+                if let Some(expr) = expr {
+                    self.visit_expr(expr, visitor);
+                }
+            }
 
             ast::Expr::Not(expr)
             | ast::Expr::Negate(expr)
