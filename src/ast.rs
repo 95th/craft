@@ -78,6 +78,9 @@ pub enum Expr {
         stmts: Box<[StmtId]>,
         expr: Option<ExprId>,
     },
+    Loop {
+        body: ExprId,
+    },
     While {
         cond: ExprId,
         body: ExprId,

@@ -419,6 +419,11 @@ fn bind_expr(b: &mut Binder, node: ExprId) {
                 bind_expr(b, else_clause)
             }
         }
+        Expr::Loop { body } => {
+            b.loop_depth += 1;
+            bind_expr(b, body);
+            b.loop_depth -= 1;
+        }
         Expr::While { cond, body } => {
             bind_expr(b, cond);
             b.loop_depth += 1;

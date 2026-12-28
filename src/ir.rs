@@ -615,11 +615,28 @@ impl<'a> Lowering<'a> {
                     _ => unreachable!(),
                 };
             }
-            ast::Expr::Error => unreachable!(),
-            _ => {
+            ast::Expr::Variable { .. }
+            | ast::Expr::TupleField { .. }
+            | ast::Expr::StructField { .. }
+            | ast::Expr::ArrayIndex { .. }
+            | ast::Expr::Deref(..) => {
                 let place = self.lower_place(expr);
                 self.store_value(dest, RValue::place(place), span);
             }
+            ast::Expr::Loop { body } => {
+                let loop_block = self.create_block("loop_body");
+                let next_block = self.create_block("loop_next");
+                self.set_terminator(Terminator::Jump { target: loop_block });
+
+                self.current_block = loop_block;
+                self.enter_loop(loop_block, next_block);
+                self.lower_expr(body);
+                self.loop_contexts.pop();
+                self.set_terminator(Terminator::Jump { target: loop_block });
+
+                self.current_block = next_block;
+            }
+            ast::Expr::Error => unreachable!(),
         }
     }
 

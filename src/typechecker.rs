@@ -546,6 +546,13 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
             }
         }
         Expr::Block { ref stmts, expr } => crate::stack_safe(|| check_scope(c, stmts, expr)),
+        Expr::Loop { body } => {
+            let prev_diverges = c.diverges;
+            let body_typ = check_expr(c, body);
+            c.diverges = prev_diverges;
+            c.coerce(body, c.types.unit, body_typ, c.ast.exprs.span(body));
+            c.types.never
+        }
         Expr::While { cond, body } => {
             let cond_typ = check_expr(c, cond);
             c.coerce(cond, c.types.bool, cond_typ, c.ast.exprs.span(cond));

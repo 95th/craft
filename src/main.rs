@@ -682,6 +682,38 @@ mod tests {
     }
 
     #[test]
+    fn test_loop() {
+        let source = r#"
+            let a = 10;
+            loop {
+                if a <= 0 {
+                    break;
+                }
+                print(a);
+                a = a - 1;
+            }
+            print(100);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_loop_continue() {
+        let source = r#"
+            let i = 0;
+            loop {
+                print(i);
+                i += 1;
+                if i < 10 {
+                    continue;
+                }
+                break;
+            }
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
     fn test_functions() {
         let source = r#"
             fn foo(n: f64) {

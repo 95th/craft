@@ -75,6 +75,9 @@ impl AstNodes {
                     self.visit_expr(expr, visitor);
                 }
             }
+            ast::Expr::Loop { body } => {
+                self.visit_expr(body, visitor);
+            }
             ast::Expr::While { cond, body } => {
                 self.visit_expr(cond, visitor);
                 self.visit_expr(body, visitor);

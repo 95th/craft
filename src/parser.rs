@@ -868,6 +868,16 @@ fn if_expr(p: &mut Parser) -> ExprId {
     )
 }
 
+fn loop_expr(p: &mut Parser) -> ExprId {
+    p.advance();
+    let start = p.prev_span;
+    p.consume(OpenBrace, "expect '{'");
+    let body = block_expr(p);
+    p.ast
+        .exprs
+        .alloc(Expr::Loop { body }, start.to(p.prev_span))
+}
+
 fn while_expr(p: &mut Parser) -> ExprId {
     p.advance();
     let start = p.prev_span;
@@ -1026,6 +1036,7 @@ fn parse_prefix(p: &mut Parser) -> Option<ExprId> {
         Return => return_expr(p),
         Identifier => variable(p),
         If => if_expr(p),
+        Loop => loop_expr(p),
         While => while_expr(p),
         For => for_expr(p),
         OpenBrace => {
