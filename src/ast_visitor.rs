@@ -39,9 +39,19 @@ impl AstNodes {
             | ast::Expr::Int(_)
             | ast::Expr::String(..)
             | ast::Expr::Variable { .. }
-            | ast::Expr::Break
             | ast::Expr::Continue => {}
-            ast::Expr::Not(expr) | ast::Expr::Negate(expr) => self.visit_expr(expr, visitor),
+
+            ast::Expr::Break(expr) => {
+                if let Some(expr) = expr {
+                    self.visit_expr(expr, visitor);
+                }
+            }
+
+            ast::Expr::Not(expr)
+            | ast::Expr::Negate(expr)
+            | ast::Expr::Alloc(expr)
+            | ast::Expr::Deref(expr) => self.visit_expr(expr, visitor),
+
             ast::Expr::Binary { lhs, rhs, .. }
             | ast::Expr::BinaryAssign { lhs, rhs, .. }
             | ast::Expr::And { lhs, rhs }
@@ -50,6 +60,7 @@ impl AstNodes {
                 self.visit_expr(lhs, visitor);
                 self.visit_expr(rhs, visitor);
             }
+
             ast::Expr::If {
                 cond,
                 then_clause,
@@ -68,6 +79,9 @@ impl AstNodes {
                 if let Some(expr) = expr {
                     self.visit_expr(expr, visitor);
                 }
+            }
+            ast::Expr::Loop { body } => {
+                self.visit_expr(body, visitor);
             }
             ast::Expr::While { cond, body } => {
                 self.visit_expr(cond, visitor);
@@ -122,9 +136,8 @@ impl AstNodes {
                     self.visit_expr(*v, visitor);
                 }
             }
-            ast::Expr::ArrayRepeat { expr, count } => {
+            ast::Expr::ArrayRepeat { expr, .. } => {
                 self.visit_expr(expr, visitor);
-                self.visit_expr(count, visitor);
             }
             ast::Expr::ArrayIndex { array, index } => {
                 self.visit_expr(array, visitor);

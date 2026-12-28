@@ -1,0 +1,14 @@
+[package]
+name = "craft-runtime"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+trace = []
+stress-gc = []
+default = ["stress-gc"]
+
+[dependencies]
+backtrace = "0.3.77"
+memmap2 = "0.9.12"
+rustc-hash = "2.1.5"
