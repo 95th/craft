@@ -155,7 +155,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             if cfg!(feature = "opt") {
                 "default<O2>"
             } else {
-                "mem2reg,sroa"
+                "mem2reg"
             },
             &self.target_machine,
             PassBuilderOptions::create(),
