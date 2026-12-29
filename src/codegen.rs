@@ -15,7 +15,7 @@ use inkwell::{
     targets::{
         CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetData, TargetMachine,
     },
-    types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType},
+    types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType, PointerType},
     values::{BasicValueEnum, FunctionValue, GlobalValue, PointerValue, StructValue},
 };
 use rustc_hash::FxHashMap;
@@ -30,8 +30,6 @@ use crate::{
     typechecker::TyCtxt,
     types::{Typ, TypId},
 };
-
-const GC_HEAP: u16 = 1;
 
 pub struct Codegen<'ctx, 'a> {
     ir: &'a ir::Ir,
@@ -53,6 +51,8 @@ pub struct Codegen<'ctx, 'a> {
     debug: Option<DebugInfo<'ctx>>,
     layouts: Layouts,
     layout_pointers: FxHashMap<LayoutId, GlobalValue<'ctx>>,
+    ptr_t: PointerType<'ctx>,
+    gc_ptr_t: PointerType<'ctx>,
 }
 
 impl<'ctx, 'a> Codegen<'ctx, 'a> {
@@ -87,6 +87,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             .unwrap();
         module.set_triple(&triple);
         let target_data = target_machine.get_target_data();
+        let ptr_t = context.ptr_type(AddressSpace::default());
+        let gc_ptr_t = context.ptr_type(AddressSpace::from(1));
 
         Ok(Self {
             ir,
@@ -108,6 +110,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             debug,
             layouts: Layouts::new(),
             layout_pointers: FxHashMap::default(),
+            ptr_t,
+            gc_ptr_t,
         })
     }
 
@@ -726,10 +730,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         self.declare_builtin("craft_print_bool", &[self.context.bool_type().into()], None);
         self.declare_builtin(
             "craft_print_string",
-            &[
-                self.context.ptr_type(AddressSpace::default()).into(),
-                i64_type.into(),
-            ],
+            &[self.ptr_t.into(), i64_type.into()],
             None,
         );
         self.declare_builtin("craft_print_obj", &[], None);
@@ -739,11 +740,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 
     fn declare_alloc_fn(&mut self) {
         let i64_t = self.context.i64_type();
-        let ptr_t = self.context.ptr_type(AddressSpace::default());
-        let typ = self
-            .context
-            .ptr_type(AddressSpace::from(GC_HEAP))
-            .fn_type(&[i64_t.into(), ptr_t.into()], false);
+        let ptr_t = self.ptr_t;
+        let typ = self.gc_ptr_t.fn_type(&[i64_t.into(), ptr_t.into()], false);
         let alloc_fn = self
             .module
             .add_function("craft_alloc", typ, Some(Linkage::External));
@@ -807,7 +805,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             Typ::I64 | Typ::U64 => self.context.i64_type().into(),
             Typ::F64 => self.context.f64_type().into(),
             Typ::Bool => self.context.bool_type().into(),
-            Typ::Fn(..) => self.context.ptr_type(AddressSpace::default()).into(),
+            Typ::Fn(..) => self.ptr_t.into(),
             Typ::Unit | Typ::Never => self.context.struct_type(&[], false).into(),
             Typ::NamedStruct(t) => {
                 let fields: Vec<_> = t.fields.values().map(|t| self.typ(*t)).collect();
@@ -824,25 +822,16 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             Typ::Array(t, len) => self.typ(t).array_type(len).into(),
             Typ::String => self
                 .context
-                .struct_type(
-                    &[
-                        self.context.ptr_type(AddressSpace::default()).into(),
-                        self.context.i64_type().into(),
-                    ],
-                    false,
-                )
+                .struct_type(&[self.ptr_t.into(), self.context.i64_type().into()], false)
                 .into(),
             Typ::DynArray(..) => self
                 .context
                 .struct_type(
-                    &[
-                        self.context.ptr_type(AddressSpace::from(GC_HEAP)).into(),
-                        self.context.i64_type().into(),
-                    ],
+                    &[self.gc_ptr_t.into(), self.context.i64_type().into()],
                     false,
                 )
                 .into(),
-            Typ::Ref(..) => self.context.ptr_type(AddressSpace::from(GC_HEAP)).into(),
+            Typ::Ref(..) => self.gc_ptr_t.into(),
             Typ::Unknown(..) | Typ::TypeParam(..) | Typ::Closure(..) => unreachable!(),
         }
     }
@@ -898,7 +887,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 
     fn scalar_layout(&mut self) -> StructValue<'ctx> {
         let i64_t = self.context.i64_type();
-        let ptr_t = self.context.ptr_type(AddressSpace::default());
+        let ptr_t = self.ptr_t;
         self.context.const_struct(
             &[
                 ptr_t.const_null().into(),
@@ -911,7 +900,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 
     fn ref_layout(&mut self) -> StructValue<'ctx> {
         let i64_t = self.context.i64_type();
-        let ptr_t = self.context.ptr_type(AddressSpace::default());
+        let ptr_t = self.ptr_t;
         self.context.const_struct(
             &[
                 ptr_t.const_null().into(),
@@ -924,7 +913,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 
     fn struct_layout(&mut self, fields: &[FieldLayout]) -> StructValue<'ctx> {
         let i64_t = self.context.i64_type();
-        let ptr_t = self.context.ptr_type(AddressSpace::default());
+        let ptr_t = self.ptr_t;
         let field_t = self
             .context
             .struct_type(&[i64_t.into(), ptr_t.into()], false);
