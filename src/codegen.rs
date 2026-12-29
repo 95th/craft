@@ -235,7 +235,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     ) -> Result<(), BuilderError> {
         self.curr_fn = entry;
         self.curr_fn_value = Some(function);
-        self.define_regs(entry)?;
+        self.reg_map.clear();
         let blocks = self.ir.reachable_reverse_postorder(entry);
         if cfg!(feature = "trace") {
             println!("Block order for {entry:?}: {blocks:?}");
@@ -641,7 +641,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 
     fn gen_place(&mut self, place: &ir::Place) -> Result<PointerValue<'ctx>, BuilderError> {
         match place {
-            ir::Place::Reg(reg) => Ok(self.reg_map[reg]),
+            ir::Place::Reg(reg) => self.gen_reg(*reg),
             ir::Place::Field(base, index) => {
                 let obj = self.gen_place(base)?;
                 let base_typ = self.gen_place_typ(base);
@@ -688,22 +688,29 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         }
     }
 
-    fn define_regs(&mut self, entry: ir::BasicBlockId) -> Result<(), BuilderError> {
-        self.reg_map.clear();
-        let block = self.basic_block(entry);
-        self.builder.position_at_end(block);
-        let regs = &self.ir.reg_maps[&self.curr_fn];
-        for (i, r) in regs.iter().enumerate() {
-            let ty = self.typ(r.typ);
-            let ptr = self.builder.build_alloca(ty, "")?;
-            if let Some(index) = r.param {
-                let par = self.curr_fn_value.unwrap().get_nth_param(index).unwrap();
-                self.builder.build_store(ptr, par)?;
-            }
-            let prev = self.reg_map.insert(i as ir::RegId, ptr);
-            debug_assert!(prev.is_none());
+    fn gen_reg(&mut self, reg: ir::RegId) -> Result<PointerValue<'ctx>, BuilderError> {
+        if let Some(p) = self.reg_map.get(&reg) {
+            return Ok(*p);
         }
-        Ok(())
+
+        let fun = self.curr_fn_value.unwrap();
+        let block = fun.get_first_basic_block().unwrap();
+        let builder = self.context.create_builder();
+        if let Some(first) = block.get_first_instruction() {
+            builder.position_before(&first);
+        } else {
+            builder.position_at_end(block);
+        }
+        let r = &self.ir.reg_maps[&self.curr_fn][reg as usize];
+        let ty = self.typ(r.typ);
+        let ptr = builder.build_alloca(ty, "")?;
+        if let Some(index) = r.param {
+            let par = fun.get_nth_param(index).unwrap();
+            builder.build_store(ptr, par)?;
+        }
+        let prev = self.reg_map.insert(reg, ptr);
+        debug_assert!(prev.is_none());
+        Ok(ptr)
     }
 
     fn gen_place_typ(&mut self, place: &ir::Place) -> BasicTypeEnum<'ctx> {
