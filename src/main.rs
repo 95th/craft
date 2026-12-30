@@ -1878,9 +1878,9 @@ mod tests {
                 default: T
             }
 
-            fn new_vec<T>(default: T) -> &Vec<T> {
-                box Vec {
-                    arr: &[],
+            fn new_vec<T>(default: T) -> Vec<T> {
+                Vec {
+                    arr: box [],
                     len: 0,
                     default: default
                 }
@@ -1904,6 +1904,7 @@ mod tests {
                 for (let i = 0; i < vec.arr.length; i += 1) {
                     new_arr[i] = vec.arr[i];
                 }
+                unbox vec.arr;
                 vec.arr = new_arr;
             }
 
@@ -1923,15 +1924,15 @@ mod tests {
             {
                 let a = new_vec(0);
                 for (let i = 0; i < 100; i += 1) {
-                    push(a, i);
+                    push(&a, i);
                 }
 
                 print(a.len);
                 print(a.arr.length);
                 while a.len > 0 {
-                    print(pop(a));
+                    print(pop(&a));
                 }
-                unbox a;
+                unbox a.arr;
             }
         "#;
         run_ok(source);
