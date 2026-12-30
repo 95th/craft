@@ -7,7 +7,6 @@ mod codegen;
 mod diagnostics;
 mod interner;
 mod ir;
-mod layout;
 mod lines;
 mod parser;
 mod scanner;
@@ -2816,16 +2815,26 @@ mod tests {
     }
 
     #[test]
+    fn test_heap_minimal() {
+        let source = r#"
+            unbox box 10;
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
     fn test_heap_struct() {
         let source = r#"
             struct Foo { a: u64, b: bool, c: u64 }
 
-            let foo = &Foo { a: 20, b: false, c: 2000 };
+            let foo = box Foo { a: 20, b: false, c: 2000 };
             let bar = foo;
             print(foo.a);
 
             *foo = Foo { a: 30, b: true, c: 20 };
             print(bar.a);
+
+            unbox foo;
         "#;
         run_ok(source);
     }

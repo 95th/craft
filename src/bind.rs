@@ -540,8 +540,9 @@ fn bind_expr(b: &mut Binder, node: ExprId) {
                 b.local_count = prev_local_count;
             });
         }
-        Expr::Alloc(expr) => bind_expr(b, expr),
-        Expr::Deref(expr) => bind_expr(b, expr),
+        Expr::Ref(expr) | Expr::Deref(expr) | Expr::Box(expr) | Expr::Unbox(expr) => {
+            bind_expr(b, expr)
+        }
         Expr::Error => unreachable!(),
     }
 }

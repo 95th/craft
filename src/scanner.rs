@@ -66,6 +66,8 @@ pub enum Token {
     True,
     False,
     Struct,
+    BoxKw,
+    Unbox,
 }
 
 #[derive(Clone)]
@@ -216,6 +218,8 @@ impl<'a> Scanner<'a> {
             "true" => True,
             "false" => False,
             "struct" => Struct,
+            "box" => BoxKw,
+            "unbox" => Unbox,
             _ => Identifier,
         }
     }

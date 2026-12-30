@@ -417,6 +417,8 @@ impl<'a> Lowering<'a> {
                 self.lower_struct_into(dest, fields);
             }
             ast::Expr::ArrayRepeat { expr, len } => {
+                let expr = self.lower_expr(expr);
+                let len = self.lower_expr(len);
                 self.lower_array_repeat(dest, expr, len, span);
             }
             ast::Expr::Struct(ref s) => {
@@ -430,10 +432,23 @@ impl<'a> Lowering<'a> {
                     self.lower_expr_into(dest.field(i as u16), field);
                 }
             }
-            ast::Expr::Alloc(e) => {
+            ast::Expr::Box(e) => {
                 let typ = dest.typ(self.tcx, &self.reg_map);
-                if let Typ::DynArray(..) = self.resolve_typ(typ) {
-                    self.lower_expr_into(dest, e);
+                if let Typ::DynArray(element) = self.resolve_typ(typ)
+                    && let ast::Expr::ArrayRepeat { expr, len } = self.ast.exprs[e]
+                {
+                    let value = self.lower_expr(expr);
+                    let len = self.lower_expr(len);
+                    self.store_value(
+                        dest.field(0),
+                        RValue::HeapAllocArray {
+                            element,
+                            len: len.clone(),
+                        },
+                        span,
+                    );
+                    self.store_value(dest.field(1), RValue::Use(len.clone()), span);
+                    self.lower_array_repeat(dest.field(0), value, len, span);
                 } else {
                     let typ = match self.tcx.types.shallow_resolve(typ) {
                         Typ::Ref(t) => *t,
@@ -441,6 +456,24 @@ impl<'a> Lowering<'a> {
                     };
                     self.store_value(dest.clone(), RValue::HeapAlloc(typ), span);
                     self.lower_expr_into(dest.deref(), e);
+                }
+            }
+            ast::Expr::Unbox(e) => {
+                let typ = self.tcx.expr_types[&e];
+                if let Typ::DynArray(element) = self.resolve_typ(typ) {
+                    let e = self.lower_place(e);
+                    self.push_stmt(Statement::Unbox {
+                        ptr: Operand::Place(e.field(0)),
+                        len: Operand::Place(e.field(1)),
+                        typ: element,
+                    });
+                } else {
+                    let ptr = self.lower_expr(e);
+                    self.push_stmt(Statement::Unbox {
+                        ptr,
+                        len: Operand::Constant(Constant::U64(1)),
+                        typ,
+                    });
                 }
             }
             ast::Expr::Block { ref stmts, expr } => {
@@ -638,6 +671,10 @@ impl<'a> Lowering<'a> {
                     _ => unreachable!(),
                 };
             }
+            ast::Expr::Ref(e) => {
+                let place = self.lower_place(e);
+                self.store_value(dest, RValue::Ref(place), span);
+            }
             ast::Expr::Variable { .. }
             | ast::Expr::TupleField { .. }
             | ast::Expr::StructField { .. }
@@ -705,12 +742,12 @@ impl<'a> Lowering<'a> {
                     typ = t;
                     obj = obj.deref();
                 }
-                match self.tcx.types.shallow_resolve(typ) {
-                    Typ::NamedStruct(t) => {
+                match *self.tcx.types.shallow_resolve(typ) {
+                    Typ::NamedStruct(ref t) => {
                         let index = t.fields.get_index_of(&name).unwrap() as u16;
                         obj.field(index)
                     }
-                    &Typ::Array(.., len) => {
+                    Typ::Array(.., len) => {
                         let reg = self.new_reg(self.tcx.types.u64, None);
                         self.store_constant(Place::Reg(reg), Constant::U64(len as u64), span);
                         Place::Reg(reg)
@@ -731,7 +768,7 @@ impl<'a> Lowering<'a> {
                 let index = self.lower_expr(index);
                 self.check_bounds(&arr, typ, &index, span);
                 let arr = match self.tcx.types.shallow_resolve(typ) {
-                    &Typ::Array(..) => arr,
+                    Typ::Array(..) => arr,
                     Typ::DynArray(..) => arr.field(0),
                     _ => unreachable!(),
                 };
@@ -754,7 +791,7 @@ impl<'a> Lowering<'a> {
 
     fn check_bounds(&mut self, arr: &Place, typ: TypId, index: &Operand, span: Span) {
         let len = match self.tcx.types.shallow_resolve(typ) {
-            &Typ::Array(.., len) => Operand::Constant(Constant::U64(len as u64)),
+            Typ::Array(.., len) => Operand::Constant(Constant::U64(*len as u64)),
             Typ::DynArray(..) => Operand::Place(arr.field(1)),
             _ => unreachable!(),
         };
@@ -1103,27 +1140,7 @@ impl<'a> Lowering<'a> {
         self.current_block = next_block;
     }
 
-    fn lower_array_repeat(&mut self, dest: Place, expr: ast::ExprId, len: ast::ExprId, span: Span) {
-        let value = self.lower_expr(expr);
-        let len = self.lower_expr(len);
-
-        let typ = dest.typ(self.tcx, &self.reg_map);
-        let data = match self.resolve_typ(typ) {
-            Typ::DynArray(element) => {
-                self.store_value(
-                    dest.field(0),
-                    RValue::HeapAllocArray {
-                        element,
-                        len: len.clone(),
-                    },
-                    span,
-                );
-                self.store_value(dest.field(1), RValue::Use(len.clone()), span);
-                dest.field(0)
-            }
-            _ => dest,
-        };
-
+    fn lower_array_repeat(&mut self, dest: Place, expr: Operand, len: Operand, span: Span) {
         let i = self.new_reg(self.tcx.types.u64, None);
         let check = self.new_reg(self.tcx.types.bool, None);
         self.store_constant(Place::Reg(i), Constant::U64(0), span);
@@ -1148,8 +1165,8 @@ impl<'a> Lowering<'a> {
 
         self.current_block = loop_block;
         self.store_value(
-            data.index(Operand::Place(Place::Reg(i))),
-            RValue::Use(value),
+            dest.index(Operand::Place(Place::Reg(i))),
+            RValue::Use(expr),
             span,
         );
         self.store_value(
@@ -1392,6 +1409,11 @@ pub enum Statement {
     },
     Print(Operand, TypId),
     Panic,
+    Unbox {
+        ptr: Operand,
+        len: Operand,
+        typ: TypId,
+    },
 }
 
 #[derive(Debug)]
@@ -1429,6 +1451,7 @@ pub enum RValue {
     F64Neg(Operand),
     I64Neg(Operand),
     String(StrId),
+    Ref(Place),
     HeapAlloc(TypId),
     HeapAllocArray {
         element: TypId,

@@ -787,14 +787,14 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
                 c.types.closure(node, params, ret, captures)
             }
         }
-        Expr::Alloc(e) => {
+        Expr::Ref(e) | Expr::Box(e) => {
             let typ = check_expr(c, e);
             if let Typ::DynArray(..) = c.types.shallow_resolve(typ) {
                 return typ;
             }
             c.types.reference(typ)
         }
-        Expr::Deref(e) => {
+        Expr::Deref(e) | Expr::Unbox(e) => {
             let typ = check_expr(c, e);
             match c.types.shallow_resolve(typ) {
                 Typ::Ref(t) => *t,
