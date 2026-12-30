@@ -1717,7 +1717,7 @@ mod tests {
             }
 
             fn bar(a: string, b: &[string; 3]) -> &Foo {
-                &Foo { a: a, b: b }
+                box Foo { a: a, b: b }
             }
 
             let s = "keep";
@@ -1727,6 +1727,7 @@ mod tests {
             let x = foo.b;
             print("123");
             print(x[1]);
+            unbox foo;
         "#;
         run_ok(source)
     }
@@ -1878,7 +1879,7 @@ mod tests {
             }
 
             fn new_vec<T>(default: T) -> &Vec<T> {
-                &Vec {
+                box Vec {
                     arr: &[],
                     len: 0,
                     default: default
@@ -1899,7 +1900,7 @@ mod tests {
                 if vec.arr.length * 2 > required {
                     required = vec.arr.length * 2;
                 }
-                let new_arr = &[vec.default; required];
+                let new_arr = box [vec.default; required];
                 for (let i = 0; i < vec.arr.length; i += 1) {
                     new_arr[i] = vec.arr[i];
                 }
@@ -1930,6 +1931,7 @@ mod tests {
                 while a.len > 0 {
                     print(pop(a));
                 }
+                unbox a;
             }
         "#;
         run_ok(source);
