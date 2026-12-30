@@ -787,17 +787,36 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
                 c.types.closure(node, params, ret, captures)
             }
         }
-        Expr::Ref(e) | Expr::Box(e) => {
+        Expr::Ref(e) => {
+            if let Expr::ArrayRepeat { len, .. } = c.ast.exprs[e]
+                && !matches!(c.ast.exprs[len], Expr::Int(..))
+            {
+                c.error("non-constant value", c.ast.exprs.span(len));
+            }
+            let typ = check_expr(c, e);
+            c.types.reference(typ)
+        }
+        Expr::Deref(e) => {
+            let typ = check_expr(c, e);
+            match c.types.shallow_resolve(typ) {
+                Typ::Ref(t) => *t,
+                _ => {
+                    c.error("expect reference", c.ast.exprs.span(e));
+                    c.types.fresh_var()
+                }
+            }
+        }
+        Expr::Box(e) => {
             let typ = check_expr(c, e);
             if let Typ::DynArray(..) = c.types.shallow_resolve(typ) {
                 return typ;
             }
             c.types.reference(typ)
         }
-        Expr::Deref(e) | Expr::Unbox(e) => {
+        Expr::Unbox(e) => {
             let typ = check_expr(c, e);
             match c.types.shallow_resolve(typ) {
-                Typ::Ref(t) => *t,
+                Typ::Ref(..) | Typ::DynArray(..) => c.types.unit,
                 _ => {
                     c.error("expect reference", c.ast.exprs.span(e));
                     c.types.fresh_var()

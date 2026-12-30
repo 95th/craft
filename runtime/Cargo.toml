@@ -5,7 +5,6 @@ edition = "2024"
 
 [features]
 trace = []
-stress-gc = []
-default = ["stress-gc"]
+default = []
 
 [dependencies]
