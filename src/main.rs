@@ -3171,6 +3171,30 @@ mod tests {
     }
 
     #[test]
+    fn test_dyn_array_from_fixed_array_from_closure() {
+        let source = r#"
+            let make = || -> &[i64] {
+                box [1, 2, 3]
+            };
+            let a = make();
+            print(a.length);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_dyn_array_from_fixed_array_repeat_from_closure() {
+        let source = r#"
+            let make = || -> &[i64] {
+                box [20; 5]
+            };
+            let a = make();
+            print(a[2]);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
     fn test_no_safepoints() {
         let source = r#"
             let a = 10;
