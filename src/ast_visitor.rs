@@ -49,8 +49,10 @@ impl AstNodes {
 
             ast::Expr::Not(expr)
             | ast::Expr::Negate(expr)
-            | ast::Expr::Alloc(expr)
-            | ast::Expr::Deref(expr) => self.visit_expr(expr, visitor),
+            | ast::Expr::Ref(expr)
+            | ast::Expr::Deref(expr)
+            | ast::Expr::Box(expr)
+            | ast::Expr::Unbox(expr) => self.visit_expr(expr, visitor),
 
             ast::Expr::Binary { lhs, rhs, .. }
             | ast::Expr::BinaryAssign { lhs, rhs, .. }

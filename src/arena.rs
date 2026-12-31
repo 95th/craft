@@ -82,6 +82,13 @@ impl<T> Arena<T> {
         self.buf.push(value);
         idx
     }
+
+    pub fn iter(&self) -> impl Iterator<Item = (Id<T>, &T)> {
+        self.buf
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (Id::from_idx(i as u32), t))
+    }
 }
 
 impl<T> Index<Id<T>> for Arena<T> {

@@ -718,8 +718,10 @@ fn unary(p: &mut Parser) -> ExprId {
             Expr::Number(n) => Expr::Number(-n),
             _ => Expr::Negate(expr),
         },
-        Ampersand => Expr::Alloc(expr),
+        Ampersand => Expr::Ref(expr),
         Star => Expr::Deref(expr),
+        BoxKw => Expr::Box(expr),
+        Unbox => Expr::Unbox(expr),
         _ => unreachable!(),
     };
     p.ast.exprs.alloc(expr, start.to(p.prev_span))
@@ -1030,7 +1032,7 @@ fn parse_prefix(p: &mut Parser) -> Option<ExprId> {
     Some(match p.token {
         OpenParen => tuple(p),
         OpenBracket => array(p),
-        Minus | Bang | Star | Ampersand => unary(p),
+        Minus | Bang | Star | Ampersand | BoxKw | Unbox => unary(p),
         IntegerLiteral => integer(p),
         NumberLiteral => number(p),
         StringLiteral => string(p),

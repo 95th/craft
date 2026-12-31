@@ -1,6 +1,4 @@
-mod heap;
 mod rt;
-mod stackmap;
 
 unsafe extern "C" {
     fn craft_main();

@@ -5,10 +5,6 @@ edition = "2024"
 
 [features]
 trace = []
-stress-gc = []
-default = ["stress-gc"]
+default = []
 
 [dependencies]
-backtrace = "0.3.77"
-memmap2 = "0.9.12"
-rustc-hash = "2.1.5"

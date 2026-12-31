@@ -118,8 +118,10 @@ pub enum Expr {
         index: ExprId,
     },
     Closure(Box<Closure>),
-    Alloc(ExprId),
+    Ref(ExprId),
     Deref(ExprId),
+    Box(ExprId),
+    Unbox(ExprId),
     Error,
 }
 

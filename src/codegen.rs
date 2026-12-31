@@ -12,11 +12,9 @@ use inkwell::{
     },
     module::{FlagBehavior, Linkage, Module},
     passes::PassBuilderOptions,
-    targets::{
-        CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetData, TargetMachine,
-    },
+    targets::{CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine},
     types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType, PointerType},
-    values::{BasicValueEnum, FunctionValue, GlobalValue, PointerValue, StructValue},
+    values::{BasicValueEnum, FunctionValue, PointerValue, StructValue},
 };
 use rustc_hash::FxHashMap;
 
@@ -25,7 +23,6 @@ use crate::{
     ast::Span,
     interner::{StrId, StrInterner},
     ir,
-    layout::{FieldLayout, Layout, LayoutId, Layouts},
     lines::SourceLines,
     typechecker::TyCtxt,
     types::{Typ, TypId},
@@ -36,23 +33,18 @@ pub struct Codegen<'ctx, 'a> {
     tcx: &'a mut TyCtxt,
     interner: &'a StrInterner,
     function_worklist: VecDeque<ir::FunctionId>,
-    curr_fn: ir::BasicBlockId,
-    curr_fn_value: Option<FunctionValue<'ctx>>,
+    curr_fn: Option<FunctionValue<'ctx>>,
     context: &'ctx Context,
     builder: Builder<'ctx>,
     module: Module<'ctx>,
     target_machine: TargetMachine,
-    target_data: TargetData,
     basic_blocks: FxHashMap<ir::BasicBlockId, BasicBlock<'ctx>>,
-    reg_map: FxHashMap<ir::RegId, PointerValue<'ctx>>,
+    reg_map: FxHashMap<u32, PointerValue<'ctx>>,
     builtin_functions: FxHashMap<&'static str, FunctionValue<'ctx>>,
     functions: FxHashMap<ir::FunctionId, FunctionValue<'ctx>>,
     strings: FxHashMap<StrId, StructValue<'ctx>>,
     debug: Option<DebugInfo<'ctx>>,
-    layouts: Layouts,
-    layout_pointers: FxHashMap<LayoutId, GlobalValue<'ctx>>,
     ptr_t: PointerType<'ctx>,
-    gc_ptr_t: PointerType<'ctx>,
 }
 
 impl<'ctx, 'a> Codegen<'ctx, 'a> {
@@ -86,32 +78,25 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             )
             .unwrap();
         module.set_triple(&triple);
-        let target_data = target_machine.get_target_data();
         let ptr_t = context.ptr_type(AddressSpace::default());
-        let gc_ptr_t = context.ptr_type(AddressSpace::from(1));
 
         Ok(Self {
             ir,
             tcx,
             interner,
             function_worklist: VecDeque::new(),
-            curr_fn: ir::BasicBlockId::MAX,
             context,
             builder,
             module,
             target_machine,
-            target_data,
-            curr_fn_value: None,
+            curr_fn: None,
             basic_blocks: FxHashMap::default(),
             reg_map: FxHashMap::default(),
             builtin_functions: FxHashMap::default(),
             functions: FxHashMap::default(),
             strings: FxHashMap::default(),
             debug,
-            layouts: Layouts::new(),
-            layout_pointers: FxHashMap::default(),
             ptr_t,
-            gc_ptr_t,
         })
     }
 
@@ -124,7 +109,6 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let unit_ty = self.context.struct_type(&[], false);
         let run_ty = unit_ty.fn_type(&[], false);
         let run_fn = self.module.add_function("craft_main", run_ty, None);
-        run_fn.set_gc("statepoint-example");
         if let Some(debug) = self.debug.as_mut() {
             debug.set_function(run_fn, &self.builder);
         }
@@ -135,7 +119,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             if let Some(debug) = self.debug.as_mut() {
                 debug.set_function(func, &self.builder);
             }
-            self.curr_fn_value = Some(func);
+            self.curr_fn = Some(func);
             let def = self.ir.functions[&function];
             self.gen_function(def.entry, func)?;
         }
@@ -163,17 +147,6 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 
         if cfg!(feature = "trace") {
             println!("After opt:");
-            println!("{}", self.module.to_string());
-        }
-
-        self.module.run_passes(
-            "rewrite-statepoints-for-gc",
-            &self.target_machine,
-            PassBuilderOptions::create(),
-        )?;
-
-        if cfg!(feature = "trace") {
-            println!("After rewrite:");
             println!("{}", self.module.to_string());
         }
 
@@ -237,8 +210,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         entry: ir::BasicBlockId,
         function: FunctionValue<'ctx>,
     ) -> Result<(), BuilderError> {
-        self.curr_fn = entry;
-        self.curr_fn_value = Some(function);
+        self.curr_fn = Some(function);
         self.reg_map.clear();
         let blocks = self.ir.reachable_reverse_postorder(entry);
         if cfg!(feature = "trace") {
@@ -266,7 +238,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 self.builder.build_unconditional_branch(target)?;
             }
             ir::Terminator::Branch {
-                ref cond,
+                cond,
                 then_block,
                 else_block,
             } => {
@@ -276,7 +248,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 self.builder
                     .build_conditional_branch(cond, then_block, else_block)?;
             }
-            ir::Terminator::Return(ref value) => {
+            ir::Terminator::Return(value) => {
                 if let Some(value) = value {
                     let value = self.gen_operand(value)?;
                     self.builder.build_return(Some(&value))?;
@@ -293,10 +265,14 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     }
 
     fn gen_stmt(&mut self, stmt: &ir::Statement) -> Result<(), BuilderError> {
-        match stmt {
-            ir::Statement::Assign { place, value, span } => {
+        match *stmt {
+            ir::Statement::Assign {
+                place,
+                ref value,
+                span,
+            } => {
                 if let Some(debug) = self.debug.as_ref() {
-                    debug.set_location(*span, self.context, &self.builder);
+                    debug.set_location(span, self.context, &self.builder);
                 }
                 let ptr = self.gen_place(place)?;
                 let value = self.gen_rvalue(value)?;
@@ -304,7 +280,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             }
             ir::Statement::Print(operand, typ) => {
                 let value = self.gen_operand(operand)?;
-                match self.tcx.types.shallow_resolve(*typ) {
+                match self.tcx.types.shallow_resolve(typ) {
                     Typ::F64 => {
                         let func = self.builtin_functions["craft_print_f64"];
                         self.builder.build_call(func, &[value.into()], "")?;
@@ -339,14 +315,27 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 self.builder
                     .build_call(self.builtin_functions["craft_panic"], &[], "")?;
             }
+            ir::Statement::Unbox { ptr, len, typ } => {
+                let ptr = self.gen_operand(ptr)?;
+                let len = self.gen_operand(len)?.into_int_value();
+                let typ = self.typ(typ);
+                let size = typ.size_of().unwrap();
+                let align = typ.get_alignment();
+                let len_bytes = self.builder.build_int_mul(len, size, "len")?;
+                self.builder.build_call(
+                    self.builtin_functions["craft_dealloc"],
+                    &[ptr.into(), len_bytes.into(), align.into()],
+                    "dealloc",
+                )?;
+            }
         }
         Ok(())
     }
 
     fn gen_rvalue(&mut self, value: &ir::RValue) -> Result<BasicValueEnum<'ctx>, BuilderError> {
-        let value = match value {
+        let value = match *value {
             ir::RValue::Use(operand) => self.gen_operand(operand)?,
-            ir::RValue::Binary { op, typ, lhs, rhs } => self.gen_binary(*op, *typ, lhs, rhs)?,
+            ir::RValue::Binary { op, typ, lhs, rhs } => self.gen_binary(op, typ, lhs, rhs)?,
             ir::RValue::PtrEq { lhs, rhs } => {
                 let lhs = self.gen_operand(lhs)?.into_pointer_value();
                 let rhs = self.gen_operand(rhs)?.into_pointer_value();
@@ -385,14 +374,15 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     .build_int_neg(value.into_int_value(), "")?
                     .into()
             }
-            ir::RValue::String(s) => self.gen_string(*s)?.into(),
+            ir::RValue::String(s) => self.gen_string(s)?.into(),
+            ir::RValue::Ref(place) => self.gen_place(place)?.into(),
             ir::RValue::HeapAlloc(typ) => {
-                let typ = self.typ(*typ);
+                let typ = self.typ(typ);
                 let size = typ.size_of().unwrap();
-                let layout = self.layout_of(typ);
+                let align = typ.get_alignment();
                 let result = self.builder.build_call(
                     self.builtin_functions["craft_alloc"],
-                    &[size.into(), layout.into()],
+                    &[size.into(), align.into()],
                     "",
                 )?;
                 let ptr = result
@@ -403,16 +393,14 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 ptr.into()
             }
             ir::RValue::HeapAllocArray { element, len } => {
-                let element = self.typ(*element);
-                let len = self.gen_operand(len)?;
+                let element = self.typ(element);
+                let len = self.gen_operand(len)?.into_int_value();
                 let stride = element.size_of().unwrap();
-                let size = self
-                    .builder
-                    .build_int_mul(stride, len.into_int_value(), "size")?;
-                let layout = self.dyn_array_layout_of(element);
+                let len = self.builder.build_int_mul(stride, len, "size")?;
+                let align = element.get_alignment();
                 let result = self.builder.build_call(
                     self.builtin_functions["craft_alloc"],
-                    &[size.into(), layout.into()],
+                    &[len.into(), align.into()],
                     "",
                 )?;
                 let ptr = result
@@ -425,7 +413,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             ir::RValue::Call {
                 callee,
                 callee_typ,
-                args,
+                ref args,
                 ..
             } => {
                 let mut func = self.gen_operand(callee)?;
@@ -436,11 +424,11 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     let env = self.builder.build_extract_value(f, 1, "env")?;
                     arg_list.push(env.into());
                 }
-                for arg in args {
+                for &arg in args {
                     let arg = self.gen_operand(arg)?;
                     arg_list.push(arg.into());
                 }
-                let fun_typ = self.fn_typ(*callee_typ);
+                let fun_typ = self.fn_typ(callee_typ);
                 let result = self.builder.build_indirect_call(
                     fun_typ,
                     func.into_pointer_value(),
@@ -449,10 +437,10 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 )?;
                 result.try_as_basic_value().basic().unwrap()
             }
-            ir::RValue::CallDirect { function, args } => {
-                let f = self.function(*function);
+            ir::RValue::CallDirect { function, ref args } => {
+                let f = self.function(function);
                 let mut arg_list = Vec::new();
-                for arg in args {
+                for &arg in args {
                     let arg = self.gen_operand(arg)?;
                     arg_list.push(arg.into());
                 }
@@ -490,8 +478,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         &mut self,
         op: ir::BinaryOp,
         typ: TypId,
-        lhs: &ir::Operand,
-        rhs: &ir::Operand,
+        lhs: ir::Operand,
+        rhs: ir::Operand,
     ) -> Result<BasicValueEnum<'ctx>, BuilderError> {
         let lhs = self.gen_operand(lhs)?;
         let rhs = self.gen_operand(rhs)?;
@@ -602,9 +590,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         Ok(value)
     }
 
-    fn gen_operand(&mut self, operand: &ir::Operand) -> Result<BasicValueEnum<'ctx>, BuilderError> {
+    fn gen_operand(&mut self, operand: ir::Operand) -> Result<BasicValueEnum<'ctx>, BuilderError> {
         let value = match operand {
-            ir::Operand::Constant(constant) => self.gen_constant(*constant)?,
+            ir::Operand::Constant(constant) => self.gen_constant(constant)?,
             ir::Operand::Place(place) => {
                 let typ = self.gen_place_typ(place);
                 let ptr = self.gen_place(place)?;
@@ -638,23 +626,22 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     fn basic_block(&mut self, block: ir::BasicBlockId) -> BasicBlock<'ctx> {
         *self.basic_blocks.entry(block).or_insert_with(|| {
             let name = self.ir.basic_blocks[block].name;
-            self.context
-                .append_basic_block(self.curr_fn_value.unwrap(), name)
+            self.context.append_basic_block(self.curr_fn.unwrap(), name)
         })
     }
 
-    fn gen_place(&mut self, place: &ir::Place) -> Result<PointerValue<'ctx>, BuilderError> {
-        match place {
-            ir::Place::Reg(reg) => self.gen_reg(*reg),
+    fn gen_place(&mut self, place: ir::PlaceId) -> Result<PointerValue<'ctx>, BuilderError> {
+        match self.ir.places[place] {
+            ir::Place::Reg { id, typ, param } => self.gen_reg(id, typ, param),
             ir::Place::Field(base, index) => {
                 let obj = self.gen_place(base)?;
                 let base_typ = self.gen_place_typ(base);
                 self.builder
-                    .build_struct_gep(base_typ, obj, *index as u32, "")
+                    .build_struct_gep(base_typ, obj, index as u32, "")
             }
             ir::Place::Index(base, index) => {
                 let index = self.gen_operand(index)?;
-                let array_typ = base.typ(self.tcx, &self.ir.reg_maps[&self.curr_fn]);
+                let array_typ = self.ir.places.typ(base, self.tcx);
                 match self.tcx.types.shallow_resolve(array_typ) {
                     Typ::Array(..) => {
                         let array = self.gen_place(base)?;
@@ -669,7 +656,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                         }
                     }
                     &Typ::Ref(t) => {
-                        let array = self.gen_place(&base.deref())?;
+                        let array = self.gen_deref(base)?;
                         let pointee_ty = self.typ(t);
                         unsafe {
                             self.builder.build_in_bounds_gep(
@@ -683,21 +670,28 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     t => unreachable!("{t:?}"),
                 }
             }
-            ir::Place::Deref(inner) => {
-                let typ = self.gen_place_typ(inner);
-                let ptr = self.gen_place(inner)?;
-                let value = self.builder.build_load(typ, ptr, "")?;
-                Ok(value.into_pointer_value())
-            }
+            ir::Place::Deref(inner) => self.gen_deref(inner),
         }
     }
 
-    fn gen_reg(&mut self, reg: ir::RegId) -> Result<PointerValue<'ctx>, BuilderError> {
+    fn gen_deref(&mut self, place: ir::PlaceId) -> Result<PointerValue<'ctx>, BuilderError> {
+        let typ = self.gen_place_typ(place);
+        let ptr = self.gen_place(place)?;
+        let value = self.builder.build_load(typ, ptr, "")?;
+        Ok(value.into_pointer_value())
+    }
+
+    fn gen_reg(
+        &mut self,
+        reg: u32,
+        typ: TypId,
+        param: Option<u32>,
+    ) -> Result<PointerValue<'ctx>, BuilderError> {
         if let Some(p) = self.reg_map.get(&reg) {
             return Ok(*p);
         }
 
-        let fun = self.curr_fn_value.unwrap();
+        let fun = self.curr_fn.unwrap();
         let block = fun.get_first_basic_block().unwrap();
         let builder = self.context.create_builder();
         if let Some(first) = block.get_first_instruction() {
@@ -705,10 +699,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         } else {
             builder.position_at_end(block);
         }
-        let r = &self.ir.reg_maps[&self.curr_fn][reg as usize];
-        let ty = self.typ(r.typ);
+        let ty = self.typ(typ);
         let ptr = builder.build_alloca(ty, "")?;
-        if let Some(index) = r.param {
+        if let Some(index) = param {
             let par = fun.get_nth_param(index).unwrap();
             builder.build_store(ptr, par)?;
         }
@@ -717,8 +710,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         Ok(ptr)
     }
 
-    fn gen_place_typ(&mut self, place: &ir::Place) -> BasicTypeEnum<'ctx> {
-        let typ = place.typ(self.tcx, &self.ir.reg_maps[&self.curr_fn]);
+    fn gen_place_typ(&mut self, place: ir::PlaceId) -> BasicTypeEnum<'ctx> {
+        let typ = self.ir.places.typ(place, self.tcx);
         self.typ(typ)
     }
 
@@ -740,23 +733,51 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 
     fn declare_alloc_fn(&mut self) {
         let i64_t = self.context.i64_type();
-        let ptr_t = self.ptr_t;
-        let typ = self.gc_ptr_t.fn_type(&[i64_t.into(), ptr_t.into()], false);
-        let alloc_fn = self
+        let typ = self.ptr_t.fn_type(&[i64_t.into(), i64_t.into()], false);
+        let alloc = self
             .module
             .add_function("craft_alloc", typ, Some(Linkage::External));
-        self.builtin_functions.insert("craft_alloc", alloc_fn);
+        self.builtin_functions.insert("craft_alloc", alloc);
 
-        let set = |loc: Loc, name: &str, value: u64| {
-            let name = Attribute::get_named_enum_kind_id(name);
-            let attribute = self.context.create_enum_attribute(name, value);
-            alloc_fn.add_attribute(loc, attribute);
+        let set_alloc_attributes = |f: FunctionValue, enum_attributes: &[(Loc, &str, u64)]| {
+            let attribute = self
+                .context
+                .create_string_attribute("alloc-family", "craft_allocator");
+            f.add_attribute(Loc::Function, attribute);
+            for &(loc, name, value) in enum_attributes {
+                let name = Attribute::get_named_enum_kind_id(name);
+                let attribute = self.context.create_enum_attribute(name, value);
+                f.add_attribute(loc, attribute);
+            }
         };
-        set(Loc::Return, "noalias", 0);
-        set(Loc::Function, "nounwind", 0);
-        set(Loc::Function, "willreturn", 0);
-        set(Loc::Function, "allocsize", (0u64 << 32) | (u32::MAX as u64));
-        set(Loc::Function, "allockind", 1 | 8);
+        set_alloc_attributes(
+            alloc,
+            &[
+                (Loc::Return, "noalias", 0),
+                (Loc::Function, "nounwind", 0),
+                (Loc::Function, "willreturn", 0),
+                (Loc::Function, "allocsize", (0u64 << 32) | (u32::MAX as u64)),
+                (Loc::Function, "allockind", 1 | 8),
+            ],
+        );
+
+        let typ = self
+            .context
+            .void_type()
+            .fn_type(&[self.ptr_t.into(), i64_t.into(), i64_t.into()], false);
+        let dealloc = self
+            .module
+            .add_function("craft_dealloc", typ, Some(Linkage::External));
+        self.builtin_functions.insert("craft_dealloc", dealloc);
+        set_alloc_attributes(
+            dealloc,
+            &[
+                (Loc::Function, "nounwind", 0),
+                (Loc::Function, "willreturn", 0),
+                (Loc::Function, "allockind", 4),
+                (Loc::Param(0), "allocptr", 0),
+            ],
+        );
     }
 
     fn declare_builtin(
@@ -773,8 +794,6 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let fun = self
             .module
             .add_function(name, fn_typ, Some(Linkage::External));
-        let gc_leaf = self.context.create_string_attribute("gc-leaf-function", "");
-        fun.add_attribute(Loc::Function, gc_leaf);
         self.builtin_functions.insert(name, fun);
     }
 
@@ -794,7 +813,6 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             .module
             .add_function(name, fn_typ, Some(Linkage::Internal));
 
-        fun.set_gc("statepoint-example");
         self.functions.insert(function, fun);
         self.function_worklist.push_back(function);
         fun
@@ -826,12 +844,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 .into(),
             Typ::DynArray(..) => self
                 .context
-                .struct_type(
-                    &[self.gc_ptr_t.into(), self.context.i64_type().into()],
-                    false,
-                )
+                .struct_type(&[self.ptr_t.into(), self.context.i64_type().into()], false)
                 .into(),
-            Typ::Ref(..) => self.gc_ptr_t.into(),
+            Typ::Ref(..) => self.ptr_t.into(),
             Typ::Unknown(..) | Typ::TypeParam(..) | Typ::Closure(..) => unreachable!(),
         }
     }
@@ -843,125 +858,6 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let params: Vec<_> = f.params.iter().map(|x| self.typ(*x).into()).collect();
         let ret = self.typ(f.ret);
         ret.fn_type(&params, false)
-    }
-
-    fn layout_of(&mut self, typ: BasicTypeEnum<'ctx>) -> PointerValue<'ctx> {
-        let id = self.layouts.of(typ, &self.target_data);
-        self.to_layout_pointer(id)
-    }
-
-    fn dyn_array_layout_of(&mut self, element: BasicTypeEnum<'ctx>) -> PointerValue<'ctx> {
-        let elem = self.layouts.of(element, &self.target_data);
-        let stride = self.target_data.get_abi_size(&element);
-        let id = self.layouts.dyn_array(elem, stride);
-        self.to_layout_pointer(id)
-    }
-
-    fn to_layout_pointer(&mut self, layout: LayoutId) -> PointerValue<'ctx> {
-        if let Some(g) = self.layout_pointers.get(&layout) {
-            return g.as_pointer_value();
-        }
-
-        let layout_value = self.layout_value(layout);
-        let global = self
-            .module
-            .add_global(layout_value.get_type(), None, "layout");
-        global.set_linkage(Linkage::Private);
-        global.set_initializer(&layout_value);
-        self.layout_pointers.insert(layout, global);
-        global.as_pointer_value()
-    }
-
-    fn layout_value(&mut self, layout: LayoutId) -> StructValue<'ctx> {
-        let (tag, payload) = match self.layouts.get(layout).clone() {
-            Layout::Scalar => (0, self.scalar_layout()),
-            Layout::Ref => (1, self.ref_layout()),
-            Layout::Struct { fields } => (2, self.struct_layout(&fields)),
-            Layout::Array { elem, stride, len } => (3, self.array_layout(elem, stride, len)),
-            Layout::DynArray { elem, stride } => (4, self.dyn_array_layout(elem, stride)),
-        };
-        let tag = self.context.i32_type().const_int(tag, false);
-        self.context
-            .const_struct(&[tag.into(), payload.into()], false)
-    }
-
-    fn scalar_layout(&mut self) -> StructValue<'ctx> {
-        let i64_t = self.context.i64_type();
-        let ptr_t = self.ptr_t;
-        self.context.const_struct(
-            &[
-                ptr_t.const_null().into(),
-                i64_t.const_zero().into(),
-                i64_t.const_zero().into(),
-            ],
-            false,
-        )
-    }
-
-    fn ref_layout(&mut self) -> StructValue<'ctx> {
-        let i64_t = self.context.i64_type();
-        let ptr_t = self.ptr_t;
-        self.context.const_struct(
-            &[
-                ptr_t.const_null().into(),
-                i64_t.const_zero().into(),
-                i64_t.const_zero().into(),
-            ],
-            false,
-        )
-    }
-
-    fn struct_layout(&mut self, fields: &[FieldLayout]) -> StructValue<'ctx> {
-        let i64_t = self.context.i64_type();
-        let ptr_t = self.ptr_t;
-        let field_t = self
-            .context
-            .struct_type(&[i64_t.into(), ptr_t.into()], false);
-        let len = i64_t.const_int(fields.len() as u64, false);
-        let fields: Vec<_> = fields
-            .iter()
-            .map(|f| {
-                let offset = i64_t.const_int(f.offset, false);
-                let layout = self.to_layout_pointer(f.layout);
-                self.context
-                    .const_struct(&[offset.into(), layout.into()], false)
-            })
-            .collect();
-        let fields = field_t.const_array(&fields);
-        let global = self.module.add_global(fields.get_type(), None, "fields");
-        global.set_initializer(&fields);
-        global.set_linkage(Linkage::Private);
-        let fields_ptr = global.as_pointer_value();
-        self.context.const_struct(
-            &[fields_ptr.into(), len.into(), i64_t.const_zero().into()],
-            false,
-        )
-    }
-
-    fn array_layout(&mut self, elem: LayoutId, stride: u64, len: u64) -> StructValue<'ctx> {
-        let i64_t = self.context.i64_type();
-        let elem = self.to_layout_pointer(elem);
-        self.context.const_struct(
-            &[
-                elem.into(),
-                i64_t.const_int(stride, false).into(),
-                i64_t.const_int(len, false).into(),
-            ],
-            false,
-        )
-    }
-
-    fn dyn_array_layout(&mut self, elem: LayoutId, stride: u64) -> StructValue<'ctx> {
-        let i64_t = self.context.i64_type();
-        let elem = self.to_layout_pointer(elem);
-        self.context.const_struct(
-            &[
-                elem.into(),
-                i64_t.const_int(stride, false).into(),
-                i64_t.const_zero().into(),
-            ],
-            false,
-        )
     }
 }
 

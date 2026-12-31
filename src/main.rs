@@ -7,7 +7,6 @@ mod codegen;
 mod diagnostics;
 mod interner;
 mod ir;
-mod layout;
 mod lines;
 mod parser;
 mod scanner;
@@ -1718,7 +1717,7 @@ mod tests {
             }
 
             fn bar(a: string, b: &[string; 3]) -> &Foo {
-                &Foo { a: a, b: b }
+                box Foo { a: a, b: b }
             }
 
             let s = "keep";
@@ -1728,6 +1727,7 @@ mod tests {
             let x = foo.b;
             print("123");
             print(x[1]);
+            unbox foo;
         "#;
         run_ok(source)
     }
@@ -1743,12 +1743,12 @@ mod tests {
     }
 
     #[test]
-    fn test_stress_gc() {
+    fn test_stress_heap_alloc() {
         let source = r#"
             struct Pair { a: u64, b: string }
 
             fn make(i: u64) -> &Pair {
-                &Pair { a: i, b: "tmp" }
+                box Pair { a: i, b: "tmp" }
             }
 
             let keep = Pair { a: 42, b: "keeper" };
@@ -1758,6 +1758,7 @@ mod tests {
             for (let i = 0; i < 10000; i += 1) {
                 let p = make(i);
                 total = total + p.a;
+                unbox p;
             }
 
             assert(total == 49995000);
@@ -1769,10 +1770,10 @@ mod tests {
     }
 
     #[test]
-    fn test_stress_gc_arrays() {
+    fn test_stress_heap_arrays() {
         let source = r#"
             fn make(n: u64) -> &[u64] {
-                &[n; n]
+                box [n; n]
             }
 
             let keep = &5000;
@@ -1781,6 +1782,7 @@ mod tests {
             for (let i = 0; i < 1000000; i += 1) {
                 let p = make(10000);
                 total = total + p[9999];
+                unbox p;
             }
 
             print(*keep);
@@ -1790,14 +1792,14 @@ mod tests {
     }
 
     #[test]
-    fn test_stress_gc_deeper() {
+    fn test_stress_heap_deeper() {
         let source = r#"
             struct Inner { text: string }
             struct Outer { id: u64, inner: &Inner }
             struct Pair { a: u64, b: string }
 
             fn make(i: u64) -> &Pair {
-                &Pair { a: i, b: "tmp" }
+                box Pair { a: i, b: "tmp" }
             }
 
             let keep = Outer { id: 7, inner: &Inner { text: "deep survivor" } };
@@ -1807,6 +1809,7 @@ mod tests {
             for (let i = 0; i < 10000; i += 1) {
                 let p = make(i);
                 total = total + p.a;
+                unbox p;
             }
 
             assert(total == 49995000);
@@ -1875,9 +1878,9 @@ mod tests {
                 default: T
             }
 
-            fn new_vec<T>(default: T) -> &Vec<T> {
-                &Vec {
-                    arr: &[],
+            fn new_vec<T>(default: T) -> Vec<T> {
+                Vec {
+                    arr: box [],
                     len: 0,
                     default: default
                 }
@@ -1897,10 +1900,11 @@ mod tests {
                 if vec.arr.length * 2 > required {
                     required = vec.arr.length * 2;
                 }
-                let new_arr = &[vec.default; required];
+                let new_arr = box [vec.default; required];
                 for (let i = 0; i < vec.arr.length; i += 1) {
                     new_arr[i] = vec.arr[i];
                 }
+                unbox vec.arr;
                 vec.arr = new_arr;
             }
 
@@ -1920,14 +1924,15 @@ mod tests {
             {
                 let a = new_vec(0);
                 for (let i = 0; i < 100; i += 1) {
-                    push(a, i);
+                    push(&a, i);
                 }
 
                 print(a.len);
                 print(a.arr.length);
                 while a.len > 0 {
-                    print(pop(a));
+                    print(pop(&a));
                 }
+                unbox a.arr;
             }
         "#;
         run_ok(source);
@@ -2236,22 +2241,24 @@ mod tests {
     }
 
     #[test]
-    fn test_gc_churn_with_survivors() {
+    fn test_heap_churn() {
         let source = r#"
             struct Inner { text: string }
             struct Outer { id: u64, inner: Inner }
             struct Pair { a: u64, b: string }
 
-            fn make(i: u64) -> &Pair { &Pair { a: i, b: "tmp" } }
+            fn make(i: u64) -> &Pair { box Pair { a: i, b: "tmp" } }
 
-            let keep = &Outer { id: 7, inner: Inner { text: "deep survivor" } };
+            let keep = box Outer { id: 7, inner: Inner { text: "deep survivor" } };
             let total = 0;
             for (let i = 0; i < 10000; i += 1) {
                 let p = make(i);
                 total = total + p.a;
+                unbox p;
             }
             assert(total == 49995000);
             assert(keep.id == 7);
+            unbox keep;
         "#;
         run_ok(source);
     }
@@ -2816,16 +2823,26 @@ mod tests {
     }
 
     #[test]
+    fn test_heap_minimal() {
+        let source = r#"
+            unbox box 10;
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
     fn test_heap_struct() {
         let source = r#"
             struct Foo { a: u64, b: bool, c: u64 }
 
-            let foo = &Foo { a: 20, b: false, c: 2000 };
+            let foo = box Foo { a: 20, b: false, c: 2000 };
             let bar = foo;
             print(foo.a);
 
             *foo = Foo { a: 30, b: true, c: 20 };
             print(bar.a);
+
+            unbox foo;
         "#;
         run_ok(source);
     }
@@ -2833,10 +2850,11 @@ mod tests {
     #[test]
     fn test_heap_u64() {
         let source = r#"
-            let a: &u64 = &2000;
+            let a: &u64 = box 2000;
             let b = a;
             *b = 1000;
             print(*a);
+            unbox a;
         "#;
         run_ok(source);
     }
@@ -2854,10 +2872,11 @@ mod tests {
 
             let foo = Foo {
                 a: 100,
-                b: &Bar(10, 20),
+                b: box Bar(10, 20),
                 c: true
             };
             print(foo.b.0);
+            unbox foo.b;
         "#;
         run_ok(source);
     }
@@ -2885,7 +2904,7 @@ mod tests {
             struct Bar { b: &[u64; 2] }
 
             let foo = Foo {
-                a: [Bar { b: &[1,2] }, Bar { b: &[3,4] } ]
+                a: [Bar { b: box [1,2] }, Bar { b: box [3,4] } ]
             };
             print(foo.a[1].b[1]);
             foo.a[1].b[1] = 20;
@@ -2901,7 +2920,7 @@ mod tests {
             struct Bar { b: &[u64; 2] }
 
             let foo = Foo {
-                a: &[Bar { b: &[1,2] }, Bar { b: &[3,4] } ]
+                a: box [Bar { b: box [1,2] }, Bar { b: box [3,4] } ]
             };
             print(foo.a[1].b[1]);
             foo.a[1].b[1] = 20;
@@ -2917,8 +2936,8 @@ mod tests {
             struct Bar { b: [u64; 2] }
 
             let foo = Foo {
-                a: &Bar { b: [1,2] },
-                b: &Bar { b: [3,4] }
+                a: box Bar { b: [1,2] },
+                b: box Bar { b: [3,4] }
             };
             assert(foo.a.b[1] == 2);
             foo.a.b[1] = 20;
@@ -2935,7 +2954,7 @@ mod tests {
             struct Bar { b: [u64; 2] }
 
             let foo = Foo {
-                a: [&Bar { b: [1,2] }, &Bar { b: [3,4] } ]
+                a: [box Bar { b: [1,2] }, box Bar { b: [3,4] } ]
             };
             print(foo.a[1].b[1]);
             foo.a[1].b[1] = 20;
@@ -2952,7 +2971,7 @@ mod tests {
             struct Bar { b: &[u64; 2] }
 
             let foo = Foo {
-                a: &[&Bar { b: &[1,2] }, &Bar { b: &[3,4] } ]
+                a: box [box Bar { b: box [1,2] }, box Bar { b: box [3,4] } ]
             };
             print(foo.a[1].b[1]);
             foo.a[1].b[1] = 20;
@@ -2966,8 +2985,8 @@ mod tests {
         let source = r#"
             struct Foo<T>(T);
 
-            let foo = Foo(&10);
-            let bar = Foo(&foo);
+            let foo = Foo(box 10);
+            let bar = Foo(box foo);
             print(*(*bar.0).0);
         "#;
         run_ok(source);
@@ -2976,11 +2995,11 @@ mod tests {
     #[test]
     fn test_heap_safepoints() {
         let source = r#"
-            let a = &1;
-            let b = &2;
+            let a = box 1;
+            let b = box 2;
             print(*a);
             print(*b);
-            let c = &3;
+            let c = box 3;
             print(*c);
         "#;
         run_ok(source);
@@ -2989,13 +3008,13 @@ mod tests {
     #[test]
     fn test_heap_safepoints_2() {
         let source = r#"
-            let x = &10;
+            let x = box 10;
 
             let a = *x;
-            let b = &20;
+            let b = box 20;
 
             let c = *x;
-            let d = &30;
+            let d = box 30;
 
             assert(a == 10);
             assert(*b == 20);
@@ -3003,7 +3022,7 @@ mod tests {
             assert(*d == 30);
             assert(*x == 10);
 
-            let e = &20;
+            let e = box 20;
             assert(*e == 20);
         "#;
         run_ok(source);
@@ -3012,13 +3031,13 @@ mod tests {
     #[test]
     fn test_heap_safepoints_zsts() {
         let source = r#"
-            let x = &();
+            let x = box ();
 
             let a = *x;
-            let b = &();
+            let b = box ();
 
             let c = *x;
-            let d = &();
+            let d = box ();
 
             assert(a == ());
             assert(*b == ());
@@ -3026,7 +3045,7 @@ mod tests {
             assert(*d == ());
             assert(*x == ());
 
-            let e = &();
+            let e = box ();
             assert(*e == ());
         "#;
         run_ok(source);
@@ -3040,10 +3059,10 @@ mod tests {
             }
 
             fn bar() -> &u64 {
-                &10
+                box 10
             }
 
-            let a = &5;
+            let a = box 5;
             let b = foo();
             print(*a);
             print(*b);
@@ -3056,8 +3075,8 @@ mod tests {
         let source = r#"
             struct X { a: &u64, b: &u64 }
 
-            let a = X { a: &1, b: &2 };
-            let b = &10;
+            let a = X { a: box 1, b: box 2 };
+            let b = box 10;
             assert(*a.a == 1);
             assert(*a.b == 2);
             assert(*b == 10);
@@ -3068,10 +3087,41 @@ mod tests {
     #[test]
     fn test_dyn_array() {
         let source = r#"
-            let len = 100;
-            let a = &[20; len];
+            let a: &[i64] = &[20; 100];
+            print(a[1]);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_dyn_array_list() {
+        let source = r#"
+            let a: &[i64] = &[1, 2, 3];
+            print(a[1]);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_dyn_array_non_constant_len() {
+        let source = r#"
+            let n = 100;
+            let a: &[i64] = &[20; n];
             print(a[1]);
             let b = &10;
+            assert(*b == 10);
+            print(a[0]);
+        "#;
+        run_err(source, Error::TypeCheck);
+    }
+
+    #[test]
+    fn test_dyn_heap_array() {
+        let source = r#"
+            let len = 100;
+            let a = box [20; len];
+            print(a[1]);
+            let b = box 10;
             assert(*b == 10);
             print(a[0]);
         "#;
@@ -3100,7 +3150,7 @@ mod tests {
     fn test_dyn_array_from_fixed_array() {
         let source = r#"
             fn make() -> &[i64] {
-                &[1, 2, 3]
+                box [1, 2, 3]
             }
             let a = make();
             print(a.length);
@@ -3112,8 +3162,32 @@ mod tests {
     fn test_dyn_array_from_fixed_array_repeat() {
         let source = r#"
             fn make() -> &[i64] {
-                &[20; 5]
+                box [20; 5]
             }
+            let a = make();
+            print(a[2]);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_dyn_array_from_fixed_array_from_closure() {
+        let source = r#"
+            let make = || -> &[i64] {
+                box [1, 2, 3]
+            };
+            let a = make();
+            print(a.length);
+        "#;
+        run_ok(source);
+    }
+
+    #[test]
+    fn test_dyn_array_from_fixed_array_repeat_from_closure() {
+        let source = r#"
+            let make = || -> &[i64] {
+                box [20; 5]
+            };
             let a = make();
             print(a[2]);
         "#;
@@ -3137,14 +3211,14 @@ mod tests {
             struct Baz { n: &u64 }
 
             let f = Foo {
-                bar: &Bar {
-                    baz: &[
-                        Baz { n: &1 },
-                        Baz { n: &2 }
+                bar: box Bar {
+                    baz: box [
+                        Baz { n: box 1 },
+                        Baz { n: box 2 }
                     ]
                 }
             };
-            let safepoint = &10;
+            let safepoint = box 10;
             print(*f.bar.baz[0].n);
             print(*safepoint);
         "#;
@@ -3157,9 +3231,9 @@ mod tests {
             struct Bar { baz: &[Baz] }
             struct Baz { n: &u64 }
 
-            let b = &[
-                Baz { n: &1 },
-                Baz { n: &2 }
+            let b = box [
+                Baz { n: box 1 },
+                Baz { n: box 2 }
             ];
             print(*b[0].n);
         "#;
@@ -3169,7 +3243,7 @@ mod tests {
     #[test]
     fn test_ref_in_stack_array() {
         let source = r#"
-            let b = [&1, &2];
+            let b = [box 1, box 2];
             assert(*b[0] == 1);
             assert(*b[1] == 2);
             
@@ -3180,7 +3254,7 @@ mod tests {
     #[test]
     fn test_ref_in_heap_array() {
         let source = r#"
-            let b = &[&1, &2];
+            let b = box [box 1, box 2];
             assert(*b[0] == 1);
             assert(*b[1] == 2);
         "#;
@@ -3190,8 +3264,8 @@ mod tests {
     #[test]
     fn test_ref_in_heap_array_2() {
         let source = r#"
-            let r = &1;
-            let b = &[r, r];
+            let r = box 1;
+            let b = box [r, r];
             assert(*b[0] == 1);
         "#;
         run_ok(source);
@@ -3205,9 +3279,7 @@ mod tests {
             }
 
             let n = 3;
-            let f = Foo { a: &[10; n] };
-            let x = &5;
-            print(*x);
+            let f = Foo { a: box [10; n] };
             print(f.a[0]);
         "#;
         run_ok(source);
@@ -3221,9 +3293,7 @@ mod tests {
             }
 
             let n = 3;
-            let f = &Foo { a: &[10; n] };
-            let x = &5;
-            print(*x);
+            let f = box Foo { a: box [10; n] };
             print(f.a[0]);
         "#;
         run_ok(source);
@@ -3237,9 +3307,7 @@ mod tests {
             }
 
             let n = 3;
-            let f = &Foo { a: &[&10; n] };
-            let x = &5;
-            print(*x);
+            let f = box Foo { a: box [box 10; n] };
             print(*f.a[0]);
         "#;
         run_ok(source);
@@ -3252,9 +3320,7 @@ mod tests {
                 a: &i64
             }
 
-            let f = &Foo { a: &10 };
-            let x = &5;
-            print(*x);
+            let f = box Foo { a: box 10 };
             print(*f.a);
         "#;
         run_ok(source);
