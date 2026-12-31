@@ -632,7 +632,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 
     fn gen_place(&mut self, place: ir::PlaceId) -> Result<PointerValue<'ctx>, BuilderError> {
         match self.ir.places[place] {
-            ir::Place::Reg { id, typ, param } => self.gen_reg(id, typ, param),
+            ir::Place::Local { id, typ, param } => self.gen_local(id, typ, param),
             ir::Place::Field(base, index) => {
                 let obj = self.gen_place(base)?;
                 let base_typ = self.gen_place_typ(base);
@@ -681,7 +681,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         Ok(value.into_pointer_value())
     }
 
-    fn gen_reg(
+    fn gen_local(
         &mut self,
         reg: u32,
         typ: TypId,
