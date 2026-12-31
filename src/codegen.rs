@@ -692,7 +692,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         } else {
             builder.position_at_end(block);
         }
-        let r = &self.ir.reg_maps[&self.curr_fn][reg as usize];
+        let r = &self.ir.reg_maps[&self.curr_fn][reg];
         let ty = self.typ(r.typ);
         let ptr = builder.build_alloca(ty, "")?;
         if let Some(index) = r.param {

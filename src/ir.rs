@@ -24,13 +24,13 @@ pub struct Lowering<'a> {
     tcx: &'a mut TyCtxt,
     interner: &'a mut StrInterner,
     basic_blocks: Arena<BasicBlock>,
-    reg_map: Vec<Reg>,
+    reg_map: Arena<Reg>,
     current_block: BasicBlockId,
     function_worklist: VecDeque<FunctionId>,
     closure_worklist: VecDeque<(ast::ExprId, FunctionId)>,
     loop_contexts: Vec<LoopContext>,
     symbol_registers: FxHashMap<SymbolId, Place>,
-    reg_maps: FxHashMap<BasicBlockId, Vec<Reg>>,
+    reg_maps: FxHashMap<BasicBlockId, Arena<Reg>>,
     fn_registry: FnRegistry,
     subst: FxHashMap<TypId, TypId>,
     param_count: u32,
@@ -43,7 +43,7 @@ impl<'a> Lowering<'a> {
             tcx,
             interner,
             basic_blocks: Arena::new(),
-            reg_map: Vec::new(),
+            reg_map: Arena::new(),
             current_block: BasicBlockId::MAX,
             function_worklist: VecDeque::new(),
             closure_worklist: VecDeque::new(),
@@ -873,9 +873,7 @@ impl<'a> Lowering<'a> {
 
     fn new_reg(&mut self, typ: TypId, param: Option<u32>) -> RegId {
         let typ = self.concrete_typ(typ);
-        let reg = self.reg_map.len() as RegId;
-        self.reg_map.push(Reg { typ, param });
-        reg
+        self.reg_map.alloc(Reg { typ, param })
     }
 
     fn push_stmt(&mut self, statement: Statement) {
@@ -1233,7 +1231,7 @@ impl<'a> Lowering<'a> {
 }
 
 pub type BasicBlockId = Id<BasicBlock>;
-pub type RegId = u32;
+pub type RegId = Id<Reg>;
 pub type FunctionId = u32;
 
 pub struct Reg {
@@ -1327,7 +1325,7 @@ pub struct Ir {
     pub main: BasicBlockId,
     pub functions: FxHashMap<FunctionId, FunctionDef>,
     pub basic_blocks: Arena<BasicBlock>,
-    pub reg_maps: FxHashMap<BasicBlockId, Vec<Reg>>,
+    pub reg_maps: FxHashMap<BasicBlockId, Arena<Reg>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1364,9 +1362,9 @@ impl Place {
         Self::Deref(Box::new(self.clone()))
     }
 
-    pub fn typ(&self, tcx: &mut TyCtxt, regs: &[Reg]) -> TypId {
+    pub fn typ(&self, tcx: &mut TyCtxt, regs: &Arena<Reg>) -> TypId {
         match self {
-            Self::Reg(reg) => regs[*reg as usize].typ,
+            Self::Reg(reg) => regs[*reg].typ,
             Self::Field(base, index) => {
                 let base = base.typ(tcx, regs);
                 let index = *index as usize;
