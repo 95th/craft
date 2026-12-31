@@ -813,7 +813,7 @@ fn check_expr_inner(c: &mut TypeChecker, node: ExprId) -> TypId {
             }
             c.types.reference(typ)
         }
-        Expr::Unbox(e) => {
+        Expr::Drop(e) => {
             let typ = check_expr(c, e);
             match c.types.shallow_resolve(typ) {
                 Typ::Ref(..) | Typ::DynArray(..) => c.types.unit,

@@ -1727,7 +1727,7 @@ mod tests {
             let x = foo.b;
             print("123");
             print(x[1]);
-            unbox foo;
+            drop foo;
         "#;
         run_ok(source)
     }
@@ -1758,7 +1758,7 @@ mod tests {
             for (let i = 0; i < 10000; i += 1) {
                 let p = make(i);
                 total = total + p.a;
-                unbox p;
+                drop p;
             }
 
             assert(total == 49995000);
@@ -1782,7 +1782,7 @@ mod tests {
             for (let i = 0; i < 1000000; i += 1) {
                 let p = make(10000);
                 total = total + p[9999];
-                unbox p;
+                drop p;
             }
 
             print(*keep);
@@ -1809,7 +1809,7 @@ mod tests {
             for (let i = 0; i < 10000; i += 1) {
                 let p = make(i);
                 total = total + p.a;
-                unbox p;
+                drop p;
             }
 
             assert(total == 49995000);
@@ -1904,7 +1904,7 @@ mod tests {
                 for (let i = 0; i < vec.arr.length; i += 1) {
                     new_arr[i] = vec.arr[i];
                 }
-                unbox vec.arr;
+                drop vec.arr;
                 vec.arr = new_arr;
             }
 
@@ -1932,7 +1932,7 @@ mod tests {
                 while a.len > 0 {
                     print(pop(&a));
                 }
-                unbox a.arr;
+                drop a.arr;
             }
         "#;
         run_ok(source);
@@ -2254,11 +2254,11 @@ mod tests {
             for (let i = 0; i < 10000; i += 1) {
                 let p = make(i);
                 total = total + p.a;
-                unbox p;
+                drop p;
             }
             assert(total == 49995000);
             assert(keep.id == 7);
-            unbox keep;
+            drop keep;
         "#;
         run_ok(source);
     }
@@ -2825,7 +2825,7 @@ mod tests {
     #[test]
     fn test_heap_minimal() {
         let source = r#"
-            unbox box 10;
+            drop box 10;
         "#;
         run_ok(source);
     }
@@ -2842,7 +2842,7 @@ mod tests {
             *foo = Foo { a: 30, b: true, c: 20 };
             print(bar.a);
 
-            unbox foo;
+            drop foo;
         "#;
         run_ok(source);
     }
@@ -2854,7 +2854,7 @@ mod tests {
             let b = a;
             *b = 1000;
             print(*a);
-            unbox a;
+            drop a;
         "#;
         run_ok(source);
     }
@@ -2876,7 +2876,7 @@ mod tests {
                 c: true
             };
             print(foo.b.0);
-            unbox foo.b;
+            drop foo.b;
         "#;
         run_ok(source);
     }

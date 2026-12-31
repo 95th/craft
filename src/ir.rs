@@ -478,20 +478,20 @@ impl<'a> Lowering<'a> {
                     self.lower_expr_into(dest_deref, e);
                 }
             }
-            ast::Expr::Unbox(e) => {
+            ast::Expr::Drop(e) => {
                 let typ = self.tcx.expr_types[&e];
                 if let Typ::DynArray(element) = self.resolve_typ(typ) {
                     let p = self.lower_place(e);
                     let ptr_p = self.places.field(p, 0);
                     let len_p = self.places.field(p, 1);
-                    self.push_stmt(Statement::Unbox {
+                    self.push_stmt(Statement::Drop {
                         ptr: Operand::Place(ptr_p),
                         len: Operand::Place(len_p),
                         typ: element,
                     });
                 } else {
                     let ptr = self.lower_expr(e);
-                    self.push_stmt(Statement::Unbox {
+                    self.push_stmt(Statement::Drop {
                         ptr,
                         len: Operand::Constant(Constant::U64(1)),
                         typ,
@@ -1440,7 +1440,7 @@ pub enum Statement {
     },
     Print(Operand, TypId),
     Panic,
-    Unbox {
+    Drop {
         ptr: Operand,
         len: Operand,
         typ: TypId,

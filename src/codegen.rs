@@ -315,7 +315,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 self.builder
                     .build_call(self.builtin_functions["craft_panic"], &[], "")?;
             }
-            ir::Statement::Unbox { ptr, len, typ } => {
+            ir::Statement::Drop { ptr, len, typ } => {
                 let ptr = self.gen_operand(ptr)?;
                 let len = self.gen_operand(len)?.into_int_value();
                 let typ = self.typ(typ);

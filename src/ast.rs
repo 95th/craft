@@ -121,7 +121,7 @@ pub enum Expr {
     Ref(ExprId),
     Deref(ExprId),
     Box(ExprId),
-    Unbox(ExprId),
+    Drop(ExprId),
     Error,
 }
 

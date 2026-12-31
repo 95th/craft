@@ -186,9 +186,9 @@ impl<'a> Parser<'a> {
 
 fn declaration(p: &mut Parser) -> StmtId {
     match p.token {
-        Let => let_declaration(p),
-        Fn => fn_declaration(p),
-        Struct => struct_declaration(p),
+        LetKw => let_declaration(p),
+        FnKw => fn_declaration(p),
+        StructKw => struct_declaration(p),
         _ => expression_statement(p),
     }
 }
@@ -343,7 +343,7 @@ fn expression_statement(p: &mut Parser) -> StmtId {
 fn typ(p: &mut Parser) -> TypeId {
     match p.token {
         Identifier => named_typ(p),
-        Fn => fn_typ(p),
+        FnKw => fn_typ(p),
         OpenParen => tuple_typ(p),
         OpenBracket => array_typ(p),
         Ampersand => ref_typ(p),
@@ -721,7 +721,7 @@ fn unary(p: &mut Parser) -> ExprId {
         Ampersand => Expr::Ref(expr),
         Star => Expr::Deref(expr),
         BoxKw => Expr::Box(expr),
-        Unbox => Expr::Unbox(expr),
+        DropKw => Expr::Drop(expr),
         _ => unreachable!(),
     };
     p.ast.exprs.alloc(expr, start.to(p.prev_span))
@@ -752,7 +752,7 @@ fn string(p: &mut Parser) -> ExprId {
 }
 
 fn boolean(p: &mut Parser) -> ExprId {
-    let value = p.token == Token::True;
+    let value = p.token == Token::TrueKw;
     p.advance();
     p.ast.exprs.alloc(Expr::Bool(value), p.prev_span)
 }
@@ -849,13 +849,13 @@ fn if_expr(p: &mut Parser) -> ExprId {
     let cond = p.with_restriction(Restrictions::DisallowStruct, expression);
     p.consume(OpenBrace, "expect '{'");
     let then_clause = block_expr(p);
-    let else_clause = if p.eat(Else) {
+    let else_clause = if p.eat(ElseKw) {
         Some(match p.token {
             OpenBrace => {
                 p.advance();
                 block_expr(p)
             }
-            If => if_expr(p),
+            IfKw => if_expr(p),
             _ => {
                 p.error("unexpected token");
                 p.ast.exprs.alloc(Expr::Error, p.prev_span)
@@ -901,7 +901,7 @@ fn for_expr(p: &mut Parser) -> ExprId {
     p.consume(OpenParen, "expect '('");
     let init = if p.eat(Semicolon) {
         None
-    } else if p.token == Let {
+    } else if p.token == LetKw {
         Some(let_declaration(p))
     } else {
         let expr = expression(p);
@@ -1032,19 +1032,19 @@ fn parse_prefix(p: &mut Parser) -> Option<ExprId> {
     Some(match p.token {
         OpenParen => tuple(p),
         OpenBracket => array(p),
-        Minus | Bang | Star | Ampersand | BoxKw | Unbox => unary(p),
+        Minus | Bang | Star | Ampersand | BoxKw | DropKw => unary(p),
         IntegerLiteral => integer(p),
         NumberLiteral => number(p),
         StringLiteral => string(p),
-        True | False => boolean(p),
-        Break => break_expr(p),
-        Continue => continue_expr(p),
-        Return => return_expr(p),
+        TrueKw | FalseKw => boolean(p),
+        BreakKw => break_expr(p),
+        ContinueKw => continue_expr(p),
+        ReturnKw => return_expr(p),
         Identifier => variable(p),
-        If => if_expr(p),
-        Loop => loop_expr(p),
-        While => while_expr(p),
-        For => for_expr(p),
+        IfKw => if_expr(p),
+        LoopKw => loop_expr(p),
+        WhileKw => while_expr(p),
+        ForKw => for_expr(p),
         OpenBrace => {
             p.advance();
             block_expr(p)
