@@ -30,10 +30,10 @@ pub struct Lowering<'a> {
     closure_worklist: VecDeque<(ast::ExprId, FunctionId)>,
     loop_contexts: Vec<LoopContext>,
     symbol_registers: FxHashMap<SymbolId, PlaceId>,
-    place_map: FxHashMap<BasicBlockId, Arena<Place>>,
     fn_registry: FnRegistry,
     subst: FxHashMap<TypId, TypId>,
     param_count: u32,
+    next_reg: u32,
 }
 
 impl<'a> Lowering<'a> {
@@ -49,10 +49,10 @@ impl<'a> Lowering<'a> {
             closure_worklist: VecDeque::new(),
             loop_contexts: Vec::new(),
             symbol_registers: FxHashMap::default(),
-            place_map: FxHashMap::default(),
             fn_registry: FnRegistry::new(),
             subst: FxHashMap::default(),
             param_count: 0,
+            next_reg: 0,
         }
     }
 
@@ -62,7 +62,7 @@ impl<'a> Lowering<'a> {
         for &stmt in stmts {
             self.lower_stmt(stmt);
         }
-        self.finish_function(main);
+        self.finish_function();
 
         let mut functions = FxHashMap::default();
         self.lower_closures(&mut functions);
@@ -91,15 +91,21 @@ impl<'a> Lowering<'a> {
                 },
             );
             self.lower_function(function);
-            self.finish_function(entry);
+            self.finish_function();
             self.lower_closures(&mut functions);
+        }
+
+        if cfg!(feature = "trace") {
+            for (id, place) in self.places.iter() {
+                println!("Place {id:?} = {place:?}");
+            }
         }
 
         Ir {
             main,
             functions,
             basic_blocks: self.basic_blocks,
-            place_map: self.place_map,
+            places: self.places,
         }
     }
 
@@ -156,18 +162,12 @@ impl<'a> Lowering<'a> {
             );
             self.current_block = entry;
             self.lower_closure(expr);
-            self.finish_function(entry);
+            self.finish_function();
         }
     }
 
-    fn finish_function(&mut self, function: BasicBlockId) {
-        if cfg!(feature = "trace") {
-            for (id, place) in self.places.iter() {
-                println!("Place {id:?} = {place:?}");
-            }
-        }
-        self.place_map
-            .insert(function, std::mem::take(&mut self.places));
+    fn finish_function(&mut self) {
+        self.next_reg = 0;
     }
 
     fn lower_closure(&mut self, closure: ast::ExprId) {
@@ -902,7 +902,9 @@ impl<'a> Lowering<'a> {
 
     fn new_reg(&mut self, typ: TypId, param: Option<u32>) -> PlaceId {
         let typ = self.concrete_typ(typ);
-        self.places.reg(typ, param)
+        let id = self.next_reg;
+        self.next_reg += 1;
+        self.places.reg(id, typ, param)
     }
 
     fn push_stmt(&mut self, statement: Statement) {
@@ -1348,7 +1350,7 @@ pub struct Ir {
     pub main: BasicBlockId,
     pub functions: FxHashMap<FunctionId, FunctionDef>,
     pub basic_blocks: Arena<BasicBlock>,
-    pub place_map: FxHashMap<BasicBlockId, Arena<Place>>,
+    pub places: Arena<Place>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1366,15 +1368,19 @@ pub struct BasicBlock {
 
 #[derive(Debug, Clone, Copy)]
 pub enum Place {
-    Reg { typ: TypId, param: Option<u32> },
+    Reg {
+        id: u32,
+        typ: TypId,
+        param: Option<u32>,
+    },
     Field(PlaceId, u16),
     Index(PlaceId, Operand),
     Deref(PlaceId),
 }
 
 impl Arena<Place> {
-    pub fn reg(&mut self, typ: TypId, param: Option<u32>) -> PlaceId {
-        self.alloc(Place::Reg { typ, param })
+    pub fn reg(&mut self, id: u32, typ: TypId, param: Option<u32>) -> PlaceId {
+        self.alloc(Place::Reg { id, typ, param })
     }
 
     pub fn field(&mut self, p: PlaceId, index: u16) -> PlaceId {

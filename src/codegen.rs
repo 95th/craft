@@ -33,14 +33,13 @@ pub struct Codegen<'ctx, 'a> {
     tcx: &'a mut TyCtxt,
     interner: &'a StrInterner,
     function_worklist: VecDeque<ir::FunctionId>,
-    curr_fn: ir::BasicBlockId,
-    curr_fn_value: Option<FunctionValue<'ctx>>,
+    curr_fn: Option<FunctionValue<'ctx>>,
     context: &'ctx Context,
     builder: Builder<'ctx>,
     module: Module<'ctx>,
     target_machine: TargetMachine,
     basic_blocks: FxHashMap<ir::BasicBlockId, BasicBlock<'ctx>>,
-    reg_map: FxHashMap<ir::PlaceId, PointerValue<'ctx>>,
+    reg_map: FxHashMap<u32, PointerValue<'ctx>>,
     builtin_functions: FxHashMap<&'static str, FunctionValue<'ctx>>,
     functions: FxHashMap<ir::FunctionId, FunctionValue<'ctx>>,
     strings: FxHashMap<StrId, StructValue<'ctx>>,
@@ -86,12 +85,11 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             tcx,
             interner,
             function_worklist: VecDeque::new(),
-            curr_fn: ir::BasicBlockId::MAX,
             context,
             builder,
             module,
             target_machine,
-            curr_fn_value: None,
+            curr_fn: None,
             basic_blocks: FxHashMap::default(),
             reg_map: FxHashMap::default(),
             builtin_functions: FxHashMap::default(),
@@ -121,7 +119,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             if let Some(debug) = self.debug.as_mut() {
                 debug.set_function(func, &self.builder);
             }
-            self.curr_fn_value = Some(func);
+            self.curr_fn = Some(func);
             let def = self.ir.functions[&function];
             self.gen_function(def.entry, func)?;
         }
@@ -212,8 +210,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         entry: ir::BasicBlockId,
         function: FunctionValue<'ctx>,
     ) -> Result<(), BuilderError> {
-        self.curr_fn = entry;
-        self.curr_fn_value = Some(function);
+        self.curr_fn = Some(function);
         self.reg_map.clear();
         let blocks = self.ir.reachable_reverse_postorder(entry);
         if cfg!(feature = "trace") {
@@ -629,14 +626,13 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     fn basic_block(&mut self, block: ir::BasicBlockId) -> BasicBlock<'ctx> {
         *self.basic_blocks.entry(block).or_insert_with(|| {
             let name = self.ir.basic_blocks[block].name;
-            self.context
-                .append_basic_block(self.curr_fn_value.unwrap(), name)
+            self.context.append_basic_block(self.curr_fn.unwrap(), name)
         })
     }
 
     fn gen_place(&mut self, place: ir::PlaceId) -> Result<PointerValue<'ctx>, BuilderError> {
-        match self.ir.place_map[&self.curr_fn][place] {
-            ir::Place::Reg { .. } => self.gen_reg(place),
+        match self.ir.places[place] {
+            ir::Place::Reg { id, typ, param } => self.gen_reg(id, typ, param),
             ir::Place::Field(base, index) => {
                 let obj = self.gen_place(base)?;
                 let base_typ = self.gen_place_typ(base);
@@ -645,7 +641,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             }
             ir::Place::Index(base, index) => {
                 let index = self.gen_operand(index)?;
-                let array_typ = self.ir.place_map[&self.curr_fn].typ(base, self.tcx);
+                let array_typ = self.ir.places.typ(base, self.tcx);
                 match self.tcx.types.shallow_resolve(array_typ) {
                     Typ::Array(..) => {
                         let array = self.gen_place(base)?;
@@ -685,12 +681,17 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         Ok(value.into_pointer_value())
     }
 
-    fn gen_reg(&mut self, reg: ir::PlaceId) -> Result<PointerValue<'ctx>, BuilderError> {
+    fn gen_reg(
+        &mut self,
+        reg: u32,
+        typ: TypId,
+        param: Option<u32>,
+    ) -> Result<PointerValue<'ctx>, BuilderError> {
         if let Some(p) = self.reg_map.get(&reg) {
             return Ok(*p);
         }
 
-        let fun = self.curr_fn_value.unwrap();
+        let fun = self.curr_fn.unwrap();
         let block = fun.get_first_basic_block().unwrap();
         let builder = self.context.create_builder();
         if let Some(first) = block.get_first_instruction() {
@@ -698,9 +699,6 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         } else {
             builder.position_at_end(block);
         }
-        let ir::Place::Reg { typ, param } = self.ir.place_map[&self.curr_fn][reg] else {
-            unreachable!()
-        };
         let ty = self.typ(typ);
         let ptr = builder.build_alloca(ty, "")?;
         if let Some(index) = param {
@@ -713,7 +711,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     }
 
     fn gen_place_typ(&mut self, place: ir::PlaceId) -> BasicTypeEnum<'ctx> {
-        let typ = self.ir.place_map[&self.curr_fn].typ(place, self.tcx);
+        let typ = self.ir.places.typ(place, self.tcx);
         self.typ(typ)
     }
 
